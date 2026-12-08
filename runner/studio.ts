@@ -13,8 +13,10 @@ import {
   readRunLogSlice,
   readRunProgress,
   scoringModeSchema,
+  summarizeCompletedRun,
   summarizeLiveRun,
 } from './progress.js';
+import { protocolDigestForPreset } from './protocol.js';
 import {
   createPushTargetSchema,
   patchPushTargetSchema,
@@ -363,18 +365,27 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
         }
       }
 
-      // Batches with live_summary on running jobs (bounded concurrency)
+      // Batches with live_summary on running jobs & final_summary on completed jobs (bounded concurrency)
       if (req.method === 'GET' && path === '/api/batches') {
         const summaries = (await listBatches(root)).map(summarize);
-        const runningJobs = summaries.flatMap(b => b.jobs.filter(job => job.status === 'running' && job.run_id));
-        for (let i = 0; i < runningJobs.length; i += 8) {
-          const chunk = runningJobs.slice(i, i + 8);
+        const targetJobs = summaries.flatMap(b =>
+          b.jobs.filter(job => job.run_id && (job.status === 'running' || job.status === 'completed')),
+        );
+        for (let i = 0; i < targetJobs.length; i += 8) {
+          const chunk = targetJobs.slice(i, i + 8);
           await Promise.all(
             chunk.map(async job => {
               const progress = await readRunProgress(root, job.run_id!).catch(() => undefined);
-              if (progress) {
+              if (!progress) return;
+              if (progress.contest_title && (!job.contest_title || job.contest_title === job.contest_id)) {
+                job.contest_title = progress.contest_title;
+              }
+              if (job.status === 'running') {
                 (job as typeof job & { live_summary?: ReturnType<typeof summarizeLiveRun> }).live_summary =
                   summarizeLiveRun(progress);
+              } else if (job.status === 'completed') {
+                (job as typeof job & { final_summary?: ReturnType<typeof summarizeCompletedRun> }).final_summary =
+                  summarizeCompletedRun(progress);
               }
             }),
           );
@@ -420,12 +431,19 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
         plans.set(token, plan);
         return json(res, {
           token,
-          jobs: plan.jobs.map(({ agent_id, agent_name, agent_revision, contest_id, data_version, speed_tier, repeat_index, repeat_total }) => ({
+          jobs: plan.jobs.map(({
+            agent_id, agent_name, agent_revision, contest_id, contest_title, contest_revision,
+            data_version, protocol_preset, protocol_sha256, speed_tier, repeat_index, repeat_total,
+          }) => ({
             agent_id,
             ...(agent_name ? { agent_name } : {}),
             agent_revision,
             contest_id,
+            contest_title: contest_title ?? contest_id,
+            ...(contest_revision ? { contest_revision } : {}),
             data_version,
+            ...(protocol_preset ? { protocol_preset } : {}),
+            protocol_sha256: protocol_sha256 ?? plan.protocol_sha256,
             ...(speed_tier ? { speed_tier } : {}),
             ...(repeat_index !== undefined ? { repeat_index } : {}),
             ...(repeat_total !== undefined ? { repeat_total } : {}),
@@ -500,13 +518,24 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
                   : a.jobIndex > b.jobIndex;
 
         const nowMs = Date.now();
-        const map = new Map<string, { cell: CoverageCell; latestRank: RecencyRank }>();
+        const map = new Map<string, { cell: CoverageCell; latestRank: RecencyRank; bestPrimary?: number; bestRaw?: number }>();
         for (const b of batches) {
           const batchCreatedMs = Date.parse(b.created_at) || 0;
           for (let i = 0; i < b.jobs.length; i++) {
             const job = b.jobs[i]!;
             const planJob = b.plan.jobs[i]!;
-            const key = JSON.stringify([planJob.agent_id, planJob.agent_revision, planJob.contest_id, planJob.data_version]);
+            const effectiveProtocolSha =
+              planJob.protocol_sha256 ??
+              (planJob.protocol_preset ? protocolDigestForPreset(planJob.protocol_preset) : b.plan.protocol_sha256);
+            const effectiveContestRev = planJob.contest_revision ?? planJob.contest_sha256;
+            const key = JSON.stringify([
+              planJob.agent_id,
+              planJob.agent_revision,
+              planJob.contest_id,
+              planJob.data_version,
+              effectiveContestRev,
+              effectiveProtocolSha,
+            ]);
             const progress = job.run_id ? progressByRunId.get(job.run_id) : undefined;
             const startedAtMs = progress?.started_at ? Date.parse(progress.started_at) : NaN;
             const executed = job.run_id !== undefined || job.status === 'running' ? 1 : 0;
@@ -523,13 +552,21 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
               jobIndex: i,
             };
 
+            const resolvedAgentName = planJob.agent_name ?? progress?.agent_name;
+            const resolvedContestTitle = planJob.contest_title ?? progress?.contest_title ?? planJob.contest_id;
+
             let entry = map.get(key);
             if (!entry) {
               const cell: CoverageCell = {
                 agent_id: planJob.agent_id,
+                ...(resolvedAgentName ? { agent_name: resolvedAgentName } : {}),
                 agent_revision: planJob.agent_revision,
                 contest_id: planJob.contest_id,
+                contest_title: resolvedContestTitle,
+                ...(planJob.contest_revision ? { contest_revision: planJob.contest_revision } : {}),
                 data_version: planJob.data_version,
+                ...(planJob.protocol_preset ? { protocol_preset: planJob.protocol_preset } : {}),
+                protocol_sha256: effectiveProtocolSha,
                 completed_count: 0,
                 void_count: 0,
                 latest_status: job.status,
@@ -537,18 +574,42 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
               };
               entry = { cell, latestRank: rank };
               map.set(key, entry);
-            } else if (isMoreRecent(rank, entry.latestRank)) {
-              entry.latestRank = rank;
-              entry.cell.latest_status = job.status;
-              if (job.run_id) entry.cell.latest_run_id = job.run_id;
-              else delete entry.cell.latest_run_id;
+            } else {
+              if (!entry.cell.agent_name && resolvedAgentName) entry.cell.agent_name = resolvedAgentName;
+              if ((!entry.cell.contest_title || entry.cell.contest_title === entry.cell.contest_id) && resolvedContestTitle) {
+                entry.cell.contest_title = resolvedContestTitle;
+              }
+              if (isMoreRecent(rank, entry.latestRank)) {
+                entry.latestRank = rank;
+                entry.cell.latest_status = job.status;
+                if (job.run_id) entry.cell.latest_run_id = job.run_id;
+                else delete entry.cell.latest_run_id;
+              }
             }
 
             if (job.status === 'completed') {
               entry.cell.completed_count++;
               if (progress) {
-                entry.cell.best_score = entry.cell.best_score === undefined ? progress.score : Math.max(entry.cell.best_score, progress.score);
-                entry.cell.max_score = entry.cell.max_score === undefined ? progress.max_score : Math.max(entry.cell.max_score, progress.max_score);
+                const candidatePrimary = progress.mode_primary ?? progress.score;
+                const candidateRaw = progress.raw_score ?? progress.score;
+                const candidateRawMax = progress.raw_max_score ?? progress.max_score;
+                const candidateMode = progress.scoring_mode ?? 'last_ac';
+                const isBetter =
+                  entry.bestPrimary === undefined ||
+                  candidatePrimary > entry.bestPrimary ||
+                  (candidatePrimary === entry.bestPrimary && candidateRaw > (entry.bestRaw ?? -1));
+                if (isBetter) {
+                  entry.bestPrimary = candidatePrimary;
+                  entry.bestRaw = candidateRaw;
+                  entry.cell.best_score = progress.score;
+                  entry.cell.max_score = progress.max_score;
+                  entry.cell.solved_count = progress.solved_count;
+                  entry.cell.total_problems = progress.total_problems ?? progress.problem_count;
+                  entry.cell.raw_score = candidateRaw;
+                  entry.cell.raw_max_score = candidateRawMax;
+                  entry.cell.scoring_mode = candidateMode;
+                  entry.cell.mode_primary = candidatePrimary;
+                }
               }
             } else if (job.status === 'void') {
               entry.cell.void_count++;

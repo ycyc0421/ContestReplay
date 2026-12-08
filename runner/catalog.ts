@@ -33,7 +33,10 @@ async function read(path: string) {
   return record(parseDocumentText(await readFile(path, 'utf8'), documentFormat(path)));
 }
 export async function agentCatalog(base: string, store: Connections) {
-  const providers = new Set((await store.list()).map(item => item.id));
+  const providerList = await store.listProviders().catch(async () =>
+    (await store.list()).map(item => ({ ...item, credential_available: true })),
+  );
+  const providers = new Map(providerList.map(item => [item.id, item]));
   const entries = [];
   for (const path of await files(base)) {
     const raw: Record<string, unknown> = await read(path).catch(() => ({}));
@@ -42,16 +45,31 @@ export async function agentCatalog(base: string, store: Connections) {
     const loaded = await loadAgent(path, store).then(value => ({ value }), error => ({ error }));
     const harness = record(raw.harness);
     const provider = text(raw.provider) ?? text(raw.connection) ?? ('value' in loaded ? loaded.value.connection : undefined);
+    const provider_mode: 'provider' | 'legacy_env' = provider || raw.kind === agentKind ? 'provider' : 'legacy_env';
     const id = text(raw.id) ?? text(raw.agent_id) ?? ('value' in loaded ? loaded.value.agent.agent_id : path.split('/').at(-1)!);
     const name = ('value' in loaded ? loaded.value.agentName : undefined) ?? (text(raw.name)?.trim() || undefined);
     const rawTier = speedTierSchema.safeParse(raw.speed_tier);
     const speed_tier = 'value' in loaded ? loaded.value.speedTier : (rawTier.success ? rawTier.data : undefined);
+    const providerInfo = provider ? providers.get(provider) : undefined;
+    const provider_available = provider_mode === 'provider'
+      ? Boolean(providerInfo && providerInfo.credential_available)
+      : false;
+    let credential_ready = provider_available;
+    if (provider_mode === 'legacy_env' && 'value' in loaded) {
+      const envName = loaded.value.profile.api_key_env;
+      const baseUrl = loaded.value.profile.base_url.replace(/\/+$/, '');
+      const envKeySet = Boolean(process.env[envName]?.trim());
+      const originApproved = baseUrl === 'https://api.openai.com/v1' || process.env[`${envName}_BASE_URL`] === baseUrl;
+      credential_ready = envKeySet && originApproved;
+    }
     entries.push({
       id, ...(name ? { name } : {}), path: relative(base, path), model: text(raw.model) ?? ('value' in loaded ? loaded.value.profile.model : ''),
       vendor: text(raw.vendor) ?? ('value' in loaded ? loaded.value.vendor : undefined),
       ...(speed_tier ? { speed_tier } : {}),
       harness: text(harness.kind) ?? text(raw.harness) ?? ('value' in loaded ? loaded.value.profile.harness : 'unknown'), provider,
-      provider_available: provider ? providers.has(provider) : true,
+      provider_mode,
+      provider_available,
+      credential_ready,
       valid: 'value' in loaded, issues: 'error' in loaded ? [issue(loaded.error)] : [],
     });
   }

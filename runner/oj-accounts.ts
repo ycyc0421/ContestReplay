@@ -6,7 +6,9 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { endpoint } from './connections.js';
-import { cookieSecretSchema } from './studio-contract.js';
+import { cookieSecretSchema, remoteJudgeAuthSchema, type RemoteJudgeAuth } from './studio-contract.js';
+
+export { remoteJudgeAuthSchema, type RemoteJudgeAuth };
 
 export const ojPlatformSchema = z.enum(['codeforces', 'qoj', 'vjudge', 'hydro']);
 export type OjPlatform = z.infer<typeof ojPlatformSchema>;
@@ -51,6 +53,169 @@ export function effectiveOriginFor(account: { platform: OjPlatform; base_url?: s
 export function submissionQueueKey(platform: OjPlatform, origin: string, handle: string): string {
   const normalizedOrigin = new URL(origin).origin;
   return `${platform}:${normalizedOrigin}:${handle.trim().toLowerCase()}`;
+}
+
+const CODEFORCES_HANDLE_RE = /^[A-Za-z0-9_.-]{1,50}$/;
+const CODEFORCES_TARGET_RE = /^[A-Za-z0-9]{1,12}$/;
+const REMOTE_TARGET_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+
+export interface NormalizedRemoteJudgeAuth {
+  auth?: RemoteJudgeAuth;
+  account_id?: string;
+  pool?: string;
+  handle?: string;
+  explicit_env: boolean;
+}
+
+export function normalizeRemoteJudgeAuth(
+  judge: {
+    kind?: OjPlatform;
+    auth?: RemoteJudgeAuth;
+    account_id?: string;
+    pool?: string;
+    handle?: string;
+  },
+  opts: { requireCodeforcesAuth?: boolean } = {},
+): NormalizedRemoteJudgeAuth {
+  const legacyAccountId = typeof judge.account_id === 'string' && judge.account_id.trim() ? judge.account_id.trim() : undefined;
+  const legacyPool = typeof judge.pool === 'string' && judge.pool.trim() ? judge.pool.trim() : undefined;
+  const legacyHandle = typeof judge.handle === 'string' && judge.handle.trim() ? judge.handle.trim() : undefined;
+
+  if (legacyAccountId && legacyPool) {
+    throw new Error('Contest judge cannot specify both account_id and pool');
+  }
+
+  if (judge.auth) {
+    const parsedAuth = remoteJudgeAuthSchema.parse(judge.auth);
+    if (parsedAuth.mode === 'account') {
+      if (legacyPool) throw new Error('Conflicting judge.auth (account) and legacy pool');
+      if (legacyHandle) throw new Error('Conflicting judge.auth (account) and legacy handle');
+      if (legacyAccountId && legacyAccountId !== parsedAuth.account_id) {
+        throw new Error('Conflicting judge.auth.account_id and legacy account_id');
+      }
+      return {
+        auth: parsedAuth,
+        account_id: parsedAuth.account_id,
+        explicit_env: false,
+      };
+    }
+    if (parsedAuth.mode === 'pool') {
+      if (legacyAccountId) throw new Error('Conflicting judge.auth (pool) and legacy account_id');
+      if (legacyHandle) throw new Error('Conflicting judge.auth (pool) and legacy handle');
+      if (legacyPool && legacyPool !== parsedAuth.pool) {
+        throw new Error('Conflicting judge.auth.pool and legacy pool');
+      }
+      return {
+        auth: parsedAuth,
+        pool: parsedAuth.pool,
+        explicit_env: false,
+      };
+    }
+    // parsedAuth.mode === 'env'
+    if (legacyAccountId) throw new Error('Conflicting judge.auth (env) and legacy account_id');
+    if (legacyPool) throw new Error('Conflicting judge.auth (env) and legacy pool');
+    const authHandle = parsedAuth.handle?.trim() || undefined;
+    if (legacyHandle && authHandle && legacyHandle !== authHandle) {
+      throw new Error('Conflicting judge.auth.handle and legacy handle');
+    }
+    const effectiveHandle = authHandle ?? legacyHandle;
+    if (judge.kind === 'codeforces') {
+      if (!effectiveHandle) {
+        throw new Error('Codeforces judge with env auth requires handle');
+      }
+      if (!CODEFORCES_HANDLE_RE.test(effectiveHandle)) {
+        throw new Error('Invalid Codeforces handle');
+      }
+    }
+    return {
+      auth: { mode: 'env', ...(effectiveHandle ? { handle: effectiveHandle } : {}) },
+      ...(effectiveHandle ? { handle: effectiveHandle } : {}),
+      explicit_env: true,
+    };
+  }
+
+  if (legacyAccountId) {
+    return {
+      auth: { mode: 'account', account_id: legacyAccountId },
+      account_id: legacyAccountId,
+      ...(legacyHandle ? { handle: legacyHandle } : {}),
+      explicit_env: false,
+    };
+  }
+  if (legacyPool) {
+    return {
+      auth: { mode: 'pool', pool: legacyPool },
+      pool: legacyPool,
+      ...(legacyHandle ? { handle: legacyHandle } : {}),
+      explicit_env: false,
+    };
+  }
+  if (legacyHandle) {
+    if (judge.kind === 'codeforces' && !CODEFORCES_HANDLE_RE.test(legacyHandle)) {
+      throw new Error('Invalid Codeforces handle');
+    }
+    return {
+      auth: { mode: 'env', handle: legacyHandle },
+      handle: legacyHandle,
+      explicit_env: false,
+    };
+  }
+  if (judge.kind === 'codeforces' && opts.requireCodeforcesAuth !== false) {
+    throw new Error('Codeforces judge requires at least one of auth, handle, account_id, or pool');
+  }
+  return { explicit_env: false };
+}
+
+export function canonicalRemoteTarget(kind: OjPlatform, rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (kind === 'qoj') return trimmed.replace(/^qoj:/i, '').trim();
+  return trimmed;
+}
+
+export function resolveEffectiveProblemMap(
+  kind: OjPlatform,
+  problems: ReadonlyArray<{ id: string; remote_id?: string }>,
+  legacyMap?: Record<string, string>,
+): Record<string, string> {
+  const mapping = legacyMap ?? {};
+  const problemIds = new Set(problems.map(p => p.id));
+  for (const key of Object.keys(mapping)) {
+    if (!problemIds.has(key)) {
+      throw new Error(`Unknown problem in ${kind} mapping`);
+    }
+  }
+  const targetPattern = kind === 'codeforces' ? CODEFORCES_TARGET_RE : REMOTE_TARGET_RE;
+  const resolved: Record<string, string> = {};
+  const seenTargets = new Set<string>();
+  for (const problem of problems) {
+    const inlineRaw = problem.remote_id;
+    const legacyRaw = Object.hasOwn(mapping, problem.id) ? mapping[problem.id] : undefined;
+    if (inlineRaw !== undefined && legacyRaw !== undefined) {
+      if (canonicalRemoteTarget(kind, inlineRaw) !== canonicalRemoteTarget(kind, legacyRaw)) {
+        throw new Error(`Conflicting remote_id and judge.problem_map for problem ${problem.id}`);
+      }
+    }
+    const effective = canonicalRemoteTarget(kind, inlineRaw ?? legacyRaw ?? problem.id);
+    if (!targetPattern.test(effective) || seenTargets.has(effective)) {
+      throw new Error(`Invalid or duplicate ${kind} target`);
+    }
+    seenTargets.add(effective);
+    resolved[problem.id] = effective;
+  }
+  return resolved;
+}
+
+export function resolveEffectivePointsKnown(
+  judge: { kind: string; points_known?: boolean },
+  problems?: ReadonlyArray<{ points_verified?: boolean }>,
+): boolean | undefined {
+  const hasPerProblem = Array.isArray(problems) && problems.some(p => p.points_verified !== undefined);
+  const derived = hasPerProblem ? problems!.every(p => p.points_verified === true) : undefined;
+  if (judge.points_known !== undefined && derived !== undefined && judge.points_known !== derived) {
+    throw new Error('Conflicting judge.points_known and problems[].points_verified');
+  }
+  if (derived !== undefined) return derived;
+  return judge.points_known;
 }
 
 const storedOjAccountSchema = z.strictObject({

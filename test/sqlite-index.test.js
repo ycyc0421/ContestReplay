@@ -976,11 +976,10 @@ test('WorkspaceIndex confines custom root & transitive deps, enforces strict eff
   assert.ok(!index.listAgents().items.some(a => a.id === 'cred-store-leak'));
 
   const covAfter = index.queryCoverage({ agentIds: ['dup-id'], contestIds: ['strict-r1'] });
-  // 3 cells: dup-v1.json (no service_tier), dup-v1.zz-copy.json (collapsed with dup-v1.zz-priority.json!), and dup-v2.json!
-  assert.equal(covAfter.length, 3);
+  // 2 cells: dup-v1.json (speed_tier: fast auto-derives service_tier: fast, collapsing dup-v1.zz-copy.json and dup-v1.zz-priority.json!) and dup-v2.json!
+  assert.equal(covAfter.length, 2);
   assert.deepEqual(covAfter.map(c => c.agent_path).sort(), [
     'agents/dup-v1.json',
-    'agents/dup-v1.zz-copy.json',
     'agents/dup-v2.json',
   ]);
   // Null speed_tier run NOT credited as current!
@@ -990,7 +989,7 @@ test('WorkspaceIndex confines custom root & transitive deps, enforces strict eff
   assert.equal(v1Cell.historical_completed_count, 5);
 
   // Completed run executed via collapsed equivalent profile (dup-v1.zz-priority.json) MUST be credited
-  // to the collapsed planner-revision cell (dup-v1.zz-copy.json) with 1 completion and 0 gaps!
+  // to the collapsed planner-revision cell (dup-v1.json) with 1 completion and 0 gaps!
   const loadedPriority = await loadAgent(join(base, 'agents', 'dup-v1.zz-priority.json'), store);
   const priorityRunId = randomUUID();
   await writeRunFixture(customRoot, {
@@ -1011,7 +1010,7 @@ test('WorkspaceIndex confines custom root & transitive deps, enforces strict eff
   });
   await index.sync({ base, root: customRoot, store, credentialDirs: [credInBase] });
   const covWithEquiv = index.queryCoverage({ agentIds: ['dup-id'], contestIds: ['strict-r1'] });
-  const equivCell = covWithEquiv.find(c => c.agent_path === 'agents/dup-v1.zz-copy.json');
+  const equivCell = covWithEquiv.find(c => c.agent_path === 'agents/dup-v1.json');
   assert.ok(equivCell);
   assert.equal(equivCell.completed_count, 1);
   // Check isolated fast+priority group yields batch_spec: null (0 gaps)

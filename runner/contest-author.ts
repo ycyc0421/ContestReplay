@@ -902,10 +902,14 @@ async function prepareContestWrite(
       const contestNum = z.number().int().positive().parse(judge.contest_id);
       const imported = await importCodeforces(contestNum, signal);
       cfPointsKnown = imported.problems.every(p => typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1);
-      problems = imported.problems.map(p => ({
-        id: p.index,
-        max_points: typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1 ? Math.round(p.points) : 1,
-      }));
+      problems = imported.problems.map(p => {
+        const verified = typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1;
+        return {
+          id: p.index,
+          max_points: verified ? Math.round(p.points!) : 1,
+          points_verified: verified,
+        };
+      });
     }
     if (cfPointsKnown !== undefined && document.judge && typeof document.judge === 'object') {
       resolvedJudge = { ...(document.judge as Record<string, unknown>), points_known: cfPointsKnown };
@@ -1059,9 +1063,9 @@ export async function createContestDocument(root: string, base: string, raw: unk
     const managed = !file;
     const contestId = id.parse(document.contest_id);
     if (managed) {
-      await mkdir(join(base, 'contests'), { recursive: true });
+      await mkdir(join(base, 'contests', contestId), { recursive: true });
     }
-    const target = await outputPath(base, file ?? `contests/${contestId}.json`, root);
+    const target = await outputPath(base, file ?? `contests/${contestId}/contest.json`, root);
     const { manifest, answersBytes, answersHash, answersRedistribution, judgeFileName, makeArtifactReader } =
       await prepareContestWrite(root, base, target, document, payload, signal);
 

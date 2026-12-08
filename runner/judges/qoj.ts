@@ -1,5 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { OjAccount, OjAccountPool, OjAccounts } from '../oj-accounts.js';
+import {
+  normalizeRemoteJudgeAuth,
+  resolveEffectiveProblemMap,
+  type OjAccount,
+  type OjAccountPool,
+  type OjAccounts,
+  type RemoteJudgeAuth,
+} from '../oj-accounts.js';
 import {
   type ContestPreview,
   type ContestPreviewProblem,
@@ -556,8 +563,11 @@ export async function previewQojContest(
 
 export interface QojJudgeConfig {
   contest_id?: number | string;
+  auth?: RemoteJudgeAuth;
   handle?: string;
+  pool?: string;
   languages: Record<string, string>;
+  problems?: ReadonlyArray<{ id: string; remote_id?: string }>;
   problem_map?: Record<string, string>;
   account_id?: string;
   base_url?: string;
@@ -583,8 +593,19 @@ export function createQojJudge(config: QojJudgeConfig, deps: QojJudgeDeps = {}):
   const settlementMs = config.settlement_ms ?? QOJ_DEFAULT_SETTLEMENT_MS;
   const normalizedContestId = config.contest_id !== undefined ? stripQojPrefix(config.contest_id) : undefined;
 
+  const effectiveMap = config.problems
+    ? resolveEffectiveProblemMap('qoj', config.problems, config.problem_map)
+    : config.problem_map ?? {};
   const targetFor = (problem: string) =>
-    stripQojPrefix(Object.hasOwn(config.problem_map ?? {}, problem) ? config.problem_map![problem]! : problem);
+    stripQojPrefix(Object.hasOwn(effectiveMap, problem) ? effectiveMap[problem]! : problem);
+
+  const normalizedAuth = normalizeRemoteJudgeAuth({
+    kind: 'qoj',
+    auth: config.auth,
+    account_id: config.account_id,
+    pool: config.pool,
+    handle: config.handle,
+  });
 
   const problemUrlFor = (remoteProblemId: string) =>
     normalizedContestId
@@ -596,8 +617,8 @@ export function createQojJudge(config: QojJudgeConfig, deps: QojJudgeDeps = {}):
       platform: 'qoj',
       baseUrl,
       origin,
-      configHandle: config.handle,
-      configAccountId: config.account_id,
+      configHandle: normalizedAuth.handle,
+      configAccountId: normalizedAuth.account_id,
       deps,
     });
   }

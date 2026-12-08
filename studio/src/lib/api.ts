@@ -121,8 +121,8 @@ export const studioApi = {
       throw error;
     }
   },
-  createProvider: (input: { id?: string; label: string; protocol: string; base_url: string; secret: string }) => api('/api/providers', providerResponseSchema, input),
-  updateProvider: (id: string, input: { label?: string; protocol?: string; base_url?: string }) => api(`/api/providers/${segment(id)}`, providerResponseSchema, input, 'PATCH'),
+  createProvider: (input: { id?: string; label: string; protocol: string; base_url: string; secret: string; supports_fast?: boolean; supports_ultrafast?: boolean }) => api('/api/providers', providerResponseSchema, input),
+  updateProvider: (id: string, input: { label?: string; protocol?: string; base_url?: string; supports_fast?: boolean; supports_ultrafast?: boolean }) => api(`/api/providers/${segment(id)}`, providerResponseSchema, input, 'PATCH'),
   rotateProvider: (id: string, secret: string) => api(`/api/providers/${segment(id)}/rotate`, providerResponseSchema, { secret }),
   deleteProvider: (id: string) => api(`/api/providers/${segment(id)}`, z.strictObject({ deleted: z.boolean() }), undefined, 'DELETE'),
   ojAccounts: () => api('/api/oj-accounts', ojAccountsResponseSchema),

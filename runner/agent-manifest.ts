@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { builtinModel, codexModel, effectiveFor, harness, harnessKind, parseNative, speedTierSchema } from './harnesses.js';
+import { builtinModel, codexModel, effectiveFor, harness, harnessKind, parseNative, resolveCodexServiceTier, speedTierSchema } from './harnesses.js';
 import { formatSchema } from './serialization.js';
 import { connectionId, type Connections } from './connections.js';
 
@@ -34,7 +34,7 @@ export async function resolveManifest(raw: unknown, store: Connections, readExte
   if (version !== adapter.version) fail(['harness', 'version'], `Requires ${adapter.label} ${adapter.version}`);
   let connection;
   try { connection = await store.get(manifestProvider(manifest)); }
-  catch { return fail(['connection'], 'Connection is unavailable; select a saved local connection'); }
+  catch { return fail([manifest.provider ? 'provider' : 'connection'], 'Provider is unavailable; select a saved local provider'); }
   const validate = <T>(schema: z.ZodType<T>, value: unknown, path: string[]) => {
     const result = schema.safeParse(value);
     if (!result.success) return fail(path.concat(result.error.issues[0]?.path.map(String) ?? []), 'Value is not supported by this harness');
@@ -58,16 +58,18 @@ export async function resolveManifest(raw: unknown, store: Connections, readExte
     base_url: connection.base_url,
     api_key_env: 'OPENAI_API_KEY',
   };
+  let explicitCodexServiceTier: 'standard' | 'fast' | 'priority' | undefined;
   const profile = kind === 'codex' ? (() => {
     const selected = validate(harness('codex').options, options, ['harness', 'options']);
     const effort = selected.reasoning_effort;
-    const serviceTier = selected.service_tier;
+    explicitCodexServiceTier = selected.service_tier && selected.service_tier !== 'default' ? selected.service_tier : undefined;
+    const effectiveServiceTier = resolveCodexServiceTier(manifest.speed_tier, selected.service_tier);
     return {
       ...common,
       harness: kind,
       model: validate(codexModel, manifest.model, ['model']),
       reasoning_effort: effort === 'default' ? undefined : effort,
-      ...(serviceTier && serviceTier !== 'default' ? { service_tier: serviceTier } : {}),
+      ...(effectiveServiceTier ? { service_tier: effectiveServiceTier } : {}),
     } as const;
   })() : {
     ...common,
@@ -87,7 +89,7 @@ export async function resolveManifest(raw: unknown, store: Connections, readExte
   }
   manifest.harness.options = profile.harness === 'codex' ? {
     ...(profile.reasoning_effort ? { reasoning_effort: profile.reasoning_effort } : {}),
-    ...(profile.service_tier ? { service_tier: profile.service_tier } : {}),
+    ...(explicitCodexServiceTier ? { service_tier: explicitCodexServiceTier } : {}),
   } : { temperature: profile.temperature };
   return { manifest, profile, native, nativeText, env, connection, effective: effectiveFor(profile, native) };
 }

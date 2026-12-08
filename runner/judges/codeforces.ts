@@ -1,7 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { exactPracticeCandidates } from '../codeforces.js';
-import type { OjAccount, OjAccountPool, OjAccounts } from '../oj-accounts.js';
+import {
+  normalizeRemoteJudgeAuth,
+  resolveEffectiveProblemMap,
+  type OjAccount,
+  type OjAccountPool,
+  type OjAccounts,
+  type RemoteJudgeAuth,
+} from '../oj-accounts.js';
 import {
   type ContestPreview,
   type ExecFileLike,
@@ -600,8 +607,11 @@ export async function previewCodeforcesContest(
 export interface CodeforcesJudgeConfig {
   contest_id: number;
   gym?: boolean;
+  auth?: RemoteJudgeAuth;
   handle?: string;
+  pool?: string;
   languages: Record<string, string | number>;
+  problems?: ReadonlyArray<{ id: string; remote_id?: string }>;
   problem_map?: Record<string, string>;
   account_id?: string;
   base_url?: string;
@@ -632,8 +642,22 @@ export function createCodeforcesJudge(
   const settlementMs = config.settlement_ms ?? CODEFORCES_DEFAULT_SETTLEMENT_MS;
   const prefix = routePrefix(gym);
 
+  const effectiveMap = config.problems
+    ? resolveEffectiveProblemMap('codeforces', config.problems, config.problem_map)
+    : config.problem_map ?? {};
   const targetFor = (problem: string) =>
-    Object.hasOwn(config.problem_map ?? {}, problem) ? config.problem_map![problem]! : problem;
+    Object.hasOwn(effectiveMap, problem) ? effectiveMap[problem]! : problem;
+
+  const hasAuthConfig = Boolean(config.auth || config.account_id || config.pool || config.handle);
+  const normalizedAuth = hasAuthConfig
+    ? normalizeRemoteJudgeAuth({
+        kind: 'codeforces',
+        auth: config.auth,
+        account_id: config.account_id,
+        pool: config.pool,
+        handle: config.handle,
+      })
+    : undefined;
 
   // Cache ONLY a verified contest check; clear on failure/cancellation so transient errors can retry.
   let checkedContest: Promise<ContestPreview> | undefined;
@@ -643,8 +667,8 @@ export function createCodeforcesJudge(
       platform: 'codeforces',
       baseUrl,
       origin,
-      configHandle: config.handle,
-      configAccountId: config.account_id,
+      configHandle: normalizedAuth?.handle,
+      configAccountId: normalizedAuth?.account_id,
       deps,
     });
   }

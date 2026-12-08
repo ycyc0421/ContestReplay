@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import type { OjAccount, OjAccountPool, OjAccounts } from '../oj-accounts.js';
+import {
+  normalizeRemoteJudgeAuth,
+  resolveEffectiveProblemMap,
+  type OjAccount,
+  type OjAccountPool,
+  type OjAccounts,
+  type RemoteJudgeAuth,
+} from '../oj-accounts.js';
 import {
   type ContestPreview,
   type ContestPreviewProblem,
@@ -285,8 +292,11 @@ export async function previewVjudgeContest(
 export interface VjudgeJudgeConfig {
   /** Present for VJudge Contest mode; omit for direct/mixed upstream problem mode. */
   contest_id?: number | string;
+  auth?: RemoteJudgeAuth;
   handle?: string;
+  pool?: string;
   languages: Record<string, string>;
+  problems?: ReadonlyArray<{ id: string; remote_id?: string }>;
   /**
    * In contest mode: maps local problem ID -> contest index (e.g. "A", "B").
    * In direct mode: maps local problem ID -> "<OJ>-<ProbNum>" (e.g. "CodeForces-1234A", "QOJ-1420").
@@ -314,16 +324,27 @@ export function createVjudgeJudge(config: VjudgeJudgeConfig, deps: VjudgeJudgeDe
   const normalizedContestId =
     config.contest_id !== undefined ? String(config.contest_id).replace(/^vjudge:/i, '').trim() : undefined;
 
+  const effectiveMap = config.problems
+    ? resolveEffectiveProblemMap('vjudge', config.problems, config.problem_map)
+    : config.problem_map ?? {};
   const targetFor = (problem: string) =>
-    Object.hasOwn(config.problem_map ?? {}, problem) ? config.problem_map![problem]! : problem;
+    Object.hasOwn(effectiveMap, problem) ? effectiveMap[problem]! : problem;
+
+  const normalizedAuth = normalizeRemoteJudgeAuth({
+    kind: 'vjudge',
+    auth: config.auth,
+    account_id: config.account_id,
+    pool: config.pool,
+    handle: config.handle,
+  });
 
   function resolveTransport() {
     return resolveAdapterTransport({
       platform: 'vjudge',
       baseUrl,
       origin,
-      configHandle: config.handle,
-      configAccountId: config.account_id,
+      configHandle: normalizedAuth.handle,
+      configAccountId: normalizedAuth.account_id,
       deps,
     });
   }

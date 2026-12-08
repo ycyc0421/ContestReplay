@@ -4,8 +4,34 @@ import { access, open, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { agentKind, agentNameSchema, manifestProvider, resolveManifest } from './agent-manifest.js';
 import { connectionProtocolSchema, Connections, endpoint } from './connections.js';
-import { builtinModel, codexModel, effectiveFor, efforts, harness, responsesServiceTier, speedTierSchema, type HarnessEnv, type NativeOverride } from './harnesses.js';
-import { defaultOriginFor, effectiveOriginFor, ojAccountId, ojHandle, ojPoolName, OjAccounts, type OjAccount, type OjPlatform } from './oj-accounts.js';
+import { builtinModel, codexModel, effectiveFor, efforts, harness, resolveCodexServiceTier, responsesServiceTier, speedTierSchema, type HarnessEnv, type NativeOverride } from './harnesses.js';
+import {
+  canonicalRemoteTarget,
+  defaultOriginFor,
+  effectiveOriginFor,
+  normalizeRemoteJudgeAuth,
+  ojAccountId,
+  ojHandle,
+  ojPoolName,
+  OjAccounts,
+  remoteJudgeAuthSchema,
+  resolveEffectivePointsKnown,
+  resolveEffectiveProblemMap,
+  type NormalizedRemoteJudgeAuth,
+  type OjAccount,
+  type OjPlatform,
+  type RemoteJudgeAuth,
+} from './oj-accounts.js';
+
+export {
+  canonicalRemoteTarget,
+  normalizeRemoteJudgeAuth,
+  remoteJudgeAuthSchema,
+  resolveEffectivePointsKnown,
+  resolveEffectiveProblemMap,
+  type NormalizedRemoteJudgeAuth,
+  type RemoteJudgeAuth,
+};
 import { protocolPresetNames, protocolPresets, resolveProtocolPreset, scoringModes } from './protocol.js';
 import { canonical, documentFormat, parseDocumentText, serializeDocument } from './serialization.js';
 import { z } from 'zod';
@@ -36,6 +62,7 @@ export const codeforcesBackend = z.strictObject({
   kind: z.literal('codeforces'),
   contest_id: version,
   gym: z.boolean().optional(),
+  auth: remoteJudgeAuthSchema.optional(),
   handle: z.string().regex(/^[A-Za-z0-9_.-]{1,50}$/).optional(),
   account_id: ojAccountId.optional(),
   pool: ojPoolName.optional(),
@@ -48,6 +75,7 @@ export const codeforcesBackend = z.strictObject({
 export const qojBackend = z.strictObject({
   kind: z.literal('qoj'),
   contest_id: remoteContestRef.optional(),
+  auth: remoteJudgeAuthSchema.optional(),
   account_id: ojAccountId.optional(),
   pool: ojPoolName.optional(),
   handle: ojHandle.optional(),
@@ -59,6 +87,7 @@ export const qojBackend = z.strictObject({
 export const vjudgeBackend = z.strictObject({
   kind: z.literal('vjudge'),
   contest_id: remoteContestRef.optional(),
+  auth: remoteJudgeAuthSchema.optional(),
   account_id: ojAccountId.optional(),
   pool: ojPoolName.optional(),
   handle: ojHandle.optional(),
@@ -73,6 +102,7 @@ export const hydroBackend = z.strictObject({
   domain: z.string().trim().min(1).max(128).optional(),
   contest_id: z.string().trim().min(1).max(128).optional(),
   live_contest: z.boolean().optional(),
+  auth: remoteJudgeAuthSchema.optional(),
   account_id: ojAccountId.optional(),
   pool: ojPoolName.optional(),
   handle: ojHandle.optional(),
@@ -81,13 +111,17 @@ export const hydroBackend = z.strictObject({
   settlement_ms: settlementMsSchema.optional(),
 });
 const problem = z.strictObject({ id, max_points: version });
+const contestProblem = problem.extend({
+  remote_id: remoteProblemTarget.optional(),
+  points_verified: z.boolean().optional(),
+});
 const unique = (problems: { id: string; max_points: number }[]) => new Set(problems.map(p => p.id)).size === problems.length &&
   Number.isSafeInteger(problems.reduce((sum, p) => sum + p.max_points, 0));
 export const contestSchema = z.strictObject({ schema_version: z.literal(2), ...common,
   // Only PDF entrypoints are executable today; ordered supporting files are optional.
   materials: z.strictObject({ entrypoint: artifact.extend({ kind: z.literal('pdf') }),
     attachments: z.array(artifact.extend({ name: id.refine(n => n !== 'problems.pdf') })).max(32).default([]) }),
-  problems: z.array(problem).min(1).max(100).refine(unique, 'Invalid problem set').optional(),
+  problems: z.array(contestProblem).min(1).max(100).refine(unique, 'Invalid problem set').optional(),
   judge: z.discriminatedUnion('kind', [localBackend, codeforcesBackend, qojBackend, vjudgeBackend, hydroBackend]),
   rules: z.strictObject({
     time_limit_ms: z.number().int().min(1000).max(8 * 60 * 60_000).default(900_000),
@@ -96,19 +130,44 @@ export const contestSchema = z.strictObject({ schema_version: z.literal(2), ...c
     scoring_mode: z.enum(scoringModes).optional(),
   }).default({ time_limit_ms: 900_000, max_submissions: 100 }),
 }).superRefine((value, ctx) => {
-  if (value.judge.kind !== 'local' && value.judge.account_id && value.judge.pool) {
+  if (value.judge.kind === 'local') {
+    if (value.problems?.some(p => p.remote_id !== undefined)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['problems'],
+        message: 'Local judge problems cannot specify remote_id',
+      });
+    }
+    return;
+  }
+  try {
+    normalizeRemoteJudgeAuth(value.judge);
+  } catch (err) {
     ctx.addIssue({
       code: 'custom',
-      path: ['judge', 'pool'],
-      message: 'Specify either account_id or pool, not both',
+      path: ['judge', value.judge.auth ? 'auth' : value.judge.pool ? 'pool' : 'handle'],
+      message: err instanceof Error ? err.message : 'Invalid remote judge auth configuration',
     });
   }
-  if (value.judge.kind === 'codeforces' && !value.judge.handle && !value.judge.account_id && !value.judge.pool) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['judge', 'handle'],
-      message: 'Codeforces judge requires at least one of handle, account_id, or pool',
-    });
+  if (value.problems) {
+    try {
+      resolveEffectiveProblemMap(value.judge.kind, value.problems, value.judge.problem_map);
+    } catch (err) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['problems'],
+        message: err instanceof Error ? err.message : 'Invalid remote problem mapping',
+      });
+    }
+    try {
+      resolveEffectivePointsKnown(value.judge, value.problems);
+    } catch (err) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['judge', 'points_known'],
+        message: err instanceof Error ? err.message : 'Conflicting points verification metadata',
+      });
+    }
   }
 });
 export const judgeSchema = z.strictObject({ schema_version: z.literal(1),
@@ -137,12 +196,6 @@ export const harnessVersion = (kind: AgentProfile['harness']) => harness(kind).v
 export const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 
 export type RemoteJudgeConfig = Exclude<z.infer<typeof contestSchema>['judge'], { kind: 'local' }>;
-
-export function canonicalRemoteTarget(kind: OjPlatform, rawTarget: string): string {
-  const trimmed = rawTarget.trim();
-  if (kind === 'qoj') return trimmed.replace(/^qoj:/i, '').trim();
-  return trimmed;
-}
 
 function canonicalRemoteContestId(judge: RemoteJudgeConfig): string | number | undefined {
   if (judge.contest_id === undefined) return undefined;
@@ -197,12 +250,13 @@ export function selectMatchingOjAccounts(
   candidates: readonly OjAccount[],
   targetOrigin: string,
 ): OjAccount[] {
+  const normalized = normalizeRemoteJudgeAuth(judge, { requireCodeforcesAuth: false });
   return candidates.filter(acc => {
     if (acc.platform !== judge.kind || !acc.ready) return false;
     if (effectiveOriginFor(acc) !== targetOrigin) return false;
-    if (judge.account_id && acc.id !== judge.account_id) return false;
-    if (!judge.account_id && judge.pool && acc.pool !== judge.pool) return false;
-    if (judge.handle && acc.handle.toLowerCase() !== judge.handle.toLowerCase()) return false;
+    if (normalized.account_id && acc.id !== normalized.account_id) return false;
+    if (!normalized.account_id && normalized.pool && acc.pool !== normalized.pool) return false;
+    if (normalized.handle && acc.handle.toLowerCase() !== normalized.handle.toLowerCase()) return false;
     return true;
   });
 }
@@ -219,46 +273,47 @@ export async function resolveOjAccountPolicy(
     throw new Error(`${judge.kind} requires base_url`);
   }
 
-  if (judge.account_id && judge.pool) {
-    throw new Error('Contest judge cannot specify both account_id and pool');
-  }
+  const normalized = normalizeRemoteJudgeAuth(judge, { requireCodeforcesAuth: false });
 
-  if (judge.account_id) {
-    const acc = await accounts.get(judge.account_id);
+  if (normalized.account_id) {
+    const acc = await accounts.get(normalized.account_id);
     if (acc.platform !== judge.kind) {
-      throw new Error(`OJ account ${judge.account_id} belongs to ${acc.platform}, expected ${judge.kind}`);
+      throw new Error(`OJ account ${normalized.account_id} belongs to ${acc.platform}, expected ${judge.kind}`);
     }
     const bound = effectiveOriginFor(acc);
     if (bound !== targetOrigin) {
-      throw new Error(`OJ account ${judge.account_id} origin (${bound ?? 'none'}) does not match ${targetOrigin}`);
+      throw new Error(`OJ account ${normalized.account_id} origin (${bound ?? 'none'}) does not match ${targetOrigin}`);
     }
-    if (judge.handle && acc.handle.toLowerCase() !== judge.handle.toLowerCase()) {
-      throw new Error(`OJ account ${judge.account_id} handle (${acc.handle}) does not match ${judge.handle}`);
+    if (normalized.handle && acc.handle.toLowerCase() !== normalized.handle.toLowerCase()) {
+      throw new Error(`OJ account ${normalized.account_id} handle (${acc.handle}) does not match ${normalized.handle}`);
     }
     if (!acc.ready) {
-      throw new Error(`OJ account ${judge.account_id} is not ready (credential or submitter unavailable)`);
+      throw new Error(`OJ account ${normalized.account_id} is not ready (credential or submitter unavailable)`);
     }
     return { mode: 'account_pool', targetOrigin, matchedAccounts: [acc] };
   }
 
-  if (judge.pool) {
-    const poolAccounts = await accounts.listPool(judge.kind, judge.pool);
+  if (normalized.pool) {
+    const poolAccounts = await accounts.listPool(judge.kind, normalized.pool);
     const matched = selectMatchingOjAccounts(judge, poolAccounts, targetOrigin);
     if (!matched.length) {
-      throw new Error(`No ready ${judge.kind} OJ accounts in pool "${judge.pool}"`);
+      throw new Error(`No ready ${judge.kind} OJ accounts in pool "${normalized.pool}"`);
     }
     return { mode: 'account_pool', targetOrigin, matchedAccounts: matched };
   }
 
-  // Neither account_id nor pool: first look for ready stored accounts matching (platform, targetOrigin, optional handle).
-  const storedCandidates = await accounts.listPool(judge.kind).catch(() => []);
-  const matchedStored = selectMatchingOjAccounts(judge, storedCandidates, targetOrigin);
-  if (matchedStored.length > 0) {
-    return { mode: 'account_pool', targetOrigin, matchedAccounts: matchedStored };
+  // Unless canonical auth.mode === 'env' was explicitly selected, first look for ready stored accounts
+  // matching (platform, targetOrigin, optional handle).
+  if (!normalized.explicit_env) {
+    const storedCandidates = await accounts.listPool(judge.kind).catch(() => []);
+    const matchedStored = selectMatchingOjAccounts(judge, storedCandidates, targetOrigin);
+    if (matchedStored.length > 0) {
+      return { mode: 'account_pool', targetOrigin, matchedAccounts: matchedStored };
+    }
   }
 
-  // Legacy env fallback is ONLY allowed when judge.handle is explicitly set.
-  if (judge.handle) {
+  // Env fallback is allowed when handle is set (legacy flat handle or canonical auth.mode === 'env').
+  if (normalized.handle) {
     const prefix = OJ_ENV_PREFIX[judge.kind];
     const envExec = process.env[`CR_${prefix}_SUBMITTER`]?.trim();
     if (envExec) {
@@ -310,7 +365,11 @@ function json(bytes: Buffer, path: string): unknown {
 export function validated<T>(schema: z.ZodType<T>, value: unknown, path: string): T {
   const result = schema.safeParse(value);
   if (result.success) return result.data;
-  throw new Error(`Invalid config: ${path}: ${result.error.issues.map(i => `${i.path.join('.') || '(root)'} (${i.code})`).join(', ')}`);
+  throw new Error(`Invalid config: ${path}: ${result.error.issues.map(i =>
+    i.code === 'custom'
+      ? `${i.path.join('.') || '(root)'}: ${i.message}`
+      : `${i.path.join('.') || '(root)'} (${i.code})`,
+  ).join(', ')}`);
 }
 export type ContestArtifactReader = (
   baseDir: string,
@@ -360,6 +419,9 @@ export async function resolveContest(
   }
   let localJudge: z.infer<typeof judgeSchema> | undefined;
   let judgePath: string | undefined;
+  let effectiveProblemMap: Record<string, string> | undefined;
+  let effectivePointsKnown: boolean | undefined;
+  let normalizedAuth: RemoteJudgeAuth | undefined;
   if (v.judge.kind === 'local') {
     const answerFile = await artifactReader(base, v.judge.answers, 4_000_000, 'answers');
     judgePath = answerFile.path;
@@ -373,24 +435,15 @@ export async function resolveContest(
     if (!v.problems || !Object.keys(remoteJudge.languages).length) {
       throw new Error(`${remoteJudge.kind} requires explicit problems and language IDs`);
     }
-    const mapping = remoteJudge.problem_map ?? {};
-    if (Object.keys(mapping).some(key => !v.problems!.some(p => p.id === key))) {
-      throw new Error(`Unknown problem in ${remoteJudge.kind} mapping`);
-    }
-    const targets = v.problems.map(p =>
-      canonicalRemoteTarget(remoteJudge.kind, Object.hasOwn(mapping, p.id) ? mapping[p.id]! : p.id),
-    );
-    const targetPattern = remoteJudge.kind === 'codeforces' ? /^[A-Za-z0-9]{1,12}$/ : /^[A-Za-z0-9._:/-]{1,128}$/;
-    if (new Set(targets).size !== targets.length || targets.some(t => !targetPattern.test(t))) {
-      throw new Error(`Invalid or duplicate ${remoteJudge.kind} target`);
-    }
+    effectiveProblemMap = resolveEffectiveProblemMap(remoteJudge.kind, v.problems, remoteJudge.problem_map);
+    effectivePointsKnown = resolveEffectivePointsKnown(remoteJudge, v.problems);
+    normalizedAuth = normalizeRemoteJudgeAuth(remoteJudge).auth;
   }
   const contest = { ...v, problems: v.problems!, statement: v.materials.entrypoint };
   const judgeDefinition = v.judge.kind === 'local'
     ? { kind: v.judge.kind, sha256: v.judge.answers.sha256 }
     : (() => {
         const remoteJudge = v.judge;
-        const mapping = remoteJudge.problem_map ?? {};
         const canonicalContestId = canonicalRemoteContestId(remoteJudge);
         const normalizedDomain = remoteJudge.kind === 'hydro' ? remoteJudge.domain?.trim() : undefined;
         return {
@@ -400,19 +453,20 @@ export async function resolveContest(
           ...(remoteJudge.kind === 'codeforces' && remoteJudge.gym ? { gym: true } : {}),
           ...(remoteJudge.kind === 'hydro' && normalizedDomain && normalizedDomain !== 'system' ? { domain: normalizedDomain } : {}),
           ...(remoteJudge.kind === 'hydro' && remoteJudge.live_contest ? { live_contest: true } : {}),
-          problem_map: v.problems!.map(p => [
-            p.id,
-            canonicalRemoteTarget(remoteJudge.kind, Object.hasOwn(mapping, p.id) ? mapping[p.id]! : p.id),
-          ]),
+          problem_map: v.problems!.map(p => [p.id, effectiveProblemMap![p.id]!]),
           languages: Object.entries(remoteJudge.languages)
             .map(([lang, remoteId]) => [lang, String(remoteId)] as const)
             .sort(([a], [b]) => a.localeCompare(b)),
         };
       })();
+  const normalizedProblemsForRevision = v.problems!.map(({ id, max_points }) => ({ id, max_points }));
   const contestRevision = sha256(JSON.stringify({ materials: [paper.hash, ...v.materials.attachments.map(a => [a.name, a.sha256])],
-    problems: v.problems, rules: v.rules, judge: judgeDefinition }));
+    problems: normalizedProblemsForRevision, rules: v.rules, judge: judgeDefinition }));
   return { contest, contestPath, contestRevision, contestDigest: sha256(JSON.stringify(v)), pdf: paper.bytes, attachments,
-    judge: localJudge ?? { schema_version: 1 as const, problems: [] }, pdfPath: paper.path, judgePath };
+    judge: localJudge ?? { schema_version: 1 as const, problems: [] }, pdfPath: paper.path, judgePath,
+    ...(effectiveProblemMap ? { effectiveProblemMap } : {}),
+    ...(effectivePointsKnown !== undefined ? { pointsKnown: effectivePointsKnown } : {}),
+    ...(normalizedAuth ? { judgeAuth: normalizedAuth } : {}) };
 }
 export async function loadContest(contestFile: string) {
   const contestPath = resolve(contestFile);
@@ -484,6 +538,12 @@ export async function resolveLoadedAgent(
       raw = { ...parsedLegacy, id: legacy.agent_id, harness: legacy.harness.kind };
     }
     profile = validated(agentSchema, raw, agentPath);
+    if (profile.harness === 'codex') {
+      const derivedServiceTier = resolveCodexServiceTier(profile.speed_tier, profile.service_tier);
+      if (derivedServiceTier !== undefined && profile.service_tier === undefined) {
+        profile = { ...profile, service_tier: derivedServiceTier };
+      }
+    }
   }
   const agent = { agent_id: profile.id, harness: { kind: profile.harness, version: harnessVersion(profile.harness) } };
   return {
@@ -501,7 +561,7 @@ export async function loadAgent(agentFile: string, store = new Connections()) {
 export async function loadInputs(contestFile: string, agentFile: string, store?: Connections) {
   return { ...await loadContest(contestFile), ...await loadAgent(agentFile, store) };
 }
-export function revisionFor(profile: AgentProfile, effectiveDigest: string, image: string, protocol: string) {
+export function revisionFor(profile: AgentProfile, effectiveDigest: string, image: string, _protocol?: string) {
   return sha256(canonical({
     harness: profile.harness,
     version: harnessVersion(profile.harness),
@@ -510,13 +570,12 @@ export function revisionFor(profile: AgentProfile, effectiveDigest: string, imag
     api: profile.api,
     ...(profile.speed_tier && profile.speed_tier !== 'standard' ? { speed_tier: profile.speed_tier } : {}),
     effective_sha256: effectiveDigest,
-    adapter: '0.3.0',
+    adapter: '0.4.0',
     image,
-    protocol,
   }));
 }
-export function agentRevision(inputs: Pick<Awaited<ReturnType<typeof loadAgent>>, 'profile' | 'effectiveDigest'>, image: string, protocol: string) {
-  return revisionFor(inputs.profile, inputs.effectiveDigest, image, protocol);
+export function agentRevision(inputs: Pick<Awaited<ReturnType<typeof loadAgent>>, 'profile' | 'effectiveDigest'>, image: string, _protocol?: string) {
+  return revisionFor(inputs.profile, inputs.effectiveDigest, image);
 }
 export async function modelKey({profile, connection}: { profile: AgentProfile; connection?: string }, store = new Connections()) {
   if (connection) return store.key(connection, profile);

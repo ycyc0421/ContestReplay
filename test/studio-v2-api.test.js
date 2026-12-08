@@ -150,13 +150,13 @@ test('Studio v2 API: capabilities, OJ accounts CRUD + delete guard, push targets
     },
   });
   assert.equal(savedCf.status, 201, savedCf.text);
-  assert.ok(savedCf.value.path.endsWith('contests/cf-ref-guard.json'));
+  assert.ok(savedCf.value.path.endsWith('contests/cf-ref-guard/contest.json'));
 
   const blockedDelete = await req('/api/oj-accounts/cf-1', { method: 'DELETE' });
   assert.equal(blockedDelete.status, 409, 'Referenced OJ account must not be deleted');
 
   // Remove contest -> now OJ account delete succeeds
-  const delContest = await req('/api/contests/item?path=contests/cf-ref-guard.json', { method: 'DELETE' });
+  const delContest = await req('/api/contests/item?path=contests/cf-ref-guard/contest.json', { method: 'DELETE' });
   assert.equal(delContest.status, 200);
   const delOj = await req('/api/oj-accounts/cf-1', { method: 'DELETE' });
   assert.equal(delOj.status, 200);
@@ -374,7 +374,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
   assert.deepEqual(previewRes.value.problem_map_suggestion.problem_map, { '1': 'A', '2': 'B' });
   assert.ok(previewRes.value.language_presets.length > 0);
 
-  // Managed save (no file field) -> saves to contests/qoj-r42.json
+  // Managed save (no file field) -> saves to contests/qoj-r42/contest.json
   const savedQoj = await req('/api/contests', {
     body: {
       document: {
@@ -396,7 +396,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
     },
   });
   assert.equal(savedQoj.status, 201, savedQoj.text);
-  assert.ok(savedQoj.value.path.endsWith('contests/qoj-r42.json'));
+  assert.ok(savedQoj.value.path.endsWith('contests/qoj-r42/contest.json'));
 
   // Managed local contest save + GET item visibility gating + PUT update
   const matLocal = await uploadMat('local-r1', 'local.pdf', pdfBytes, 'entrypoint');
@@ -416,12 +416,12 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
   assert.equal(savedLocal.status, 201, savedLocal.text);
 
   // Plain GET without X-CR-Studio / include_judge omits local accepted answers
-  const plainGet = await req('/api/contests/item?path=contests/local-r1.json');
+  const plainGet = await req('/api/contests/item?path=contests/local-r1/contest.json');
   assert.equal(plainGet.status, 200);
   assert.equal(plainGet.value.judge, undefined);
 
   // Studio GET with include_judge=1 returns judge answers for local editing
-  const editGet = await req('/api/contests/item?path=contests/local-r1.json&include_judge=1');
+  const editGet = await req('/api/contests/item?path=contests/local-r1/contest.json&include_judge=1');
   assert.equal(editGet.status, 200);
   assert.equal(editGet.value.judge.problems[0].accepted_answers[0], '42');
 
@@ -429,7 +429,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
   const putLocal = await req('/api/contests/item', {
     method: 'PUT',
     body: {
-      path: 'contests/local-r1.json',
+      path: 'contests/local-r1/contest.json',
       document: {
         schema_version: 2,
         contest_id: 'local-r1',
@@ -442,7 +442,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
     },
   });
   assert.equal(putLocal.status, 200, putLocal.text);
-  assert.equal((await req('/api/contests/item?path=contests/local-r1.json&include_judge=1')).value.judge.problems[0].accepted_answers[0], '99');
+  assert.equal((await req('/api/contests/item?path=contests/local-r1/contest.json&include_judge=1')).value.judge.problems[0].accepted_answers[0], '99');
 
   // Delete single material + cleanup orphans
   const delSingle = await req('/api/contests/materials', {
@@ -461,7 +461,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
 
   // 3. Preflight Doctor: passes for valid Codex + QOJ cell
   const preflightOk = await req('/api/preflight', {
-    body: { cells: [{ agent: 'agents/gpt-base.toml', contest: 'contests/qoj-r42.json' }] },
+    body: { cells: [{ agent: 'agents/gpt-base.toml', contest: 'contests/qoj-r42/contest.json' }] },
   });
   assert.equal(preflightOk.status, 200, preflightOk.text);
   assert.equal(preflightOk.value.ok, true);
@@ -482,7 +482,7 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
   };
   assert.equal((await req('/api/agents', { body: { document: builtinDoc } })).status, 201);
   const preflightBad = await req('/api/preflight', {
-    body: { cells: [{ agent: 'agents/builtin-1.toml', contest: 'contests/qoj-r42.json' }] },
+    body: { cells: [{ agent: 'agents/builtin-1.toml', contest: 'contests/qoj-r42/contest.json' }] },
   });
   assert.equal(preflightBad.status, 200);
   assert.equal(preflightBad.value.ok, false);
@@ -979,17 +979,17 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
     },
   });
   assert.equal(goodLocal.status, 201, goodLocal.text);
-  const v1ContestGet = await req('/api/contests/item?path=contests/atomic-local.json&include_judge=1');
+  const v1ContestGet = await req('/api/contests/item?path=contests/atomic-local/contest.json&include_judge=1');
   assert.equal(v1ContestGet.status, 200);
   contestItemResponseSchema.parse(v1ContestGet.value);
   const v1JudgeRel = v1ContestGet.value.document.judge.answers.path;
-  const v1JudgeFull = join(base, 'contests', v1JudgeRel);
+  const v1JudgeFull = join(base, 'contests', 'atomic-local', v1JudgeRel);
 
   // Failing PUT (invalid PDF path) must leave old manifest and answers untouched
   const failedPut = await req('/api/contests/item', {
     method: 'PUT',
     body: {
-      path: 'contests/atomic-local.json',
+      path: 'contests/atomic-local/contest.json',
       document: {
         schema_version: 2,
         contest_id: 'atomic-local',
@@ -1002,7 +1002,7 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
     },
   });
   assert.equal(failedPut.status, 404);
-  const stillV1 = await req('/api/contests/item?path=contests/atomic-local.json&include_judge=1');
+  const stillV1 = await req('/api/contests/item?path=contests/atomic-local/contest.json&include_judge=1');
   assert.equal(stillV1.value.document.title, 'Atomic Local v1');
   assert.equal(stillV1.value.judge.problems[0].accepted_answers[0], '42');
 
@@ -1010,7 +1010,7 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
   const goodPut = await req('/api/contests/item', {
     method: 'PUT',
     body: {
-      path: 'contests/atomic-local.json',
+      path: 'contests/atomic-local/contest.json',
       document: {
         schema_version: 2,
         contest_id: 'atomic-local',
@@ -1023,9 +1023,9 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
     },
   });
   assert.equal(goodPut.status, 200, goodPut.text);
-  assert.equal(goodPut.value.path, 'contests/atomic-local.json', 'PUT /api/contests/item must return relative path');
+  assert.equal(goodPut.value.path, 'contests/atomic-local/contest.json', 'PUT /api/contests/item must return relative path');
   assert.ok(!goodPut.value.path.startsWith('/'));
-  const v2ContestGet = await req('/api/contests/item?path=contests/atomic-local.json&include_judge=1');
+  const v2ContestGet = await req('/api/contests/item?path=contests/atomic-local/contest.json&include_judge=1');
   assert.notEqual(v2ContestGet.value.document.judge.answers.path, v1JudgeRel, 'Updated answers must use a new immutable filename');
   const oldJudgeDisk = JSON.parse(await readFile(v1JudgeFull, 'utf8'));
   assert.equal(oldJudgeDisk.problems[0].accepted_answers[0], '42', 'Old immutable answer file must remain intact');
@@ -1175,7 +1175,7 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
   assert.equal((await req('/api/oj-accounts/cf-h1', { method: 'DELETE' })).status, 409, 'Contest referencing handle must block account delete');
 
   // Remove handle contest, then add a queued batch job referencing a contest using platform-default CF -> still blocks delete!
-  assert.equal((await req('/api/contests/item?path=contests/cf-handle-ref.json', { method: 'DELETE' })).status, 200);
+  assert.equal((await req('/api/contests/item?path=contests/cf-handle-ref/contest.json', { method: 'DELETE' })).status, 200);
   const activeCfContestPath = join(dir, 'external-cf-contest.json');
   await writeFile(
     activeCfContestPath,

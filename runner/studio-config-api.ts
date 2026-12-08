@@ -46,6 +46,7 @@ import {
   inferProblemMap,
   languagePresetsFor,
   listJudgeBackends,
+  normalizeRemoteJudgeAuth,
   OjAccountError,
   ojAccountId,
   ojAccountResponseSchema,
@@ -55,6 +56,7 @@ import {
   patchOjAccountSchema,
   previewContest as defaultPreviewContest,
   probeOjAccountSession as defaultProbeOjAccount,
+  remoteJudgeAuthSchema,
   rotateOjAccountSchema,
   type OjAccount,
   type OjPlatform,
@@ -86,11 +88,12 @@ const agentRequest = z.strictObject({
 });
 
 const agentUpdateRequest = z.strictObject({
-  path: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096).optional(),
+  id: connectionId.optional(),
   document: z.unknown(),
   format: formatSchema.optional(),
   native_config: nativeConfigSchema.optional(),
-});
+}).refine(v => Boolean(v.path || v.id), 'Specify path or id');
 
 const agentCloneRequest = z.strictObject({
   source_path: z.string().min(1).max(4096),
@@ -313,6 +316,62 @@ async function scanWorkspaceConfigFiles(base: string, root: string, extensions: 
   return found;
 }
 
+async function resolveAgentPathById(base: string, root: string, agentId: string): Promise<string> {
+  const validId = connectionId.parse(agentId);
+  const realBase = await realpath(base);
+  const files = await scanWorkspaceConfigFiles(
+    base,
+    root,
+    /\.(toml|yaml|yml|json)$/i,
+    () => new FieldError(['id'], 'Workspace too large to resolve Agent by id', 409),
+  );
+  const matches: string[] = [];
+  for (const fullPath of files) {
+    if (isReservedNonManifestFilename(fullPath)) continue;
+    try {
+      const format = documentFormat(fullPath);
+      const bytes = await readWorkspaceFileNoFollow(fullPath, 1_000_000, 'id');
+      const parsed = parseDocumentText(bytes.toString('utf8'), format);
+      assertAgentDocument(fullPath, parsed, 'id');
+      const obj = parsed as Record<string, unknown>;
+      const logicalId = typeof obj.id === 'string' ? obj.id : typeof obj.agent_id === 'string' ? obj.agent_id : undefined;
+      if (logicalId === validId) matches.push(fullPath);
+    } catch {
+      // Skip non-agent or unreadable files.
+    }
+  }
+  if (matches.length === 0) throw new FieldError(['id'], 'Agent not found', 404);
+  if (matches.length > 1) throw new FieldError(['id'], 'Multiple Agents share this id; specify path', 409);
+  return relative(realBase, matches[0]!);
+}
+
+async function resolveContestPathById(base: string, root: string, contestId: string): Promise<string> {
+  const validId = identifierSchema.parse(contestId);
+  const realBase = await realpath(base);
+  const files = await scanWorkspaceConfigFiles(
+    base,
+    root,
+    /\.json$/i,
+    () => new FieldError(['id'], 'Workspace too large to resolve Contest by id', 409),
+  );
+  const matches: string[] = [];
+  for (const fullPath of files) {
+    if (isReservedNonManifestFilename(fullPath)) continue;
+    try {
+      const bytes = await readWorkspaceFileNoFollow(fullPath, 1_000_000, 'id');
+      const parsed: unknown = JSON.parse(bytes.toString('utf8'));
+      assertContestDocument(fullPath, parsed, 'id');
+      const obj = parsed as Record<string, unknown>;
+      if (obj.contest_id === validId) matches.push(fullPath);
+    } catch {
+      // Skip non-contest or unreadable files.
+    }
+  }
+  if (matches.length === 0) throw new FieldError(['id'], 'Contest not found', 404);
+  if (matches.length > 1) throw new FieldError(['id'], 'Multiple Contests share this id; specify path', 409);
+  return relative(realBase, matches[0]!);
+}
+
 async function workspaceReferences(base: string, root: string, id: string) {
   const files = await scanWorkspaceConfigFiles(
     base,
@@ -354,7 +413,26 @@ function contestJudgeReferencesAccount(
 ): boolean {
   if (!judgeRaw || typeof judgeRaw !== 'object' || Array.isArray(judgeRaw)) return false;
   const judge = judgeRaw as Record<string, unknown>;
-  if (judge.account_id === target.id) return true;
+  const rawAuth = judge.auth && typeof judge.auth === 'object' && !Array.isArray(judge.auth)
+    ? remoteJudgeAuthSchema.safeParse(judge.auth).data
+    : undefined;
+  let normalized: { account_id?: string; pool?: string; handle?: string; explicit_env: boolean };
+  try {
+    normalized = normalizeRemoteJudgeAuth({
+      auth: rawAuth,
+      account_id: typeof judge.account_id === 'string' ? judge.account_id : undefined,
+      pool: typeof judge.pool === 'string' ? judge.pool : undefined,
+      handle: typeof judge.handle === 'string' ? judge.handle : undefined,
+    });
+  } catch {
+    normalized = {
+      account_id: typeof judge.account_id === 'string' ? judge.account_id : undefined,
+      pool: typeof judge.pool === 'string' ? judge.pool : undefined,
+      handle: typeof judge.handle === 'string' ? judge.handle : undefined,
+      explicit_env: false,
+    };
+  }
+  if (normalized.account_id === target.id) return true;
   if (judge.kind !== target.platform) return false;
   const platform = target.platform;
   const targetOrigin = effectiveOriginFor(target);
@@ -362,30 +440,31 @@ function contestJudgeReferencesAccount(
   const originMatches = !contestOrigin || !targetOrigin || targetOrigin === contestOrigin;
   if (!originMatches) return false;
 
-  if (typeof judge.pool === 'string' && !judge.account_id) {
-    if (target.pool !== judge.pool) return false;
-    if (typeof judge.handle === 'string' && target.handle.toLowerCase() !== judge.handle.trim().toLowerCase()) return false;
+  if (normalized.pool && !normalized.account_id) {
+    if (target.pool !== normalized.pool) return false;
+    if (normalized.handle && target.handle.toLowerCase() !== normalized.handle.trim().toLowerCase()) return false;
     if (isActiveJob) return true;
     // Block deleting the last ready account serving a referenced pool.
     const hasReplacement = allAccounts.some(acc =>
       acc.id !== target.id &&
       acc.platform === platform &&
-      acc.pool === judge.pool &&
-      (typeof judge.handle !== 'string' || acc.handle.toLowerCase() === judge.handle.trim().toLowerCase()) &&
+      acc.pool === normalized.pool &&
+      (!normalized.handle || acc.handle.toLowerCase() === normalized.handle.trim().toLowerCase()) &&
       acc.ready &&
       (!contestOrigin || effectiveOriginFor(acc) === contestOrigin),
     );
     return !hasReplacement;
   }
 
-  if (typeof judge.handle === 'string' && !judge.account_id && !judge.pool) {
-    return target.handle.toLowerCase() === judge.handle.trim().toLowerCase();
+  if (normalized.handle && !normalized.account_id && !normalized.pool) {
+    if (normalized.explicit_env) return false;
+    return target.handle.toLowerCase() === normalized.handle.trim().toLowerCase();
   }
 
   // Platform-default selection (no account_id/pool/handle):
   // - Active/queued jobs may lease any matching account.
   // - Saved workspace contests (QOJ/VJudge/Hydro) block deleting the last ready account matching (platform, contestOrigin).
-  if (!judge.account_id && !judge.pool && !judge.handle) {
+  if (!normalized.account_id && !normalized.pool && !normalized.handle && !normalized.explicit_env) {
     if (isActiveJob) return true;
     const hasReplacement = allAccounts.some(acc =>
       acc.id !== target.id &&
@@ -823,7 +902,7 @@ async function resolveAgentForWrite(
     warnings.push('Harness image unavailable; the exact run revision will be computed when planning');
     return undefined;
   });
-  const revision = image ? revisionFor(agent.profile, effectiveDigest, image, protocolDigest) : undefined;
+  const revision = image ? revisionFor(agent.profile, effectiveDigest, image) : undefined;
   const manifest = agent.manifest;
   const serialized = format ? serializeDocument(manifest, format) : undefined;
   const digests = {
@@ -863,7 +942,8 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
       if (match[3]) {
         if (modern && method === 'POST') return { data: await describe(await store.rotate(id, rotateConnectionSchema.parse(await body()).secret)) };
       } else {
-        if (method === 'PATCH') return { data: await describe(await store.patch(id, patchConnectionSchema.parse(await body()))) };
+        if (method === 'GET') return { data: await describe(await store.get(id)) };
+        if (method === 'PATCH' || method === 'PUT') return { data: await describe(await store.patch(id, patchConnectionSchema.parse(await body()))) };
         if (method === 'DELETE') {
           await store.remove(id, key => workspaceReferences(base, root, key));
           return { data: { deleted: true } };
@@ -934,12 +1014,14 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
     }
   }
 
-  // Agent item read / update / delete
+  // Agent item read / update / delete (supports path or logical id)
   if (path === '/api/agents/item') {
     if (method === 'GET') {
-      const relPath = url.searchParams.get('path');
-      if (!relPath) throw new FieldError(['path'], 'Query parameter path is required');
-      const { target, format, bytes, parsed } = await readStudioAgentFile(base, root, relPath, 'path');
+      const qPath = url.searchParams.get('path');
+      const qId = url.searchParams.get('id');
+      const relPath = qPath ?? (qId ? await resolveAgentPathById(base, root, qId) : null);
+      if (!relPath) throw new FieldError(['path'], 'Query parameter path or id is required');
+      const { target, format, bytes, parsed } = await readStudioAgentFile(base, root, relPath, qPath ? 'path' : 'id');
       const realBase = await realpath(base);
       const realRoot = await resolveRealPathOrAncestor(root);
       const loaded = await resolveLoadedAgent(
@@ -976,7 +1058,8 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
     }
     if (method === 'PUT') {
       const input = agentUpdateRequest.parse(await body());
-      const { target, format: detected } = await readStudioAgentFile(base, root, input.path, 'path');
+      const relPath = input.path ?? await resolveAgentPathById(base, root, input.id!);
+      const { target, format: detected } = await readStudioAgentFile(base, root, relPath, input.path ? 'path' : 'id');
       const format = input.format ?? detected;
       if (detected !== format) throw new FieldError(['format'], 'File extension does not match selected manifest format');
       const raw = z.record(z.string(), z.unknown()).parse(input.document);
@@ -995,9 +1078,11 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
       };
     }
     if (method === 'DELETE') {
-      const relPath = url.searchParams.get('path');
-      if (!relPath) throw new FieldError(['path'], 'Query parameter path is required');
-      const { target } = await readStudioAgentFile(base, root, relPath, 'path');
+      const qPath = url.searchParams.get('path');
+      const qId = url.searchParams.get('id');
+      const relPath = qPath ?? (qId ? await resolveAgentPathById(base, root, qId) : null);
+      if (!relPath) throw new FieldError(['path'], 'Query parameter path or id is required');
+      const { target } = await readStudioAgentFile(base, root, relPath, qPath ? 'path' : 'id');
       const realBase = await realpath(base);
       await store.unregisterAndDelete(target, () => rm(target));
       return { data: { deleted: true, path: relative(realBase, target) } };
@@ -1225,12 +1310,14 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
     };
   }
 
-  // Contest item read / update / delete
+  // Contest item read / update / delete (supports path or logical id)
   if (path === '/api/contests/item') {
     if (method === 'GET') {
-      const relPath = url.searchParams.get('path');
-      if (!relPath) throw new FieldError(['path'], 'Query parameter path is required');
-      const target = await existingWorkspaceFile(base, relPath, 'path', root);
+      const qPath = url.searchParams.get('path');
+      const qId = url.searchParams.get('id');
+      const relPath = qPath ?? (qId ? await resolveContestPathById(base, root, qId) : null);
+      if (!relPath) throw new FieldError(['path'], 'Query parameter path or id is required');
+      const target = await existingWorkspaceFile(base, relPath, qPath ? 'path' : 'id', root);
       if (extname(target) !== '.json') throw new FieldError(['path'], 'Contest manifest must end in .json');
       const bytes = await readWorkspaceFileNoFollow(target);
       let parsed: unknown;
@@ -1257,19 +1344,32 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
             judge_kind: loaded.value.contest.judge.kind,
             protocol_preset: resolveProtocolPreset(loaded.value.contest.rules),
             scoring_mode: resolveScoringMode(loaded.value.contest.rules),
+            ...(loaded.value.judgeAuth ? { auth: loaded.value.judgeAuth } : {}),
+            ...(loaded.value.pointsKnown !== undefined ? { points_known: loaded.value.pointsKnown } : {}),
           } : {}),
           ...(includeLocalJudge ? { judge: loaded.value.judge } : {}),
         },
       };
     }
     if (method === 'PUT') {
-      return { data: await updateContestDocument(root, base, await body(), signal) };
+      const payload = await body();
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const obj = payload as Record<string, unknown>;
+        if (!obj.path && typeof obj.id === 'string') {
+          const resolvedRel = await resolveContestPathById(base, root, obj.id);
+          const { id: _ignoredId, ...rest } = obj;
+          return { data: await updateContestDocument(root, base, { ...rest, path: resolvedRel }, signal) };
+        }
+      }
+      return { data: await updateContestDocument(root, base, payload, signal) };
     }
     if (method === 'DELETE') {
-      const relPath = url.searchParams.get('path');
-      if (!relPath) throw new FieldError(['path'], 'Query parameter path is required');
+      const qPath = url.searchParams.get('path');
+      const qId = url.searchParams.get('id');
+      const relPath = qPath ?? (qId ? await resolveContestPathById(base, root, qId) : null);
+      if (!relPath) throw new FieldError(['path'], 'Query parameter path or id is required');
       return withWorkspaceLock(base, root, async () => {
-        const target = await existingWorkspaceFile(base, relPath, 'path', root);
+        const target = await existingWorkspaceFile(base, relPath, qPath ? 'path' : 'id', root);
         if (extname(target) !== '.json') throw new FieldError(['path'], 'Contest manifest must end in .json');
         const bytes = await readWorkspaceFileNoFollow(target);
         let parsed: unknown;

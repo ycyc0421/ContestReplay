@@ -14,10 +14,10 @@ import {
 import { revisionFor, sha256 } from './config.js';
 import { Connections, type Connection } from './connections.js';
 import { speedTierSchema } from './harnesses.js';
-import { protocolDigest, protocolDigestForPreset, resolveProtocolPreset } from './protocol.js';
+import { protocolDigestForPreset, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
 import { canonical, documentFormat, parseDocumentText } from './serialization.js';
 
-export const INDEX_SCHEMA_VERSION = 3;
+export const INDEX_SCHEMA_VERSION = 4;
 const PLANNER_PLACEHOLDER_IMAGE = `sha256:${'0'.repeat(64)}`;
 
 const SKIPPED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', 'runs']);
@@ -292,6 +292,8 @@ export interface CoverageCell {
   contest_path: string;
   contest_revision?: string;
   data_version: number;
+  protocol_preset?: string;
+  protocol_sha256?: string;
   compatible: boolean;
   incompatible_reason?: string;
   completed_count: number;
@@ -304,6 +306,12 @@ export interface CoverageCell {
   latest_run_id?: string;
   best_score?: number;
   max_score?: number;
+  solved_count?: number;
+  total_problems?: number;
+  raw_score?: number;
+  raw_max_score?: number;
+  scoring_mode?: string;
+  mode_primary?: number;
 }
 
 export interface UncoveredOptions {
@@ -410,7 +418,9 @@ interface ContestRow {
   attachment_count: number;
   contest_revision: string | null;
   contest_sha256: string | null;
+  protocol_preset: string | null;
   protocol_sha256: string | null;
+  scoring_mode: string | null;
   deps_json: string | null;
   valid: number;
   issues_json: string;
@@ -439,7 +449,9 @@ interface BatchRunRow {
   speed_tier: string | null;
   contest_id: string;
   data_version: number;
+  contest_revision: string | null;
   contest_sha256: string | null;
+  protocol_preset: string | null;
   protocol_sha256: string | null;
   created_at: string;
 }
@@ -459,9 +471,12 @@ const batchFileSchema = z.object({
         effective_sha256: z.string().optional(),
         speed_tier: z.string().optional(),
         contest_id: z.string().min(1),
+        contest_title: z.string().optional(),
         data_version: z.number().int().positive(),
+        contest_revision: z.string().optional(),
         contest_sha256: z.string().optional(),
         protocol_preset: z.string().optional(),
+        protocol_sha256: z.string().optional(),
       }),
     ),
   }),
@@ -479,9 +494,29 @@ function parseEventsTerminal(rawText: string): {
   reason?: string;
   score?: number;
   max_score?: number;
+  solved_count?: number;
 } {
-  let result: { status?: string; reason?: string; score?: number; max_score?: number } = {};
+  let result: { status?: string; reason?: string; score?: number; max_score?: number; solved_count?: number } = {};
   const lines = rawText.split('\n');
+  const solvedProblems = new Set<string>();
+  let sawJudged = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const parsed = record(JSON.parse(line));
+      if (parsed.type === 'submission_judged') {
+        sawJudged = true;
+        const verdict = textVal(parsed.verdict)?.trim().toLowerCase();
+        const problemId = textVal(parsed.problem_id);
+        if (problemId && (verdict === 'accepted' || verdict === 'ac' || verdict === 'ok')) {
+          solvedProblems.add(problemId);
+        }
+      }
+    } catch {
+      // Ignore partial or malformed lines.
+    }
+  }
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]?.trim();
     if (!line) continue;
@@ -493,6 +528,7 @@ function parseEventsTerminal(rawText: string): {
           reason: textVal(parsed.reason),
           score: numVal(parsed.score),
           max_score: numVal(parsed.max_score),
+          ...(sawJudged ? { solved_count: solvedProblems.size } : {}),
         };
         break;
       }
@@ -515,6 +551,10 @@ interface RunQueryRow {
   contest_revision: string | null;
   contest_sha256: string | null;
   protocol_sha256: string | null;
+  scoring_mode: string | null;
+  solved_count: number | null;
+  total_problems: number | null;
+  mode_primary: number | null;
   status: string;
   score: number | null;
   max_score: number | null;
@@ -781,7 +821,9 @@ export class WorkspaceIndex {
         attachment_count INTEGER NOT NULL DEFAULT 0,
         contest_revision TEXT,
         contest_sha256 TEXT,
+        protocol_preset TEXT,
         protocol_sha256 TEXT,
+        scoring_mode TEXT,
         deps_json TEXT,
         valid INTEGER NOT NULL,
         issues_json TEXT NOT NULL,
@@ -807,6 +849,10 @@ export class WorkspaceIndex {
         contest_revision TEXT,
         contest_sha256 TEXT,
         protocol_sha256 TEXT,
+        scoring_mode TEXT,
+        solved_count INTEGER,
+        total_problems INTEGER,
+        mode_primary REAL,
         status TEXT NOT NULL,
         reason TEXT,
         score REAL,
@@ -853,7 +899,9 @@ export class WorkspaceIndex {
         speed_tier TEXT,
         contest_id TEXT NOT NULL,
         data_version INTEGER NOT NULL,
+        contest_revision TEXT,
         contest_sha256 TEXT,
+        protocol_preset TEXT,
         protocol_sha256 TEXT,
         created_at TEXT NOT NULL,
         PRIMARY KEY (batch_id, job_index)
@@ -1033,7 +1081,9 @@ export class WorkspaceIndex {
       attachment_count: number;
       contest_revision: string | null;
       contest_sha256: string | null;
+      protocol_preset: string | null;
       protocol_sha256: string | null;
+      scoring_mode: string | null;
       deps_json: string;
       valid: number;
       issues_json: string;
@@ -1189,7 +1239,6 @@ export class WorkspaceIndex {
                     loaded.value.profile,
                     loaded.value.effectiveDigest,
                     PLANNER_PLACEHOLDER_IMAGE,
-                    protocolDigest,
                   )
                 : null,
             provider_meta_hash: pHash,
@@ -1220,10 +1269,12 @@ export class WorkspaceIndex {
           const rulesObj = record(raw.rules);
           const materialsObj = record(raw.materials);
           const issues = 'error' in loaded ? [errMsg(loaded.error)] : [];
+          const protocolPreset =
+            'value' in loaded ? resolveProtocolPreset(loaded.value.contest.rules) : null;
           const protocolSha =
-            'value' in loaded
-              ? protocolDigestForPreset(resolveProtocolPreset(loaded.value.contest.rules))
-              : null;
+            protocolPreset !== null ? protocolDigestForPreset(protocolPreset) : null;
+          const scoringMode =
+            'value' in loaded ? resolveScoringMode(loaded.value.contest.rules) : null;
           contestUpserts.push({
             path: relPath,
             id: textVal(raw.contest_id) ?? name,
@@ -1251,7 +1302,9 @@ export class WorkspaceIndex {
                   : 0,
             contest_revision: 'value' in loaded ? loaded.value.contestRevision : null,
             contest_sha256: 'value' in loaded ? loaded.value.contestDigest : null,
+            protocol_preset: protocolPreset,
             protocol_sha256: protocolSha,
+            scoring_mode: scoringMode,
             deps_json: JSON.stringify(depStats),
             valid: 'value' in loaded ? 1 : 0,
             issues_json: JSON.stringify(issues),
@@ -1301,9 +1354,9 @@ export class WorkspaceIndex {
       const upsertContest = this.db.prepare(`
         INSERT OR REPLACE INTO contests (
           path, id, title, data_version, judge_kind, problem_count, time_limit_ms,
-          attachment_count, contest_revision, contest_sha256, protocol_sha256, deps_json,
+          attachment_count, contest_revision, contest_sha256, protocol_preset, protocol_sha256, scoring_mode, deps_json,
           valid, issues_json, mtime_ms, size, indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const c of contestUpserts) {
         upsertContest.run(
@@ -1317,7 +1370,9 @@ export class WorkspaceIndex {
           c.attachment_count,
           c.contest_revision,
           c.contest_sha256,
+          c.protocol_preset,
           c.protocol_sha256,
+          c.scoring_mode,
           c.deps_json,
           c.valid,
           c.issues_json,
@@ -1435,9 +1490,10 @@ export class WorkspaceIndex {
           if (planJob) {
             const presetName = planJob.protocol_preset;
             const jobProtocolSha =
-              presetName === 'short' || presetName === 'cf-2h' || presetName === 'icpc-5h'
+              planJob.protocol_sha256 ??
+              (presetName === 'short' || presetName === 'cf-2h' || presetName === 'icpc-5h'
                 ? protocolDigestForPreset(presetName)
-                : batch.plan.protocol_sha256 ?? null;
+                : batch.plan.protocol_sha256 ?? null);
             batchRuns.push({
               batch_id: batchId,
               job_index: i,
@@ -1452,7 +1508,9 @@ export class WorkspaceIndex {
               speed_tier: planJob.speed_tier ?? null,
               contest_id: planJob.contest_id,
               data_version: planJob.data_version,
+              contest_revision: planJob.contest_revision ?? null,
               contest_sha256: planJob.contest_sha256 ?? null,
+              protocol_preset: presetName ?? null,
               protocol_sha256: jobProtocolSha,
               created_at: batch.created_at,
             });
@@ -1490,8 +1548,8 @@ export class WorkspaceIndex {
       const insBatchRun = this.db.prepare(`
         INSERT INTO batch_runs (
           batch_id, job_index, run_id, status, reason, agent_id, agent_name, agent_revision,
-          profile_sha256, effective_sha256, speed_tier, contest_id, data_version, contest_sha256, protocol_sha256, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          profile_sha256, effective_sha256, speed_tier, contest_id, data_version, contest_revision, contest_sha256, protocol_preset, protocol_sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const b of batchUpserts) {
@@ -1523,7 +1581,9 @@ export class WorkspaceIndex {
             br.speed_tier,
             br.contest_id,
             br.data_version,
+            br.contest_revision,
             br.contest_sha256,
+            br.protocol_preset,
             br.protocol_sha256,
             br.created_at,
           );
@@ -1606,6 +1666,10 @@ export class WorkspaceIndex {
       contest_revision: string | null;
       contest_sha256: string | null;
       protocol_sha256: string | null;
+      scoring_mode: string | null;
+      solved_count: number | null;
+      total_problems: number | null;
+      mode_primary: number | null;
       status: string;
       reason: string | null;
       score: number | null;
@@ -1699,7 +1763,7 @@ export class WorkspaceIndex {
         const dataVersion = numVal(meta.data_version) ?? batchInfo?.data_version ?? 1;
         if (!agentId || !contestId || !agentRevision) continue;
 
-        let terminal: { status?: string; reason?: string; score?: number; max_score?: number } = {};
+        let terminal: { status?: string; reason?: string; score?: number; max_score?: number; solved_count?: number } = {};
         if (eventsStat && eventsStat.size > 0) {
           try {
             const tailText = await readTailNoFollow(eventsPath, EVENTS_TAIL_BYTES);
@@ -1711,6 +1775,14 @@ export class WorkspaceIndex {
 
         const status = terminal.status ?? batchInfo?.status ?? 'running';
         const reason = terminal.reason ?? batchInfo?.reason ?? null;
+        const rulesObj = record(meta.rules);
+        const runScoringMode = textVal(meta.scoring_mode) ?? textVal(rulesObj.scoring_mode) ?? null;
+        const runTotalProblems = Array.isArray(meta.problems) ? meta.problems.length : null;
+        const runSolvedCount = terminal.solved_count ?? null;
+        const runModePrimary =
+          runScoringMode === 'icpc' && runSolvedCount !== null
+            ? runSolvedCount
+            : (terminal.score ?? null);
         const createdAt =
           textVal(meta.started_at) ??
           textVal(meta.created_at) ??
@@ -1730,9 +1802,13 @@ export class WorkspaceIndex {
           speed_tier: textVal(modelObj.speed_tier) ?? batchInfo?.speed_tier ?? null,
           contest_id: contestId,
           data_version: Math.trunc(dataVersion),
-          contest_revision: textVal(meta.contest_revision) ?? null,
+          contest_revision: textVal(meta.contest_revision) ?? batchInfo?.contest_revision ?? null,
           contest_sha256: textVal(inputShaObj.contest) ?? batchInfo?.contest_sha256 ?? null,
           protocol_sha256: textVal(meta.protocol_sha256) ?? batchInfo?.protocol_sha256 ?? null,
+          scoring_mode: runScoringMode,
+          solved_count: runSolvedCount,
+          total_problems: runTotalProblems,
+          mode_primary: runModePrimary,
           status,
           reason,
           score: terminal.score ?? null,
@@ -1793,9 +1869,13 @@ export class WorkspaceIndex {
         speed_tier: br.speed_tier,
         contest_id: br.contest_id,
         data_version: br.data_version,
-        contest_revision: null,
+        contest_revision: br.contest_revision,
         contest_sha256: br.contest_sha256,
         protocol_sha256: br.protocol_sha256,
+        scoring_mode: null,
+        solved_count: null,
+        total_problems: null,
+        mode_primary: null,
         status: br.status,
         reason: br.reason,
         score: null,
@@ -1819,8 +1899,9 @@ export class WorkspaceIndex {
         INSERT OR REPLACE INTO runs (
           run_id, batch_id, agent_id, agent_name, agent_revision, profile_sha256, effective_sha256,
           speed_tier, contest_id, data_version, contest_revision, contest_sha256, protocol_sha256,
+          scoring_mode, solved_count, total_problems, mode_primary,
           status, reason, score, max_score, created_at, indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const upsertState = this.db.prepare(`
         INSERT OR REPLACE INTO run_file_state (
@@ -1843,6 +1924,10 @@ export class WorkspaceIndex {
           r.contest_revision,
           r.contest_sha256,
           r.protocol_sha256,
+          r.scoring_mode,
+          r.solved_count,
+          r.total_problems,
+          r.mode_primary,
           r.status,
           r.reason,
           r.score,
@@ -2020,7 +2105,7 @@ export class WorkspaceIndex {
     }
     const contestRows = this.db
       .prepare(
-        `SELECT path, id, title, data_version, judge_kind, attachment_count, contest_revision, contest_sha256, protocol_sha256, valid FROM contests ${contestWhere.length ? `WHERE ${contestWhere.join(' AND ')}` : ''} ORDER BY id ASC, data_version DESC, valid DESC, path ASC`,
+        `SELECT path, id, title, data_version, judge_kind, problem_count, attachment_count, contest_revision, contest_sha256, protocol_preset, protocol_sha256, scoring_mode, valid FROM contests ${contestWhere.length ? `WHERE ${contestWhere.join(' AND ')}` : ''} ORDER BY id ASC, data_version DESC, valid DESC, path ASC`,
       )
       .all(...contestParams) as unknown as Array<{
       path: string;
@@ -2028,10 +2113,13 @@ export class WorkspaceIndex {
       title: string;
       data_version: number;
       judge_kind: string;
+      problem_count: number;
       attachment_count: number;
       contest_revision: string | null;
       contest_sha256: string | null;
+      protocol_preset: string | null;
       protocol_sha256: string | null;
+      scoring_mode: string | null;
       valid: number;
     }>;
 
@@ -2063,6 +2151,10 @@ export class WorkspaceIndex {
           contest_revision,
           contest_sha256,
           protocol_sha256,
+          scoring_mode,
+          solved_count,
+          total_problems,
+          mode_primary,
           status,
           score,
           max_score,
@@ -2136,6 +2228,12 @@ export class WorkspaceIndex {
         let latestRunId: string | undefined;
         let bestScore: number | undefined;
         let maxScore: number | undefined;
+        let bestSolvedCount: number | undefined;
+        let bestTotalProblems: number | undefined;
+        let bestRawScore: number | undefined;
+        let bestRawMaxScore: number | undefined;
+        let bestScoringMode: string | undefined = c.scoring_mode ?? undefined;
+        let bestModePrimary: number | undefined;
 
         for (const r of cellRuns) {
           historicalTotalRuns++;
@@ -2150,9 +2248,28 @@ export class WorkspaceIndex {
           totalRuns++;
           if (r.status === 'completed') {
             completedCount++;
-            if (r.score !== null && (bestScore === undefined || r.score > bestScore)) {
-              bestScore = r.score;
-              if (r.max_score !== null) maxScore = r.max_score;
+            const runMode = r.scoring_mode ?? c.scoring_mode ?? 'last_ac';
+            const candidateRaw = r.score ?? undefined;
+            const candidatePrimary =
+              runMode === 'icpc' && r.solved_count !== null
+                ? r.solved_count
+                : (r.mode_primary ?? candidateRaw);
+            const candidateBetter =
+              candidatePrimary !== undefined &&
+              (bestModePrimary === undefined ||
+                candidatePrimary > bestModePrimary ||
+                (candidatePrimary === bestModePrimary && (candidateRaw ?? -1) > (bestRawScore ?? -1)));
+            if (candidateBetter) {
+              bestModePrimary = candidatePrimary;
+              bestScoringMode = runMode;
+              bestRawScore = candidateRaw;
+              if (r.max_score !== null) bestRawMaxScore = r.max_score;
+              if (r.solved_count !== null) bestSolvedCount = r.solved_count;
+              bestTotalProblems = r.total_problems ?? c.problem_count;
+              bestScore = candidatePrimary;
+              maxScore = runMode === 'icpc' && bestTotalProblems !== undefined
+                ? bestTotalProblems
+                : (r.max_score ?? maxScore);
             }
           } else if (r.status === 'void') {
             voidCount++;
@@ -2161,6 +2278,9 @@ export class WorkspaceIndex {
           }
           if (maxScore === undefined && r.max_score !== null) {
             maxScore = r.max_score;
+          }
+          if (bestRawMaxScore === undefined && r.max_score !== null) {
+            bestRawMaxScore = r.max_score;
           }
         }
 
@@ -2172,10 +2292,12 @@ export class WorkspaceIndex {
           agent_path: a.path,
           ...(a.agent_revision !== null ? { agent_revision: a.agent_revision } : {}),
           contest_id: c.id,
-          contest_title: c.title,
+          contest_title: c.title || c.id,
           contest_path: c.path,
           ...(c.contest_revision !== null ? { contest_revision: c.contest_revision } : {}),
           data_version: c.data_version,
+          ...(c.protocol_preset !== null ? { protocol_preset: c.protocol_preset } : {}),
+          ...(c.protocol_sha256 !== null ? { protocol_sha256: c.protocol_sha256 } : {}),
           compatible: compat.compatible,
           ...(compat.reason ? { incompatible_reason: compat.reason } : {}),
           completed_count: completedCount,
@@ -2188,6 +2310,12 @@ export class WorkspaceIndex {
           ...(latestRunId !== undefined ? { latest_run_id: latestRunId } : {}),
           ...(bestScore !== undefined ? { best_score: bestScore } : {}),
           ...(maxScore !== undefined ? { max_score: maxScore } : {}),
+          ...(bestSolvedCount !== undefined ? { solved_count: bestSolvedCount } : {}),
+          ...(bestTotalProblems !== undefined ? { total_problems: bestTotalProblems } : {}),
+          ...(bestRawScore !== undefined ? { raw_score: bestRawScore } : {}),
+          ...(bestRawMaxScore !== undefined ? { raw_max_score: bestRawMaxScore } : {}),
+          ...(bestScoringMode !== undefined ? { scoring_mode: bestScoringMode } : {}),
+          ...(bestModePrimary !== undefined ? { mode_primary: bestModePrimary } : {}),
         });
       }
     }
