@@ -527,7 +527,7 @@ export function parseOjCookieInput(
     if (json) {
       format = 'json';
       entries = json;
-      originStatus = entries.some(e => Boolean(e.domain)) ? 'matched' : 'unknown';
+      originStatus = 'unknown';
     } else {
       const curl = parseCurl(rawInput);
       if (curl) {
@@ -585,6 +585,7 @@ export function parseOjCookieInput(
   let secureFilteredCount = 0;
   let rejectedCount = initialRejected;
   const deduped = new Map<string, string>();
+  const keptHasDomain = new Map<string, boolean>();
 
   for (const entry of entries) {
     if (!isValidPair(entry.name, entry.value)) {
@@ -604,6 +605,15 @@ export function parseOjCookieInput(
       continue;
     }
     deduped.set(entry.name, entry.value);
+    keptHasDomain.set(entry.name, Boolean(entry.domain?.trim()));
+  }
+
+  if (format === 'json') {
+    if (deduped.size > 0) {
+      originStatus = [...keptHasDomain.values()].every(Boolean) ? 'matched' : 'unknown';
+    } else {
+      originStatus = entries.length > 0 && entries.every(entry => Boolean(entry.domain?.trim())) ? 'matched' : 'unknown';
+    }
   }
 
   const keys = [...deduped.keys()];

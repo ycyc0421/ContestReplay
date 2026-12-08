@@ -2,7 +2,7 @@
 
 本文记录 ContestReplay 在完成 CLI MVP、配置契约与本机 Studio 重写后的产品路线思考、已知问题诊断与待讨论的设计口径。已实现契约见 [Studio 配置契约](studio-contract-gaps.md)，当前用法见 [README](../README.md)。
 
-> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力已落地：Agent 展示名与速度档位、SSE 实时进度、增量日志、时间轴回放、Ghost Racing、多口径排名、CF/Gym + QOJ + VJudge + Hydro、OJ 账号池、配置编辑/克隆/变体、Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。Studio 结果分析、配置库和 Push Target 管理也已接入。剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
+> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力已落地：Agent 展示名与速度档位、SSE 实时进度、增量日志、时间轴回放、Ghost Racing、多口径排名、CF/Gym + QOJ + VJudge + Hydro、OJ 账号池（含多格式 Cookie 导入与只读会话探测）、配置库右侧抽屉编辑/克隆/变体与表单级 `issues[].path` 错误映射、Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。Studio 结果分析、配置库和「连接与凭据」（`/connections`）管理也已接入。剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
 
 ---
 
@@ -134,7 +134,7 @@ ContestReplay 评测的是**完整限时比赛**而非无时限单题问答。Su
 
 - **已有配置的查看、编辑、克隆与删除**：从目录直接打开已有 Agent / Contest 查看或编辑；支持“克隆并派生变体”（例如从一个基础模型快速派生 `low` / `medium` / `high` / `fast` 多个 Agent）。
 - **Contest 托管保存与完整材料生命周期**：Contest 默认托管保存到 `contests/<id>.json`；补齐附件上传、替换、删除以及未引用孤儿材料的清理机制。
-- **表单级结构化错误映射**：将后端返回的 `issues[].path` 精确绑定到对应字段下方，而不是仅靠顶部 Toast 汇总。
+- **表单级结构化错误映射（已落地）**：Agent 与 Contest 表单已将后端返回的 `issues[].path` 精确绑定到对应字段下方（并在 Contest 多步向导中自动跳转至首个出错步骤），Toast 仅作为请求级摘要反馈。
 - **常用预设与引导**：提供常见 Provider 模板（OpenAI、OpenRouter、本机兼容网关等）、OJ 语言预设，以及旧版 legacy Manifest 的显式一键迁移预览。
 - **目录与矩阵扩展能力**：支持在目录中展开查看无效配置的具体原因并跳转修复；大规模场次下支持按标签/来源/年份/未跑状态过滤。
 

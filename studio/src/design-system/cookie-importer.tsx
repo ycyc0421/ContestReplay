@@ -30,9 +30,11 @@ export function CookieImporter({
   const inputId = useId();
   const fileRef = useRef<HTMLInputElement>(null);
   const readGenRef = useRef(0);
+  const pastedRef = useRef(false);
   const [dragging, setDragging] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [sealed, setSealed] = useState(false);
+  const [fileError, setFileError] = useState<string>();
 
   const parsed = useMemo(
     () => parseOjCookieInput(rawValue, platform, baseUrl),
@@ -42,6 +44,7 @@ export function CookieImporter({
   // Invalidate any in-flight file read when destination changes or on unmount.
   useEffect(() => {
     readGenRef.current += 1;
+    setFileError(undefined);
   }, [platform, baseUrl]);
 
   useEffect(() => () => {
@@ -54,12 +57,15 @@ export function CookieImporter({
 
   const clearInput = () => {
     readGenRef.current += 1;
+    pastedRef.current = false;
+    setFileError(undefined);
     setSealed(false);
     onRawChange('');
   };
 
   const applyRaw = (nextRaw: string, shouldSeal: boolean) => {
     readGenRef.current += 1;
+    setFileError(undefined);
     onRawChange(nextRaw);
     if (!nextRaw.trim()) {
       setSealed(false);
@@ -70,7 +76,11 @@ export function CookieImporter({
 
   const readFile = async (file?: File) => {
     if (!file) return;
-    if (file.size > 512 * 1024) return;
+    if (file.size > 512 * 1024) {
+      setFileError('文件超过 512 KiB 上限，请仅导出当前 OJ 站点的 Cookie 后再导入。');
+      return;
+    }
+    setFileError(undefined);
     const gen = ++readGenRef.current;
     const text = await file.text();
     if (readGenRef.current !== gen) return;
@@ -162,9 +172,23 @@ export function CookieImporter({
             data-bwignore="true"
             value={rawValue}
             style={{ WebkitTextSecurity: 'disc' } as React.CSSProperties}
+            onPaste={event => {
+              const pasted = event.clipboardData?.getData('text');
+              if (typeof pasted === 'string' && pasted.length > 0) {
+                event.preventDefault();
+                const target = event.currentTarget;
+                const start = target.selectionStart ?? rawValue.length;
+                const end = target.selectionEnd ?? rawValue.length;
+                const next = rawValue.slice(0, start) + pasted + rawValue.slice(end);
+                applyRaw(next, Boolean(next.trim()));
+              } else {
+                pastedRef.current = true;
+              }
+            }}
             onChange={event => {
               const next = event.target.value;
-              const bulkInsert = next.length - rawValue.length >= 4;
+              const bulkInsert = pastedRef.current || next.length - rawValue.length >= 4;
+              pastedRef.current = false;
               applyRaw(next, bulkInsert);
             }}
             onBlur={() => {
@@ -174,6 +198,13 @@ export function CookieImporter({
             placeholder="直接粘贴或拖入 cookies.txt (Netscape)、DevTools Copy as cURL、Cookie-Editor JSON，或单行 Cookie 请求头 (key=value; ...)"
           />
         </div>
+      )}
+
+      {fileError && (
+        <p role="alert" className="flex items-center gap-1.5 text-xs text-warning">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>{fileError}</span>
+        </p>
       )}
 
       {parsed ? (

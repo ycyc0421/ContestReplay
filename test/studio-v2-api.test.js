@@ -2410,6 +2410,52 @@ test('Studio v3 API: probeOjAccountSession and POST /api/oj-accounts/probe detec
   assert.equal(cfGenericRes.authenticated, true);
   assert.equal(cfGenericRes.detected_handle, undefined);
 
+  // 1d. Codeforces subpath mirror detects /<basePath>/<hash>/logout and /<basePath>/logout while rejecting unrelated prefixes
+  const cfSubpathHash = mkFetch(
+    200,
+    '<html><body><div class="lang-chooser"><a href="/cf/profile/mirror_bot">mirror_bot</a> | <a href="/cf/9876/logout">Logout</a></div></body></html>',
+  );
+  const cfSubpathHashRes = await probeOjAccountSession(
+    { platform: 'codeforces', base_url: 'https://mirror.example.com/cf', secret: 'JSESSIONID=cf-secret-token-123' },
+    { fetchImpl: cfSubpathHash.fn },
+  );
+  assert.equal(cfSubpathHashRes.ok, true);
+  assert.equal(cfSubpathHashRes.authenticated, true);
+  assert.equal(cfSubpathHashRes.detected_handle, 'mirror_bot');
+
+  const cfSubpathDirect = mkFetch(
+    200,
+    '<html><body><div class="lang-chooser"><a href="/cf/profile/mirror_bot2">mirror_bot2</a> | <a href="/cf/logout">Logout</a></div></body></html>',
+  );
+  const cfSubpathDirectRes = await probeOjAccountSession(
+    { platform: 'codeforces', base_url: 'https://mirror.example.com/cf', secret: 'JSESSIONID=cf-secret-token-123' },
+    { fetchImpl: cfSubpathDirect.fn },
+  );
+  assert.equal(cfSubpathDirectRes.authenticated, true);
+  assert.equal(cfSubpathDirectRes.detected_handle, 'mirror_bot2');
+
+  const cfSubpathUnrelated = mkFetch(
+    200,
+    '<html><body><div class="lang-chooser"><a href="/cf/profile/mirror_bot">mirror_bot</a> | <a href="/cf-other/9876/logout">Logout</a> | <a href="/other/logout">Logout</a> | <a href="/logout">Logout</a></div></body></html>',
+  );
+  const cfSubpathUnrelatedRes = await probeOjAccountSession(
+    { platform: 'codeforces', base_url: 'https://mirror.example.com/cf', secret: 'JSESSIONID=cf-secret-token-123' },
+    { fetchImpl: cfSubpathUnrelated.fn },
+  );
+  assert.equal(cfSubpathUnrelatedRes.ok, true);
+  assert.equal(cfSubpathUnrelatedRes.authenticated, false);
+  assert.equal(cfSubpathUnrelatedRes.detected_handle, undefined);
+
+  // 1e. Direct probe rejects control/non-ASCII cookie bytes BEFORE issuing any network request
+  const invalidCookieFetch = mkFetch(200, '');
+  for (const badSecret of ['JSESSIONID=\u00A0abc', 'JSESSIONID=\x01abc', 'JSESSIONID=\x7fabc']) {
+    await assert.rejects(
+      () => probeOjAccountSession({ platform: 'codeforces', secret: badSecret }, { fetchImpl: invalidCookieFetch.fn }),
+      /Invalid codeforces session cookie/i,
+    );
+  }
+  assert.equal(invalidCookieFetch.calls.length, 0);
+
   // 1c. QOJ page where logout is inside a generic wrapper or generic <ul> alongside a public author MUST NOT grab the author
   const qojGenericWrapper = mkFetch(
     200,
@@ -2572,14 +2618,42 @@ test('Studio v3 API: probeOjAccountSession and POST /api/oj-accounts/probe detec
   });
   assert.equal(leadingNewlineProbe.status, 400);
 
-  // Real default probe rejects multiline cookie cleanly without storing anything
+  // Real default probe rejects multiline, control, and non-ASCII cookies cleanly with HTTP 400 without storing anything
   const studioDefault = await startStudio(root, 0, { base, store, ojAccounts, getImage });
   t.after(() => studioDefault.close());
   const reqDefault = makeRequester(studioDefault.url);
-  const badProbe = await reqDefault('/api/oj-accounts/probe', {
-    body: { platform: 'codeforces', secret: 'JSESSIONID=abc\r\nX-Injected: 1' },
-  });
-  assert.equal(badProbe.status, 400);
-  assert.ok(!badProbe.text.includes('X-Injected'));
+  const badSecrets = [
+    'JSESSIONID=abc\r\nX-Injected: 1',
+    '\nJSESSIONID=abc',
+    'JSESSIONID=abc\r',
+    'JSESSIONID=abc\0def',
+    'JSESSIONID=\x01abc',
+    'JSESSIONID=\x7fabc',
+    'JSESSIONID=\u00A0abc',
+  ];
+  for (const secret of badSecrets) {
+    const badProbe = await reqDefault('/api/oj-accounts/probe', {
+      body: { platform: 'codeforces', secret },
+    });
+    assert.equal(badProbe.status, 400, `Expected 400 on /probe for invalid secret ${JSON.stringify(secret)}: ${badProbe.text}`);
+    assert.ok(!badProbe.text.includes('X-Injected'));
+
+    const badCreate = await reqDefault('/api/oj-accounts', {
+      body: { id: 'cf-bad-secret', label: 'Bad Secret', platform: 'codeforces', handle: 'bot', transport: 'cookie', secret },
+    });
+    assert.equal(badCreate.status, 400, `Expected 400 on create for invalid secret ${JSON.stringify(secret)}: ${badCreate.text}`);
+  }
   assert.equal((await reqDefault('/api/oj-accounts')).value.accounts.length, 0);
+
+  // Create valid account, then verify /rotate enforces the exact same pre-trim printable-ASCII validation
+  const createdForRotate = await reqDefault('/api/oj-accounts', {
+    body: { id: 'cf-rotate-check', label: 'Rotate Check', platform: 'codeforces', handle: 'bot', transport: 'cookie', secret: 'JSESSIONID=valid-initial' },
+  });
+  assert.equal(createdForRotate.status, 201, createdForRotate.text);
+  for (const secret of badSecrets) {
+    const badRotate = await reqDefault('/api/oj-accounts/cf-rotate-check/rotate', {
+      body: { secret },
+    });
+    assert.equal(badRotate.status, 400, `Expected 400 on rotate for invalid secret ${JSON.stringify(secret)}: ${badRotate.text}`);
+  }
 });

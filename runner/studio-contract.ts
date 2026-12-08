@@ -244,9 +244,10 @@ export const ojAccountsResponseSchema = z.strictObject({
   accounts: z.array(ojAccountSchema),
 });
 
-const cookieSecretSchema = z
+export const cookieSecretSchema = z
   .string()
-  .refine(value => !/[\r\n\0]/.test(value), 'Cookie 不能包含换行符或控制字符')
+  .max(16_384)
+  .refine(value => /^[\x20-\x7e]+$/.test(value), 'Cookie 只能包含可见 ASCII 字符，不能包含换行符、控制字符或非 ASCII 字符')
   .transform(value => value.trim())
   .pipe(z.string().min(1).max(16_384));
 

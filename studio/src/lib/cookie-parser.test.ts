@@ -136,4 +136,52 @@ describe('parseOjCookieInput', () => {
     expect(jsonRes.keys).toEqual(['39ce7']);
     expect(jsonRes.rejectedCount).toBe(5);
   });
+
+  it('reports originStatus as unknown for JSON exports when any kept cookie lacks domain metadata', () => {
+    // Mixed other-domain entry (filtered out) + domain-less entry (kept) MUST NOT report matched
+    const mixedFiltered = JSON.stringify([
+      { name: 'OTHER', value: 'x', domain: '.evil.com', hostOnly: false },
+      { name: 'JSESSIONID', value: 'abc' },
+    ]);
+    const mixedFilteredRes = parseOjCookieInput(mixedFiltered, 'codeforces', undefined, fixedNow)!;
+    expect(mixedFilteredRes.format).toBe('json');
+    expect(mixedFilteredRes.keys).toEqual(['JSESSIONID']);
+    expect(mixedFilteredRes.filteredOutCount).toBe(1);
+    expect(mixedFilteredRes.originStatus).toBe('unknown');
+
+    // Mixed matching-domain entry + domain-less entry MUST report unknown
+    const mixedKept = JSON.stringify([
+      { name: '39ce7', value: 'ok', domain: '.codeforces.com', hostOnly: false },
+      { name: 'JSESSIONID', value: 'abc' },
+    ]);
+    const mixedKeptRes = parseOjCookieInput(mixedKept, 'codeforces', undefined, fixedNow)!;
+    expect(mixedKeptRes.keys).toEqual(['39ce7', 'JSESSIONID']);
+    expect(mixedKeptRes.originStatus).toBe('unknown');
+
+    // Later entry overwriting same key controls whether kept entry carries domain metadata
+    const overwrittenByDomain = JSON.stringify([
+      { name: 'JSESSIONID', value: 'old' },
+      { name: 'JSESSIONID', value: 'verified', domain: '.codeforces.com', hostOnly: false },
+    ]);
+    const overwrittenByDomainRes = parseOjCookieInput(overwrittenByDomain, 'codeforces', undefined, fixedNow)!;
+    expect(overwrittenByDomainRes.normalizedHeader).toBe('JSESSIONID=verified');
+    expect(overwrittenByDomainRes.originStatus).toBe('matched');
+
+    const overwrittenByDomainless = JSON.stringify([
+      { name: 'JSESSIONID', value: 'verified', domain: '.codeforces.com', hostOnly: false },
+      { name: 'JSESSIONID', value: 'unverified' },
+    ]);
+    const overwrittenByDomainlessRes = parseOjCookieInput(overwrittenByDomainless, 'codeforces', undefined, fixedNow)!;
+    expect(overwrittenByDomainlessRes.normalizedHeader).toBe('JSESSIONID=unverified');
+    expect(overwrittenByDomainlessRes.originStatus).toBe('unknown');
+
+    // All kept entries carrying matching domain continue to report matched
+    const allMatched = JSON.stringify([
+      { name: 'OTHER', value: 'x', domain: '.evil.com', hostOnly: false },
+      { name: 'JSESSIONID', value: 'verified', domain: '.codeforces.com', hostOnly: false },
+    ]);
+    const allMatchedRes = parseOjCookieInput(allMatched, 'codeforces', undefined, fixedNow)!;
+    expect(allMatchedRes.keys).toEqual(['JSESSIONID']);
+    expect(allMatchedRes.originStatus).toBe('matched');
+  });
 });

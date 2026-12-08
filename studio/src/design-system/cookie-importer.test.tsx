@@ -78,4 +78,32 @@ describe('CookieImporter', () => {
     await Promise.resolve();
     expect(onRawChange).not.toHaveBeenCalled();
   });
+
+  it('shows visible warning for oversized (>512 KiB) files and immediately seals short (<4 char) pastes', () => {
+    render(<Harness />);
+    const input = screen.getByLabelText('登录 Cookie（只写不读）');
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+
+    // 1. Oversized file (>512 KiB) displays an alert instead of failing silently
+    const oversizedFile = {
+      name: 'huge-cookies.txt',
+      size: 512 * 1024 + 1,
+      text: vi.fn().mockResolvedValue('JSESSIONID=never'),
+    } as unknown as File;
+    fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
+    expect(screen.getByRole('alert').textContent).toMatch(/512 KiB/);
+    expect(oversizedFile.text).not.toHaveBeenCalled();
+    expect(screen.getByTestId('normalized').textContent).toBe('');
+
+    // 2. Short (<4 char) paste seals immediately via onPaste (protecting browsers without -webkit-text-security)
+    fireEvent.paste(input, {
+      clipboardData: {
+        getData: () => 'a=1',
+      },
+    });
+    expect(screen.getByTestId('normalized').textContent).toBe('a=1');
+    expect(screen.queryByLabelText('登录 Cookie（只写不读）')).toBeNull();
+    expect(screen.getByText(/已暂存脱敏 Cookie/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });

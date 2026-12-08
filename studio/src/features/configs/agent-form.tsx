@@ -88,6 +88,14 @@ function AgentManifestForm({ capabilities, initial, onSaved }: { capabilities: S
   const navigate = useNavigate();
   const intent = useRef<'save' | 'batch'>('save');
   const previewGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewGenRef.current += 1;
+    };
+  }, []);
   const [previewState, setPreviewState] = useState<{ signature: string; content: string; format: ConfigFormat; revision?: string }>();
   const [harnessError, setHarnessError] = useState<string>();
   const source = initial?.document as AgentDocument | undefined;
@@ -137,6 +145,7 @@ function AgentManifestForm({ capabilities, initial, onSaved }: { capabilities: S
   if (!harness) return <Note>未找到所选 Harness 的能力描述。</Note>;
   const changeHarness = (id: string) => {
     const next = capabilities.harnesses.find(item => item.id === id);
+    previewGenRef.current += 1;
     setValue('harness', id); setValue('harnessOptions', defaultsFor(next?.fields ?? [])); setRemoveNative(false); setPreviewState(undefined); setHarnessError(undefined);
   };
   const submit = handleSubmit(async form => {
@@ -230,11 +239,11 @@ function AgentManifestForm({ capabilities, initial, onSaved }: { capabilities: S
             const sig = documentSignature;
             try {
               const res = await studioApi.previewAgent(document, initial?.path);
-              if (previewGenRef.current === gen) {
+              if (mountedRef.current && previewGenRef.current === gen) {
                 setPreviewState({ signature: sig, ...res });
               }
             } catch (error) {
-              if (previewGenRef.current === gen) toast.error('预览失败', { description: (error as Error).message });
+              if (mountedRef.current && previewGenRef.current === gen) toast.error('预览失败', { description: (error as Error).message });
             }
           }}><Braces className="size-3.5" />生成脱敏预览</Button>{activePreview ? <pre className="max-h-96 overflow-auto border bg-[#141516] p-4 font-mono text-xs leading-6 text-[#e7e7e3]">{activePreview.content}</pre> : previewState && <p className="text-xs text-muted-foreground">表单已修改，请重新生成脱敏预览。</p>}</div>
             : <Note>Effective Config 需要由 runner 合并并脱敏，前端不会伪造最终配置。</Note>)}

@@ -214,6 +214,14 @@ function ContestManifestForm({ capabilities, initial, onSaved }: { capabilities:
   const accounts = useQuery({ queryKey: queryKeys.ojAccounts, queryFn: studioApi.ojAccounts, enabled: values.judge !== 'local' });
 
   const previewGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewGenRef.current += 1;
+    };
+  }, []);
   const currentUpstreamKey = JSON.stringify([
     values.judge,
     values.cfId.trim(),
@@ -289,8 +297,8 @@ function ContestManifestForm({ capabilities, initial, onSaved }: { capabilities:
       }
     },
     onSuccess: payload => {
-      // Discard stale preview responses AND stale preview errors if user changed any request input while in flight
-      if (previewGenRef.current !== payload.gen || latestUpstreamKeyRef.current !== payload.upstreamKey) return;
+      // Discard stale preview responses AND stale preview errors if user changed any request input or unmounted while in flight
+      if (!mountedRef.current || previewGenRef.current !== payload.gen || latestUpstreamKeyRef.current !== payload.upstreamKey) return;
       if (!payload.ok) {
         toast.error('无法拉取赛事信息', { description: payload.error.message });
         return;

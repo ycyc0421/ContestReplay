@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, CheckCircle2, KeyRound, Pencil, Plus, ShieldCheck, Trash2, Wifi } from 'lucide-react';
 import { toast } from 'sonner';
@@ -48,6 +48,7 @@ function AccountEditor({ editor, onClose }: { editor: Editor; onClose: () => voi
   const [rawCookie, setRawCookie] = useState('');
   const [probeState, setProbeState] = useState<ProbeState>();
   const probeGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const client = useQueryClient();
 
   const meta = OJ_PLATFORM_META[platform];
@@ -67,6 +68,14 @@ function AccountEditor({ editor, onClose }: { editor: Editor; onClose: () => voi
     probeGenRef.current += 1;
     setProbeState(undefined);
   };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      probeGenRef.current += 1;
+    };
+  }, []);
 
   const handlePlatformChange = (nextPlatform: OjPlatformKind) => {
     if (nextPlatform === platform) return;
@@ -93,7 +102,7 @@ function AccountEditor({ editor, onClose }: { editor: Editor; onClose: () => voi
       }
     },
     onSuccess: payload => {
-      if (probeGenRef.current !== payload.gen) return;
+      if (!mountedRef.current || probeGenRef.current !== payload.gen) return;
       if (!payload.ok) {
         setProbeState({
           ok: false,

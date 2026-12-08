@@ -249,7 +249,7 @@ export function isFinalVerdict(verdict: NormalizedVerdict): boolean {
 }
 
 export function parseCookieHeader(cookie: string, platform: OjPlatform): Map<string, string> {
-  if (/[\r\n]/.test(cookie)) {
+  if (!/^[\x20-\x7e]+$/.test(cookie)) {
     throw new JudgeInfrastructureError('auth_expired', `Invalid ${platform} session cookie`, { platform });
   }
   const session = new Map<string, string>();

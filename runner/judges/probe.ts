@@ -137,7 +137,7 @@ function detectCodeforcesHandle(html: string, baseUrl: string): { authenticated:
   const parsedBase = new URL(baseUrl);
   const basePath = parsedBase.pathname.replace(/\/+$/, '');
   const profilePrefix = `${basePath}/profile/`;
-  const logoutSuffix = `${basePath}/logout`;
+  const basePrefix = basePath ? `${basePath}/` : '/';
 
   const resolveLink = (el: HtmlNode): URL | undefined => {
     const href = htmlAttr(el, 'href');
@@ -154,7 +154,11 @@ function detectCodeforcesHandle(html: string, baseUrl: string): { authenticated:
     doc,
     el => {
       const resolved = resolveLink(el);
-      return Boolean(resolved && resolved.pathname.includes(logoutSuffix));
+      return Boolean(
+        resolved &&
+        resolved.pathname.startsWith(basePrefix) &&
+        /\/logout(?:\/|$)/.test(resolved.pathname),
+      );
     },
     el => matchesContainerMarker(el, CF_ACCOUNT_CONTAINER_RE),
   );
