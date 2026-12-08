@@ -135,12 +135,12 @@ test('uses backend capabilities for vendor, provider, max effort and native over
   await page.getByLabel('模型标识').fill('claude-sonnet-4-5');
   await page.getByRole('combobox', { name: 'Provider' }).click();
   await page.getByRole('option', { name: /OpenAI 测试/ }).click();
-  await page.getByRole('combobox', { name: '模型厂商' }).click();
-  await page.getByRole('option', { name: 'Anthropic' }).click();
   await page.getByRole('combobox', { name: '推理强度' }).click();
   await page.getByRole('option', { name: 'max', exact: true }).click();
-  await page.getByRole('tab', { name: '原生覆盖' }).click();
-  await page.getByLabel(/TOML 参数覆盖/).fill('model_verbosity = "high"');
+  await page.getByRole('button', { name: /高级选项与配置预览/ }).click();
+  await page.getByRole('combobox', { name: '模型厂商' }).click();
+  await page.getByRole('option', { name: 'Anthropic' }).click();
+  await page.getByLabel(/TOML 原生覆盖/).fill('model_verbosity = "high"');
   await page.getByRole('button', { name: '仅保存' }).click();
   await expect(page.getByText('Agent 配置已保存', { exact: true })).toBeVisible();
   expect(saved.file).toBeUndefined();
@@ -169,7 +169,8 @@ test('uploads contest materials and authors local judge data', async ({ page }) 
   await page.getByLabel('题目 1 可接受答案').fill('3\nthree');
   await page.getByRole('button', { name: '继续' }).click();
   await page.getByRole('button', { name: '仅保存' }).click();
-  await expect(page.getByText('/tmp/upload-demo.json', { exact: true })).toBeVisible();
+  await expect(page.getByText('Contest 配置已保存', { exact: true })).toBeVisible();
+  expect(saved.file).toBeUndefined();
   expect(saved.document.materials.entrypoint.path).toBe('contests/upload-demo/problems.pdf');
   expect(saved.document.judge.problems[0].accepted_answers).toEqual(['3', 'three']);
   expect(saved.document.rules).toEqual({ time_limit_ms: 900000, max_submissions: 100 });

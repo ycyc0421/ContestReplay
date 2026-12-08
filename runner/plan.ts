@@ -49,8 +49,10 @@ export const planJobSchema = z.strictObject({
   speed_tier: speedTierSchema.optional(), credential_source: z.string().min(1).max(256).optional(),
   agent_revision: digest,
   agent_sha256: digest, profile_sha256: digest, native_sha256: digest.optional(), effective_sha256: digest.optional(),
-  contest_path: absPath, contest_id: z.string().min(1), data_version: z.number().int().positive(), contest_sha256: digest,
+  contest_path: absPath, contest_id: z.string().min(1), contest_title: z.string().min(1).max(256).optional(),
+  data_version: z.number().int().positive(), contest_revision: digest.optional(), contest_sha256: digest,
   protocol_preset: z.enum(protocolPresetNames).optional(),
+  protocol_sha256: digest.optional(),
   repeat_index: z.number().int().min(1).max(20).optional(),
   repeat_total: z.number().int().min(1).max(20).optional(),
 }).superRefine((job, ctx) => {
@@ -153,8 +155,7 @@ export async function makePlan(
   };
   const agents: {
     input: AgentInput;
-    entry: Omit<Pick<PlanJob, 'agent_path' | 'agent_id' | 'agent_name' | 'speed_tier' | 'credential_source' | 'agent_revision' | 'agent_sha256' | 'profile_sha256' | 'native_sha256' | 'effective_sha256' | 'image' | 'harness' | 'model_family_id'>, 'agent_revision'>;
-    baseRevision: string;
+    entry: Pick<PlanJob, 'agent_path' | 'agent_id' | 'agent_name' | 'speed_tier' | 'credential_source' | 'agent_revision' | 'agent_sha256' | 'profile_sha256' | 'native_sha256' | 'effective_sha256' | 'image' | 'harness' | 'model_family_id'>;
   }[] = [];
   for (const file of paths(axes.agents)) {
     const input = await loadAgentImpl(file, store);
@@ -164,29 +165,35 @@ export async function makePlan(
     if (!image) { image = await getImage(imageFor(harness)); images.set(harness, image); }
     agents.push({
       input,
-      baseRevision: agentRevision(input, image, protocolDigest),
       entry: {
         agent_path: file, agent_id: input.agent.agent_id,
         ...(input.agentName ? { agent_name: input.agentName } : {}),
         speed_tier: input.speedTier,
         credential_source: credentialSourceFor(input),
+        agent_revision: agentRevision(input, image),
         image, harness, ...(model_family_id ? { model_family_id } : {}),
         agent_sha256: input.agentDigest, profile_sha256: input.profileDigest, effective_sha256: input.effectiveDigest,
         ...(input.nativeDigest ? { native_sha256: input.nativeDigest } : {}),
       },
     });
   }
-  const contests: Pick<PlanJob, 'contest_path' | 'contest_id' | 'data_version' | 'contest_sha256' | 'protocol_preset'>[] = [];
+  const contests: Pick<PlanJob, 'contest_path' | 'contest_id' | 'contest_title' | 'data_version' | 'contest_revision' | 'contest_sha256' | 'protocol_preset' | 'protocol_sha256'>[] = [];
   const compatibility = new Map<string, Inputs['contest']>();
   for (const file of paths(axes.contests)) {
     const input = await loadContestImpl(file);
     compatibility.set(file, input.contest);
+    const preset = resolveProtocolPreset(input.contest.rules);
     contests.push({
-      contest_path: file, contest_id: input.contest.contest_id, data_version: input.contest.data_version,
-      contest_sha256: input.contestDigest, protocol_preset: resolveProtocolPreset(input.contest.rules),
+      contest_path: file, contest_id: input.contest.contest_id,
+      contest_title: input.contest.title || input.contest.contest_id,
+      data_version: input.contest.data_version,
+      contest_revision: input.contestRevision,
+      contest_sha256: input.contestDigest,
+      protocol_preset: preset,
+      protocol_sha256: protocolDigestForPreset(preset),
     });
   }
-  if (new Set(agents.map(a => JSON.stringify([a.entry.agent_id, a.baseRevision, a.entry.speed_tier ?? 'standard']))).size !== agents.length ||
+  if (new Set(agents.map(a => JSON.stringify([a.entry.agent_id, a.entry.agent_revision, a.entry.speed_tier ?? 'standard']))).size !== agents.length ||
       new Set(contests.map(c => JSON.stringify([c.contest_id, c.data_version, c.contest_sha256]))).size !== contests.length) {
     throw new Error('Duplicate Agent or Contest revision in a matrix axis');
   }
@@ -195,11 +202,9 @@ export async function makePlan(
     contest: typeof contests[number],
     repeat?: { index: number; total: number },
   ): PlanJob => {
-    const preset = contest.protocol_preset ?? 'short';
     assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
     return {
       ...agent.entry,
-      agent_revision: agentRevision(agent.input, agent.entry.image, protocolDigestForPreset(preset)),
       ...contest,
       ...(repeat ? { repeat_index: repeat.index, repeat_total: repeat.total } : {}),
     };
@@ -243,8 +248,12 @@ export async function checkOjReadiness(
 function verifyAgent(job: PlanJob, input: AgentInput, contest: ContestInput['contest']) {
   assertHarnessProtocolCompatible(input.profile);
   const expectedPreset = resolveProtocolPreset(contest.rules);
+  const expectedProtocolSha = protocolDigestForPreset(expectedPreset);
   if (job.protocol_preset !== undefined && job.protocol_preset !== expectedPreset) {
     throw new Error('Plan protocol preset does not match contest rules; regenerate the plan');
+  }
+  if (job.protocol_sha256 !== undefined && job.protocol_sha256 !== expectedProtocolSha) {
+    throw new Error('Plan protocol fingerprint changed; regenerate the plan');
   }
   if (!job.credential_source) {
     throw new Error('Plan predates credential source pinning; regenerate the plan');
@@ -256,13 +265,16 @@ function verifyAgent(job: PlanJob, input: AgentInput, contest: ContestInput['con
       (job.speed_tier ?? 'standard') !== (input.speedTier ?? 'standard') ||
       job.credential_source !== credentialSourceFor(input) ||
       input.profileDigest !== job.profile_sha256 || input.nativeDigest !== job.native_sha256 || input.effectiveDigest !== job.effective_sha256 ||
-      agentRevision(input, job.image, protocolDigestForPreset(expectedPreset)) !== job.agent_revision) {
+      agentRevision(input, job.image) !== job.agent_revision) {
     throw new Error('Agent inputs changed; regenerate the plan');
   }
 }
 function verifyContest(job: PlanJob, input: ContestInput) {
   if (input.contestDigest !== job.contest_sha256 || input.contest.contest_id !== job.contest_id ||
-      input.contest.data_version !== job.data_version) throw new Error('Contest inputs changed; regenerate the plan');
+      input.contest.data_version !== job.data_version ||
+      (job.contest_revision !== undefined && input.contestRevision !== job.contest_revision)) {
+    throw new Error('Contest inputs changed; regenerate the plan');
+  }
 }
 export async function verifyJob(plan: Plan, job: PlanJob, store?: Connections, loadInputsImpl = loadInputs) {
   if (plan.protocol_sha256 !== protocolDigest) throw new Error('Evaluation protocol changed; regenerate the plan');

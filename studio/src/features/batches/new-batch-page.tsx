@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useReducer, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, ChevronDown, Grid3X3, List, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, Info, List, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import type { CatalogAgent, CatalogContest } from '@studio-api';
 import { studioApi } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, formatCatalogIssue, judgeKindLabels } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
 import {
   batchComposerReducer,
@@ -23,6 +23,7 @@ import { Select, SelectItem } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Tooltip } from '@/components/ui/tooltip';
 import { AnimatedPanel, SPRING_INDICATOR } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
 
@@ -41,7 +42,6 @@ function readDraft(): BatchDraft {
 function findUniqueCatalogMatch<T extends { path: string }>(entries: T[], requestedPath: string): T | undefined {
   const exact = entries.find(item => item.path === requestedPath);
   if (exact) return exact;
-  // Fallback for legacy absolute paths only when unambiguous
   const suffixMatches = entries.filter(item => requestedPath.endsWith(`/${item.path}`));
   return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
 }
@@ -70,73 +70,175 @@ function FilterMenu({ count, onReset, children }: { count: number; onReset: () =
   );
 }
 
-function AgentList({ items, selected, onToggle }: { items: CatalogAgent[]; selected: Set<string>; onToggle: (path: string) => void }) {
-  if (!items.length) return <p className="px-4 py-12 text-center text-xs text-muted-foreground">没有匹配的 Agent</p>;
+function AgentList({
+  items,
+  totalCount,
+  selected,
+  onToggle,
+  onResetFilters,
+}: {
+  items: CatalogAgent[];
+  totalCount: number;
+  selected: Set<string>;
+  onToggle: (path: string) => void;
+  onResetFilters: () => void;
+}) {
+  if (totalCount === 0) {
+    return (
+      <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
+        <div className="mb-3 flex size-10 items-center justify-center rounded-[3px] border bg-muted/40 text-muted-foreground">
+          <Bot className="size-4" />
+        </div>
+        <div className="text-sm font-medium">尚未创建 Agent</div>
+        <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">先在配置库中登记模型与 Harness 参数，保存后可立即加入本批次。</p>
+        <Button asChild variant="secondary" size="sm" className="mt-4">
+          <Link to="/configs" search={{ tab: 'agents', drawer: 'new-agent' }}><Plus className="size-3.5" />新建 Agent</Link>
+        </Button>
+      </div>
+    );
+  }
+  if (!items.length) {
+    return (
+      <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
+        <p className="text-xs text-muted-foreground">没有匹配的 Agent</p>
+        <Button type="button" variant="ghost" size="sm" className="mt-2" onClick={onResetFilters}>清空筛选条件</Button>
+      </div>
+    );
+  }
   return (
     <div className="divide-y">
       {items.map(agent => {
         const distinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
+        const isLegacyEnv = agent.provider_mode === 'legacy_env';
+        const formattedIssues = agent.issues.map(formatCatalogIssue);
         return (
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={selected.has(agent.path)}
-            key={agent.path}
-            disabled={!agent.valid}
-            onClick={() => onToggle(agent.path)}
-            className="flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55"
-          >
-            <Mark selected={selected.has(agent.path)} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-sm font-medium">{distinctName ? agent.name : agent.id}</span>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+          <div key={agent.path} className={cn('px-4 py-3.5 transition-colors', agent.valid ? 'hover:bg-muted/45' : 'bg-muted/15')}>
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={selected.has(agent.path)}
+              disabled={!agent.valid}
+              onClick={() => onToggle(agent.path)}
+              className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
+            >
+              <Mark selected={selected.has(agent.path)} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium">{distinctName ? agent.name : agent.id}</span>
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                </div>
+                <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
+                  {distinctName ? `${agent.id} · ${agent.model}` : agent.model}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                  <span>{agent.vendor ?? '未标厂商'}</span>
+                  {agent.speed_tier && agent.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{agent.speed_tier}</Badge>}
+                  {isLegacyEnv ? (
+                    <>
+                      <Badge className="px-1.5 py-0.5 text-[9px]">环境变量（旧版）</Badge>
+                      {agent.credential_ready === false && <span className="text-warning">环境变量未就绪</span>}
+                    </>
+                  ) : (
+                    !agent.provider_available && <span className="text-warning">Provider 未就绪</span>
+                  )}
+                  {!agent.valid && <span className="text-danger">配置无效</span>}
+                </div>
               </div>
-              <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
-                {distinctName ? `${agent.id} · ${agent.model}` : agent.model}
+            </button>
+            {!agent.valid && (
+              <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
+                <span className="min-w-0 flex-1 leading-4">{formattedIssues.join('；') || '配置校验未通过'}</span>
+                <Link
+                  to="/configs"
+                  search={{ tab: 'agents', drawer: 'edit-agent', path: agent.path }}
+                  className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+                >
+                  <Wrench className="size-3" />前往修复
+                </Link>
               </div>
-              <div className="mt-1.5 flex flex-wrap gap-2 text-[10px] text-muted-foreground">
-                <span>{agent.vendor ?? '未标厂商'}</span>
-                {!agent.provider_available && <span className="text-warning">Provider 未就绪</span>}
-                {!agent.valid && <span className="text-danger" title={agent.issues.join('\n')}>配置无效</span>}
-              </div>
-            </div>
-          </button>
+            )}
+          </div>
         );
       })}
     </div>
   );
 }
 
-function ContestList({ items, selected, onToggle }: { items: CatalogContest[]; selected: Set<string>; onToggle: (path: string) => void }) {
-  if (!items.length) return <p className="px-4 py-12 text-center text-xs text-muted-foreground">没有匹配的 Contest</p>;
+function ContestList({
+  items,
+  totalCount,
+  selected,
+  onToggle,
+  onResetFilters,
+}: {
+  items: CatalogContest[];
+  totalCount: number;
+  selected: Set<string>;
+  onToggle: (path: string) => void;
+  onResetFilters: () => void;
+}) {
+  if (totalCount === 0) {
+    return (
+      <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
+        <div className="mb-3 flex size-10 items-center justify-center rounded-[3px] border bg-muted/40 text-muted-foreground">
+          <FileCheck2 className="size-4" />
+        </div>
+        <div className="text-sm font-medium">尚未创建 Contest</div>
+        <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">上传比赛题面并配置本地答案或远端 OJ 判题，即可加入评测批次。</p>
+        <Button asChild variant="secondary" size="sm" className="mt-4">
+          <Link to="/configs" search={{ tab: 'contests', drawer: 'new-contest' }}><Plus className="size-3.5" />新建 Contest</Link>
+        </Button>
+      </div>
+    );
+  }
+  if (!items.length) {
+    return (
+      <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
+        <p className="text-xs text-muted-foreground">没有匹配的 Contest</p>
+        <Button type="button" variant="ghost" size="sm" className="mt-2" onClick={onResetFilters}>清空筛选条件</Button>
+      </div>
+    );
+  }
   return (
     <div className="divide-y">
       {items.map(contest => (
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={selected.has(contest.path)}
-          key={contest.path}
-          disabled={!contest.valid}
-          onClick={() => onToggle(contest.path)}
-          className="flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55"
-        >
-          <Mark selected={selected.has(contest.path)} />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-sm font-medium">{contest.title}</span>
-              <Badge>v{contest.data_version}</Badge>
+        <div key={contest.path} className={cn('px-4 py-3.5 transition-colors', contest.valid ? 'hover:bg-muted/45' : 'bg-muted/15')}>
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={selected.has(contest.path)}
+            disabled={!contest.valid}
+            onClick={() => onToggle(contest.path)}
+            className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
+          >
+            <Mark selected={selected.has(contest.path)} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-sm font-medium">{contest.title}</span>
+                <Badge>v{contest.data_version}</Badge>
+              </div>
+              <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">{contest.id}</div>
+              <div className="mt-1.5 flex flex-wrap gap-2 text-[10px] text-muted-foreground">
+                <span>{contest.problem_count} 题</span>
+                <span>{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</span>
+                <span>{Math.round(contest.time_limit_ms / 60_000)} 分钟</span>
+                {!contest.valid && <span className="text-danger">配置无效</span>}
+              </div>
             </div>
-            <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">{contest.id}</div>
-            <div className="mt-1.5 flex gap-2 text-[10px] text-muted-foreground">
-              <span>{contest.problem_count} 题</span>
-              <span>{contest.judge_kind}</span>
-              <span>{Math.round(contest.time_limit_ms / 60_000)} 分钟</span>
-              {!contest.valid && <span className="text-danger" title={contest.issues.join('\n')}>配置无效</span>}
+          </button>
+          {!contest.valid && (
+            <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
+              <span className="min-w-0 flex-1 leading-4">{contest.issues.map(formatCatalogIssue).join('；') || '配置校验未通过'}</span>
+              <Link
+                to="/configs"
+                search={{ tab: 'contests', drawer: 'edit-contest', path: contest.path }}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+              >
+                <Wrench className="size-3" />前往修复
+              </Link>
             </div>
-          </div>
-        </button>
+          )}
+        </div>
       ))}
     </div>
   );
@@ -152,6 +254,7 @@ export function NewBatchPage() {
   const [judge, setJudge] = useState('all');
   const [agentsOnlySelected, setAgentsOnlySelected] = useState(false);
   const [contestsOnlySelected, setContestsOnlySelected] = useState(false);
+  const autoPreflightGenRef = useRef<number | null>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -176,7 +279,6 @@ export function NewBatchPage() {
   const selectedAgentEntries = agents.filter(agent => selectedAgents.has(agent.path));
   const selectedContestEntries = contests.filter(contest => selectedContests.has(contest.path));
 
-  // Reconcile draft strictly after fresh mount fetch succeeds (never prune against stale cache or errors)
   useEffect(() => {
     if (!agentsQuery.isFetchedAfterMount || agentsQuery.isFetching || !agentsQuery.isSuccess) return;
     dispatch({ type: 'RECONCILE_AGENTS', validPaths: new Set(agentsQuery.data.agents.filter(a => a.valid).map(a => a.path)) });
@@ -197,7 +299,6 @@ export function NewBatchPage() {
     dispatch({ type: 'FILTER_INCOMPATIBLE', compatibleMap: new Map(matrix.data.cells.map(cell => [cellKey(cell.agent, cell.contest), cell.compatible])) });
   }, [matrix.data]);
 
-  // Consume URL ?addAgent=... and ?addContest=... independently strictly after fresh catalog refetch succeeds
   useEffect(() => {
     const legacyRaw = sessionStorage.getItem('cr.batch.pending');
     let legacyPending: { kind: 'agent' | 'contest'; path: string } | null = null;
@@ -314,7 +415,18 @@ export function NewBatchPage() {
     onSuccess: ({ gen, report }) => dispatch({ type: 'SET_PREFLIGHT', preflight: report, gen }),
     onError: (error: Error) => toast.error('Preflight 执行失败', { description: error.message }),
   });
+
   const planValid = Boolean(composer.plan && composer.planGen === composer.selectionGen);
+
+  // Auto-run Preflight once upon entering Step 3 for the current selection generation
+  useEffect(() => {
+    if (composer.stage !== 'review' || !planValid || selectedPairs.length === 0) return;
+    if (composer.preflight && composer.preflightGen === composer.selectionGen) return;
+    if (autoPreflightGenRef.current === composer.selectionGen) return;
+    autoPreflightGenRef.current = composer.selectionGen;
+    preflightCheck.mutate(composer.selectionGen);
+  }, [composer.stage, composer.selectionGen, composer.preflight, composer.preflightGen, planValid, selectedPairs.length]);
+
   const start = useMutation({
     mutationFn: () => {
       if (!composer.plan || composer.planGen !== composer.selectionGen) {
@@ -337,12 +449,25 @@ export function NewBatchPage() {
   };
   const ready = selectedCells.size > 0 && [...selectedCells].every(key => compatibility.get(key)?.compatible);
   const compatibleKeys = [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key);
+  const incompatibleReasons = useMemo(() => {
+    const reasons = new Set<string>();
+    for (const cell of compatibility.values()) {
+      if (!cell.compatible && cell.reason) {
+        const stripped = cell.reason.replace(/^Incompatible cell [^:]+:\s*/i, '').trim();
+        const localized = /built-in Responses supports PDF and local answers only/i.test(stripped)
+          ? 'builtin-responses 仅支持本地答案（local）赛题，不支持远端 OJ 提交'
+          : formatCatalogIssue(stripped);
+        reasons.add(localized);
+      }
+    }
+    return [...reasons];
+  }, [compatibility]);
   const allSelected = compatibleKeys.length > 0 && compatibleKeys.every(key => selectedCells.has(key));
   const estimatedMs = composer.selectedCells.reduce((total, key) => total + (contests.find(contest => contest.path === parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats;
   const totalJobs = selectedCells.size * composer.repeats;
   const stageIndex = stages.findIndex(([id]) => id === composer.stage);
 
-  return <>
+  return <div className="pb-6">
     <Link to="/" className="mb-5 inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary"><ArrowLeft className="size-3.5" />返回运行总览</Link>
     <PageHeader eyebrow="02 · 新建批次" title="新建评测批次" description="先检索配置，再精修矩阵，最后锁定修订并启动执行计划。" />
     <ol className="mb-7 flex items-center border-y" aria-label="批次创建步骤">
@@ -381,10 +506,18 @@ export function NewBatchPage() {
               </div>
               <div className="mt-3 flex items-center justify-between">
                 <div className="flex gap-1.5">{vendor !== 'all' && <Badge>{vendor}</Badge>}{harness !== 'all' && <Badge>{harness}</Badge>}</div>
-                <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_AGENTS', paths: filteredAgents.filter(a => a.valid).map(a => a.path) })}>选择当前结果</button>
+                {agents.length > 0 && <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_AGENTS', paths: filteredAgents.filter(a => a.valid).map(a => a.path) })}>选择当前结果</button>}
               </div>
             </div>
-            <ScrollArea className="h-[390px]"><AgentList items={filteredAgents} selected={selectedAgents} onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })} /></ScrollArea>
+            <ScrollArea className="h-[285px]">
+              <AgentList
+                items={filteredAgents}
+                totalCount={agents.length}
+                selected={selectedAgents}
+                onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                onResetFilters={() => { setAgentSearch(''); setVendor('all'); setHarness('all'); setAgentsOnlySelected(false); }}
+              />
+            </ScrollArea>
           </Card>
 
           <Card className="overflow-hidden">
@@ -399,20 +532,28 @@ export function NewBatchPage() {
               <div className="mt-4 flex gap-2">
                 <label className="relative flex-1"><Search className="absolute left-3 top-3 size-4 text-muted-foreground" /><Input className="pl-9" value={contestSearch} onChange={event => setContestSearch(event.target.value)} placeholder="搜索赛事或 Contest" aria-label="搜索 Contest" /></label>
                 <FilterMenu count={Number(judge !== 'all')} onReset={() => setJudge('all')}>
-                  <Field label="判题方式"><Select value={judge} onValueChange={setJudge}><SelectItem value="all">全部判题方式</SelectItem>{[...new Set(contests.map(contest => contest.judge_kind))].map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</Select></Field>
+                  <Field label="判题方式"><Select value={judge} onValueChange={setJudge}><SelectItem value="all">全部判题方式</SelectItem>{[...new Set(contests.map(contest => contest.judge_kind))].map(value => <SelectItem key={value} value={value}>{judgeKindLabels[value] ?? value}</SelectItem>)}</Select></Field>
                 </FilterMenu>
               </div>
               <div className="mt-3 flex items-center justify-between">
-                <div>{judge !== 'all' && <Badge>{judge}</Badge>}</div>
-                <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_CONTESTS', paths: filteredContests.filter(c => c.valid).map(c => c.path) })}>选择当前结果</button>
+                <div>{judge !== 'all' && <Badge>{judgeKindLabels[judge] ?? judge}</Badge>}</div>
+                {contests.length > 0 && <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_CONTESTS', paths: filteredContests.filter(c => c.valid).map(c => c.path) })}>选择当前结果</button>}
               </div>
             </div>
-            <ScrollArea className="h-[390px]"><ContestList items={filteredContests} selected={selectedContests} onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })} /></ScrollArea>
+            <ScrollArea className="h-[285px]">
+              <ContestList
+                items={filteredContests}
+                totalCount={contests.length}
+                selected={selectedContests}
+                onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                onResetFilters={() => { setContestSearch(''); setJudge('all'); setContestsOnlySelected(false); }}
+              />
+            </ScrollArea>
           </Card>
         </div>
-        <div className="mt-3 flex justify-between text-xs text-muted-foreground">
-          <span>无效配置会保留在目录中并说明原因。</span>
-          <Link to="/configs" className="inline-flex items-center gap-1 text-primary hover:underline"><Plus className="size-3.5" />前往配置库创建</Link>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>无效配置会在列表中内联说明原因，可直接跳转修复。</span>
+          <Link to="/configs" className="inline-flex items-center gap-1 text-primary hover:underline"><Plus className="size-3.5" />管理配置库</Link>
         </div>
       </>}
 
@@ -425,7 +566,7 @@ export function NewBatchPage() {
               <p className="mt-1 text-[11px] text-muted-foreground">点击单元格精修；点击行/列标题批量切换。</p>
             </div>
             <div className="flex flex-wrap items-end gap-3">
-              <Field label="每格重复" hint="Pass@k" className="w-36">
+              <Field label="全局重复次数" hint="Pass@k" className="w-40">
                 <Select value={String(composer.repeats)} onValueChange={value => dispatch({ type: 'SET_REPEATS', repeats: Number(value) })}>
                   {[1, 2, 3, 5, 10].map(value => <SelectItem key={value} value={String(value)}>{value} 次</SelectItem>)}
                 </Select>
@@ -443,6 +584,30 @@ export function NewBatchPage() {
               />
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/20 px-4 py-2.5 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border border-primary bg-primary text-primary-foreground"><Check className="size-2.5" /></span>
+                已选组合
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border bg-card"><Plus className="size-2.5" /></span>
+                可选组合
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border border-dashed text-muted-foreground/60"><X className="size-2.5" /></span>
+                不兼容组合（悬停或聚焦查看原因）
+              </span>
+            </div>
+            {incompatibleReasons.length > 0 && (
+              <div className="flex items-center gap-1.5 text-warning">
+                <Info className="size-3.5 shrink-0" />
+                <span>{incompatibleReasons.join('；')}</span>
+              </div>
+            )}
+          </div>
+
           <AnimatedPanel panelKey={composer.view} role="tabpanel" id={`batch-matrix-panel-${composer.view}`} ariaLabelledBy={`batch-matrix-view-tab-${composer.view}`}>
             {!selectedCells.size && !compatibleKeys.length && matrix.isLoading ? (
               <div className="p-12 text-center text-xs text-muted-foreground">正在校验矩阵兼容性…</div>
@@ -451,16 +616,19 @@ export function NewBatchPage() {
                     <table className="mx-auto w-auto min-w-[560px] border-collapse text-left">
                       <thead>
                         <tr>
-                          <th className="sticky left-0 z-10 w-52 border-b bg-card px-3 py-3">
+                          <th className="sticky left-0 z-10 w-64 border-b bg-card px-3 py-3">
                             <button className="text-xs font-medium text-muted-foreground hover:text-primary" onClick={() => dispatch({ type: 'SET_CELLS', keys: allSelected ? [] : compatibleKeys })}>
                               {allSelected ? '清空全部' : '全选兼容组合'}
                             </button>
                           </th>
                           {selectedContestEntries.map(contest => (
-                            <th key={contest.path} className="min-w-36 border-b px-3 py-3 text-center">
-                              <button onClick={() => toggleColumn(contest.path)} title="切换整列">
+                            <th key={contest.path} className="min-w-44 border-b px-3 py-3 text-center align-top">
+                              <button onClick={() => toggleColumn(contest.path)} title="切换整列" className="mx-auto block max-w-48 text-center hover:text-primary">
                                 <span className="block truncate text-xs font-medium">{contest.title}</span>
-                                <span className="mt-1 block font-mono text-[10px] font-normal text-muted-foreground">v{contest.data_version}</span>
+                                <span className="mt-1.5 flex flex-wrap items-center justify-center gap-1">
+                                  <Badge className="px-1.5 py-0.5 text-[9px]">{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</Badge>
+                                  <span className="font-mono text-[10px] font-normal text-muted-foreground">{Math.round(contest.time_limit_ms / 60_000)}m · v{contest.data_version}</span>
+                                </span>
                               </button>
                             </th>
                           ))}
@@ -469,29 +637,49 @@ export function NewBatchPage() {
                       <tbody>
                         {selectedAgentEntries.map(agent => (
                           <tr key={agent.path}>
-                            <th className="sticky left-0 z-10 border-b bg-card px-3 py-3">
-                              <button onClick={() => toggleRow(agent.path)} className="text-left" title="切换整行">
+                            <th className="sticky left-0 z-10 border-b bg-card px-3 py-3 align-middle">
+                              <button onClick={() => toggleRow(agent.path)} className="w-full text-left hover:text-primary" title="切换整行">
                                 <span className="block truncate text-xs font-medium">{agent.name ?? agent.id}</span>
-                                <span className="mt-1 block font-mono text-[10px] font-normal text-muted-foreground">{agent.harness}</span>
+                                <span className="mt-1 block truncate font-mono text-[10px] font-normal text-muted-foreground">{agent.model}</span>
+                                <span className="mt-1.5 flex flex-wrap items-center gap-1">
+                                  <Badge className="px-1.5 py-0.5 text-[9px]">{agent.harness}</Badge>
+                                  {agent.reasoning_effort && <Badge className="px-1.5 py-0.5 text-[9px]">{agent.reasoning_effort}</Badge>}
+                                  <Badge className="px-1.5 py-0.5 text-[9px]">{agent.speed_tier ?? 'standard'}</Badge>
+                                </span>
                               </button>
                             </th>
                             {selectedContestEntries.map(contest => {
                               const key = cellKey(agent.path, contest.path);
                               const state = compatibility.get(key);
                               const selected = selectedCells.has(key);
-                              const disabled = matrix.isLoading || state?.compatible === false;
+                              const incompatible = state?.compatible === false;
+                              const disabled = matrix.isLoading || incompatible;
+                              const cellButton = (
+                                <button
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => { if (!disabled) dispatch({ type: 'TOGGLE_CELL', agent: agent.path, contest: contest.path }); }}
+                                  title={state?.reason ?? (selected ? '取消任务' : '选择任务')}
+                                  aria-label={`${agent.id} × ${contest.title}`}
+                                  aria-pressed={selected}
+                                  className={cn(
+                                    'inline-flex size-9 items-center justify-center rounded-[2px] border transition-[background-color,border-color,transform] active:scale-95',
+                                    selected ? 'border-primary bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:border-primary/50 hover:bg-muted',
+                                    disabled && 'cursor-not-allowed border-dashed opacity-40',
+                                  )}
+                                >
+                                  {incompatible ? <X className="size-4" /> : selected ? <Check className="size-4" /> : <Plus className="size-3.5" />}
+                                </button>
+                              );
                               return (
                                 <td key={contest.path} className="border-b p-3 text-center">
-                                  <button
-                                    disabled={disabled}
-                                    onClick={() => { if (!disabled) dispatch({ type: 'TOGGLE_CELL', agent: agent.path, contest: contest.path }); }}
-                                    title={state?.reason ?? (selected ? '取消任务' : '选择任务')}
-                                    aria-label={`${agent.id} × ${contest.title}`}
-                                    aria-pressed={selected}
-                                    className={cn('inline-flex size-9 items-center justify-center rounded-[2px] border transition-[background-color,border-color,transform] active:scale-95', selected ? 'border-primary bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:border-primary/50 hover:bg-muted', disabled && 'cursor-not-allowed border-dashed opacity-30')}
-                                  >
-                                    {state?.compatible === false ? <X className="size-4" /> : selected ? <Check className="size-4" /> : <Plus className="size-3.5" />}
-                                  </button>
+                                  {incompatible && state?.reason ? (
+                                    <Tooltip content={state.reason}>
+                                      <span tabIndex={0} className="inline-flex rounded-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                                        {cellButton}
+                                      </span>
+                                    </Tooltip>
+                                  ) : cellButton}
                                 </td>
                               );
                             })}
@@ -511,7 +699,9 @@ export function NewBatchPage() {
                           <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
-                            <div className="mt-1 font-mono text-[10px] text-muted-foreground">{agent?.harness} · v{contest?.data_version}</div>
+                            <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                              {agent?.model} · {agent?.harness} · {judgeKindLabels[contest?.judge_kind ?? ''] ?? contest?.judge_kind} · v{contest?.data_version}
+                            </div>
                           </div>
                           <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
                         </div>
@@ -537,74 +727,190 @@ export function NewBatchPage() {
                 </Select>
               </Field>
               <div className="pb-2 text-[11px] leading-5 text-muted-foreground">同一 OJ 账号仍互斥；并行度只控制本批次的 worker 数。</div>
-              <Button type="button" variant="secondary" size="sm" loading={preflightCheck.isPending} onClick={() => preflightCheck.mutate(composer.selectionGen)}><ShieldCheck className="size-3.5" />运行 Preflight</Button>
+              <Button type="button" variant="secondary" size="sm" loading={preflightCheck.isPending} onClick={() => preflightCheck.mutate(composer.selectionGen)}>
+                <ShieldCheck className="size-3.5" />{composer.preflight ? '重新运行 Preflight' : '运行 Preflight'}
+              </Button>
             </div>
           </div>
-          <ScrollArea className="max-h-[520px]">
-            <table className="w-full min-w-[560px] text-left text-sm">
+          <ScrollArea className="max-h-[420px]">
+            <table className="w-full min-w-[640px] text-left text-sm">
               <thead className="bg-muted/45 text-xs font-medium text-muted-foreground">
-                <tr><th className="px-5 py-3">序号</th><th>Agent / 修订</th><th>Contest</th><th className="px-5 text-right">数据版本</th></tr>
+                <tr>
+                  <th className="w-16 px-5 py-3">序号</th>
+                  <th>Agent / 稳定修订</th>
+                  <th>Contest</th>
+                  <th className="px-5 text-right">协议 / 版本</th>
+                </tr>
               </thead>
               <tbody className="divide-y">
-                {composer.plan.jobs.map((job, index) => (
-                  <tr key={`${job.agent_revision}-${job.contest_id}-${index}`}>
-                    <td className="px-5 py-3.5 font-mono text-xs text-primary">{String(index + 1).padStart(2, '0')}</td>
-                    <td className="py-3.5"><div>{job.agent_name ?? job.agent_id}</div><div className="mt-1 font-mono text-[10px] text-muted-foreground">{job.agent_revision.slice(0, 12)}</div></td>
-                    <td>{job.contest_id}</td>
-                    <td className="px-5 text-right font-mono text-xs text-muted-foreground">v{job.data_version}</td>
-                  </tr>
-                ))}
+                {composer.plan.jobs.map((job, index) => {
+                  const contestTitle = job.contest_title?.trim() || job.contest_id;
+                  const showId = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
+                  return (
+                    <tr key={`${job.agent_revision}-${job.contest_id}-${index}`}>
+                      <td className="px-5 py-3.5 font-mono text-xs text-primary">{String(index + 1).padStart(2, '0')}</td>
+                      <td className="py-3.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{job.agent_name ?? job.agent_id}</span>
+                          {job.speed_tier && job.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{job.speed_tier}</Badge>}
+                          {job.repeat_total && job.repeat_total > 1 && <Badge className="px-1.5 py-0.5 text-[9px]">{job.repeat_index}/{job.repeat_total}</Badge>}
+                        </div>
+                        <div className="mt-1 font-mono text-[10px] text-muted-foreground">rev {job.agent_revision.slice(0, 12)}</div>
+                      </td>
+                      <td className="py-3.5">
+                        <div>{contestTitle}</div>
+                        {showId && <div className="mt-1 font-mono text-[10px] text-muted-foreground">{job.contest_id}</div>}
+                      </td>
+                      <td className="px-5 py-3.5 text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          {job.protocol_preset && <Badge className="px-1.5 py-0.5 text-[9px]">{job.protocol_preset}</Badge>}
+                          <span className="font-mono text-xs text-muted-foreground">v{job.data_version}</span>
+                        </div>
+                        {job.protocol_sha256 && <div className="mt-1 font-mono text-[10px] text-muted-foreground">proto {job.protocol_sha256.slice(0, 10)}</div>}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </ScrollArea>
         </Card>
 
+        {preflightCheck.isPending && !composer.preflight && (
+          <Card className="mt-4 p-4">
+            <div className="flex items-center gap-2.5 text-xs text-muted-foreground">
+              <RefreshCw className="size-3.5 animate-spin text-primary" />
+              <span>正在自动执行环境预检（Agents / Contests / 容器镜像）…</span>
+            </div>
+          </Card>
+        )}
+
         {composer.preflight && (
           <Card className="mt-4 overflow-hidden">
-            <div className="flex items-center gap-3 border-b px-4 py-3">
+            <div className="flex items-center gap-3 border-b px-5 py-3.5">
               {composer.preflight.ok ? <ShieldCheck className="size-4 text-primary" /> : <AlertTriangle className="size-4 text-warning" />}
               <div>
                 <h2 className="text-sm font-semibold">{composer.preflight.ok ? 'Preflight 全部通过' : 'Preflight 发现需要处理的问题'}</h2>
-                <p className="mt-1 text-[11px] text-muted-foreground">{composer.preflight.agents.length} Agents · {composer.preflight.contests.length} Contests · {composer.preflight.images.length} Images · {composer.preflight.compatibility.length} Cells</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {composer.preflight.agents.length} Agents · {composer.preflight.contests.length} Contests · {composer.preflight.images.length} 容器镜像
+                </p>
               </div>
             </div>
-            <div className="grid gap-px bg-border sm:grid-cols-2 xl:grid-cols-4">
-              {[
-                ...composer.preflight.agents.map(item => ({ key: `agent-${item.path}`, title: item.id ?? item.path, ok: item.ok && item.credential_ok, detail: item.credential_ok ? '凭据就绪' : '凭据不可用', issues: item.issues })),
-                ...composer.preflight.contests.map(item => ({ key: `contest-${item.path}`, title: item.id ?? item.path, ok: item.ok && item.oj_ready, detail: `${item.judge_kind ?? 'judge'} · ${item.oj_ready ? 'OJ 就绪' : 'OJ 未就绪'}`, issues: [...new Set([...item.issues, ...(item.pdf?.issues ?? [])])] })),
-                ...composer.preflight.images.map(item => ({ key: `image-${item.image}`, title: item.image, ok: item.ok, detail: item.harness, issues: item.error ? [item.error] : [] })),
-                ...composer.preflight.compatibility.filter(item => !item.compatible).map(item => ({ key: `cell-${item.agent}-${item.contest}`, title: '不兼容组合', ok: false, detail: `${item.agent} × ${item.contest}`, issues: item.reason ? [item.reason] : [] })),
-              ].map(item => (
-                <div key={item.key} className="bg-card p-4">
-                  <div className="flex items-center gap-2"><span className={item.ok ? 'size-1.5 rounded-full bg-primary' : 'size-1.5 rounded-full bg-warning'} /><span className="truncate text-xs font-medium" title={item.title}>{item.title}</span></div>
-                  <div className="mt-1 text-[10px] text-muted-foreground">{item.detail}</div>
-                  {item.issues.length > 0 && <ul className="mt-2 space-y-1 text-[10px] leading-4 text-warning">{item.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
+
+            <div className="divide-y">
+              {composer.preflight.agents.length > 0 && (
+                <div className="p-4 sm:px-5">
+                  <div className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">Agents</div>
+                  <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {composer.preflight.agents.map(item => {
+                      const ok = item.ok && item.credential_ok;
+                      return (
+                        <div key={`agent-${item.path}`} className="rounded-[2px] border bg-background/50 p-3">
+                          <div className="flex items-center gap-2">
+                            <span className={ok ? 'size-1.5 rounded-full bg-primary' : 'size-1.5 rounded-full bg-warning'} />
+                            <span className="truncate text-xs font-medium" title={item.id ?? item.path}>{item.id ?? item.path}</span>
+                          </div>
+                          <div className="mt-1 text-[10px] text-muted-foreground">
+                            {item.harness ? `${item.harness} · ` : ''}{item.credential_ok ? '凭据就绪' : '凭据不可用'}
+                          </div>
+                          {item.issues.length > 0 && (
+                            <ul className="mt-2 space-y-1 text-[10px] leading-4 text-warning">
+                              {item.issues.map(issue => <li key={issue}>{formatCatalogIssue(issue)}</li>)}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              ))}
+              )}
+
+              {composer.preflight.contests.length > 0 && (
+                <div className="p-4 sm:px-5">
+                  <div className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">Contests</div>
+                  <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {composer.preflight.contests.map(item => {
+                      const isLocal = item.judge_kind === 'local';
+                      const ok = item.ok && item.oj_ready;
+                      const detail = isLocal
+                        ? (ok ? '本地答案就绪' : '本地答案未就绪')
+                        : `${judgeKindLabels[item.judge_kind ?? ''] ?? item.judge_kind ?? '远端 OJ'} · ${item.oj_ready ? 'OJ 就绪' : 'OJ 未就绪'}`;
+                      const issues = [...new Set([...item.issues, ...(item.pdf?.issues ?? [])])];
+                      return (
+                        <div key={`contest-${item.path}`} className="rounded-[2px] border bg-background/50 p-3">
+                          <div className="flex items-center gap-2">
+                            <span className={ok ? 'size-1.5 rounded-full bg-primary' : 'size-1.5 rounded-full bg-warning'} />
+                            <span className="truncate text-xs font-medium" title={item.id ?? item.path}>{item.id ?? item.path}</span>
+                          </div>
+                          <div className="mt-1 text-[10px] text-muted-foreground">{detail}</div>
+                          {issues.length > 0 && (
+                            <ul className="mt-2 space-y-1 text-[10px] leading-4 text-warning">
+                              {issues.map(issue => <li key={issue}>{formatCatalogIssue(issue)}</li>)}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {composer.preflight.images.length > 0 && (
+                <div className="p-4 sm:px-5">
+                  <div className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">容器镜像</div>
+                  <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {composer.preflight.images.map(item => (
+                      <div key={`image-${item.image}`} className="rounded-[2px] border bg-background/50 p-3">
+                        <div className="flex items-center gap-2">
+                          <span className={item.ok ? 'size-1.5 rounded-full bg-primary' : 'size-1.5 rounded-full bg-warning'} />
+                          <span className="truncate font-mono text-xs font-medium" title={item.image}>{item.image}</span>
+                        </div>
+                        <div className="mt-1 text-[10px] text-muted-foreground">{item.harness} · {item.ok ? '镜像就绪' : '镜像不可用'}</div>
+                        {item.error && <p className="mt-2 text-[10px] leading-4 text-warning">{item.error}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {composer.preflight.compatibility.some(item => !item.compatible) && (
+                <div className="p-4 sm:px-5">
+                  <div className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-warning">不兼容组合</div>
+                  <div className="space-y-2">
+                    {composer.preflight.compatibility.filter(item => !item.compatible).map(item => (
+                      <div key={`cell-${item.agent}-${item.contest}`} className="rounded-[2px] border border-warning/30 bg-warning/5 px-3 py-2 text-xs text-warning">
+                        <span className="font-mono">{item.agent} × {item.contest}</span>
+                        {item.reason ? ` — ${item.reason}` : ''}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </Card>
         )}
       </>}
     </AnimatedPanel>
 
-    <Card className="sticky bottom-3 z-20 mt-6 border-t-2 border-t-primary p-4 shadow-[0_8px_30px_rgba(0,0,0,.08)]">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-5 text-xs">
-          <div>
-            <div className="text-[11px] text-muted-foreground">{composer.stage === 'catalog' ? '已选配置' : composer.stage === 'matrix' ? '已选组合' : '准备启动'}</div>
-            <div className="mt-1 font-medium">{composer.stage === 'catalog' ? `${selectedAgents.size} Agents · ${selectedContests.size} Contests` : composer.repeats > 1 ? `${selectedCells.size} Cells · ${totalJobs} 个任务` : `${selectedCells.size} 个任务`}</div>
+    <div className="sticky bottom-0 z-20 -mx-1 mt-6 bg-background/95 px-1 pb-2 pt-3 backdrop-blur-[2px]">
+      <Card className="border-t-2 border-t-primary p-4">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-5 text-xs">
+            <div>
+              <div className="text-[11px] text-muted-foreground">{composer.stage === 'catalog' ? '已选配置' : composer.stage === 'matrix' ? '已选组合' : '准备启动'}</div>
+              <div className="mt-1 font-medium">{composer.stage === 'catalog' ? `${selectedAgents.size} Agents · ${selectedContests.size} Contests` : composer.repeats > 1 ? `${selectedCells.size} Cells · ${totalJobs} 个任务` : `${selectedCells.size} 个任务`}</div>
+            </div>
+            {composer.stage === 'review' && <span className="text-muted-foreground">{composer.concurrency > 1 ? `${composer.concurrency} 路并行` : '串行队列'}</span>}
           </div>
-          {composer.stage === 'review' && <span className="text-muted-foreground">{composer.concurrency > 1 ? `${composer.concurrency} 路并行` : '串行队列'}</span>}
+          <div className="flex items-center gap-2">
+            {composer.stage !== 'catalog' && <Button variant="ghost" onClick={() => dispatch({ type: 'SET_STAGE', stage: composer.stage === 'review' ? 'matrix' : 'catalog' })}><ArrowLeft className="size-4" />{composer.stage === 'review' ? '返回矩阵' : '修改配置'}</Button>}
+            {composer.stage === 'catalog' && <Button disabled={!selectedAgents.size || !selectedContests.size} onClick={() => dispatch({ type: 'SET_STAGE', stage: 'matrix' })}>调整矩阵<ArrowRight className="size-4" /></Button>}
+            {composer.stage === 'matrix' && <Button disabled={!ready} loading={preview.isPending} onClick={goReview}>核对执行计划<ArrowRight className="size-4" /></Button>}
+            {composer.stage === 'review' && <Button disabled={!planValid || batches.data?.busy} loading={start.isPending} onClick={() => start.mutate()}>确认并启动批次<ArrowRight className="size-4" /></Button>}
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          {composer.stage !== 'catalog' && <Button variant="ghost" onClick={() => dispatch({ type: 'SET_STAGE', stage: composer.stage === 'review' ? 'matrix' : 'catalog' })}><ArrowLeft className="size-4" />{composer.stage === 'review' ? '返回矩阵' : '修改配置'}</Button>}
-          {composer.stage === 'catalog' && <Button disabled={!selectedAgents.size || !selectedContests.size} onClick={() => dispatch({ type: 'SET_STAGE', stage: 'matrix' })}>调整矩阵<ArrowRight className="size-4" /></Button>}
-          {composer.stage === 'matrix' && <Button disabled={!ready} loading={preview.isPending} onClick={goReview}>核对执行计划<ArrowRight className="size-4" /></Button>}
-          {composer.stage === 'review' && <Button disabled={!planValid || batches.data?.busy} loading={start.isPending} onClick={() => start.mutate()}>确认并启动批次<ArrowRight className="size-4" /></Button>}
-        </div>
-      </div>
-    </Card>
-    {batches.data?.busy && <p className="mt-2 text-right text-[11px] text-warning">已有批次正在执行，请等待完成。</p>}
-    {composer.stage === 'catalog' && <p className="mt-3 text-[11px] text-muted-foreground">配置目录仅展示元数据。选择草稿会保留在当前浏览器会话中。</p>}
-  </>;
+      </Card>
+      {batches.data?.busy && <p className="mt-2 text-right text-[11px] text-warning">已有批次正在执行，请等待完成。</p>}
+    </div>
+  </div>;
 }

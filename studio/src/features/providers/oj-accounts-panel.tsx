@@ -252,7 +252,7 @@ function AccountEditor({ editor, onClose }: { editor: Editor; onClose: () => voi
           {/* Step 3: Platform-specific Username + Probe with explicit destination origin */}
           <div className="space-y-2">
             <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
-              <Field label={account ? meta.userLabel : `3. ${meta.userLabel}`} hint="用于核对远端提交归属，须与登录账号一致">
+              <Field label={account ? meta.userLabel : `3. ${meta.userLabel}`} hint="须与登录账号一致">
                 <Input
                   className="font-mono text-xs"
                   value={handle}
@@ -275,6 +275,11 @@ function AccountEditor({ editor, onClose }: { editor: Editor; onClose: () => voi
             {!account && transport === 'cookie' && (
               <p className="text-[11px] text-muted-foreground">
                 探测将仅向 <span className="font-mono text-foreground">{targetEndpoint.origin}</span> 发起只读登录态检查，不落盘任何凭据。
+              </p>
+            )}
+            {!account && transport === 'cookie' && Boolean(effectiveCookie) && !handle.trim() && (
+              <p className="border-l-2 border-primary/40 bg-muted/25 px-3 py-2 text-xs text-foreground">
+                已导入 Cookie。请点击「验证并识别用户名」自动填充，或手动填写上方用户名后再创建账号。
               </p>
             )}
           </div>
@@ -417,11 +422,24 @@ function RotateAccountDialog({ account, onClose }: { account: Account; onClose: 
   );
 }
 
-export function OjAccountsPanel() {
+export function OjAccountsPanel({
+  createOpen = false,
+  onCreateOpenChange,
+  hideHeaderAction = false,
+}: {
+  createOpen?: boolean;
+  onCreateOpenChange?: (open: boolean) => void;
+  hideHeaderAction?: boolean;
+} = {}) {
   const query = useQuery({ queryKey: queryKeys.ojAccounts, queryFn: studioApi.ojAccounts });
   const [editor, setEditor] = useState<Editor>();
   const [rotating, setRotating] = useState<Account>();
   const [deleting, setDeleting] = useState<Account>();
+  const activeEditor: Editor | undefined = editor ?? (createOpen ? { mode: 'create' } : undefined);
+  const closeEditor = () => {
+    setEditor(undefined);
+    onCreateOpenChange?.(false);
+  };
   const client = useQueryClient();
   const remove = useMutation({
     mutationFn: (id: string) => studioApi.deleteOjAccount(id),
@@ -443,7 +461,7 @@ export function OjAccountsPanel() {
         <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
         <p>支持直接粘贴 cookies.txt / cURL / JSON 或 Cookie 头，并可一键验证登录态与自动识别用户名；所有会话只写不读，按账号池独占租约调度。</p>
       </div>
-      <Button className="shrink-0" onClick={() => setEditor({ mode: 'create' })}><Plus className="size-4" />新增 OJ 账号</Button>
+      {!hideHeaderAction && <Button className="shrink-0" onClick={() => setEditor({ mode: 'create' })}><Plus className="size-4" />新增 OJ 账号</Button>}
     </div>
 
     {query.isLoading ? <div className="skeleton h-48 rounded-card border bg-card" />
@@ -483,7 +501,7 @@ export function OjAccountsPanel() {
           ))}</div>
         </Card>}
 
-    {editor && <AccountEditor key={`${editor.mode}-${editor.account?.id ?? 'new'}`} editor={editor} onClose={() => setEditor(undefined)} />}
+    {activeEditor && <AccountEditor key={`${activeEditor.mode}-${activeEditor.account?.id ?? 'new'}`} editor={activeEditor} onClose={closeEditor} />}
     {rotating && <RotateAccountDialog key={rotating.id} account={rotating} onClose={() => setRotating(undefined)} />}
     {deleting && <ConfirmDialog open onOpenChange={open => { if (!open) setDeleting(undefined); }} title={`删除 ${deleting.label}？`} description="如果有 Contest 或活跃批次仍在引用此账号，后端会拒绝删除。" confirmLabel="删除账号" loading={remove.isPending} onConfirm={() => remove.mutate(deleting.id)} />}
   </>;

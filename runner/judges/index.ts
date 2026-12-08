@@ -53,6 +53,11 @@ export {
   ojTransportSchema,
   ojBackendSchema,
   ojAccountId,
+  remoteJudgeAuthSchema,
+  normalizeRemoteJudgeAuth,
+  canonicalRemoteTarget,
+  resolveEffectiveProblemMap,
+  resolveEffectivePointsKnown,
   createOjAccountSchema,
   patchOjAccountSchema,
   rotateOjAccountSchema,
@@ -70,6 +75,8 @@ export {
   type CreateOjAccountInput,
   type PatchOjAccountInput,
   type RotateOjAccountInput,
+  type RemoteJudgeAuth,
+  type NormalizedRemoteJudgeAuth,
 } from '../oj-accounts.js';
 
 export type JudgeBackendConfig =

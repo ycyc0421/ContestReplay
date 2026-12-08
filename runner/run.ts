@@ -12,7 +12,14 @@ import type { ResponseInput } from 'openai/resources/responses/responses.js';
 import { z } from 'zod';
 import { createContest, createMcp, finishArgs, statusArgs, submitArgs, type EventSink } from './contest.js';
 import { protocol, protocolDigestForPreset, protocolForPreset, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
-import { agentRevision, resolveOjAccountPolicy, selectMatchingOjAccounts, type Inputs } from './config.js';
+import {
+  agentRevision,
+  normalizeRemoteJudgeAuth,
+  resolveEffectivePointsKnown,
+  resolveOjAccountPolicy,
+  selectMatchingOjAccounts,
+  type Inputs,
+} from './config.js';
 import { launch, renderPdf, resources, SandboxCleanupError } from './docker.js';
 import { match, type AnyProgramJudge } from './match.js';
 import { createProgramJudge, OjAccountPool, OjAccounts, type OjAccountLease, type ProgramJudge as UnifiedProgramJudge } from './judges/index.js';
@@ -162,6 +169,12 @@ export async function runBench(inputs: Inputs, opts: {
 
   await mkdir(resolve(opts.out), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
+  const effectivePointsKnown = inputs.contest.judge.kind !== 'local'
+    ? resolveEffectivePointsKnown(inputs.contest.judge, inputs.contest.problems)
+    : undefined;
+  const normalizedJudgeAuth = inputs.contest.judge.kind !== 'local'
+    ? normalizeRemoteJudgeAuth(inputs.contest.judge)
+    : undefined;
   const runMeta: Record<string, unknown> = {
     schema_version: 1, run_id: runId, created_at: new Date().toISOString(),
     contest_id: inputs.contest.contest_id, data_version: inputs.contest.data_version,
@@ -170,23 +183,23 @@ export async function runBench(inputs: Inputs, opts: {
       judge: inputs.contest.judge.kind === 'local' ? inputs.contest.judge.answers.sha256 : undefined },
     contest_title: inputs.contest.title, contest_revision: inputs.contestRevision,
     problems: inputs.contest.problems.map(({ id, max_points }) => ({ id, max_points })),
-    ...(inputs.contest.judge.kind === 'codeforces' && inputs.contest.judge.points_known !== undefined
-      ? { points_known: inputs.contest.judge.points_known } : {}),
+    ...(effectivePointsKnown !== undefined ? { points_known: effectivePointsKnown } : {}),
     protocol_id: inputs.profile.harness === 'codex' ? 'codex-pdf-pages-mcp' : protocol.id, protocol_version: 2,
     protocol_preset: presetName, scoring_mode: scoringMode,
     protocol_sha256: effectiveProtocolDigest, rules: inputs.contest.rules,
     agent_id: inputs.agent.agent_id,
     ...(inputs.agentName ? { agent_name: inputs.agentName } : {}),
-    agent_revision: agentRevision(inputs, opts.image, effectiveProtocolDigest),
+    agent_revision: agentRevision(inputs, opts.image),
     agent_digests: { source_sha256: inputs.agentDigest, profile_sha256: inputs.profileDigest, native_sha256: inputs.nativeDigest, effective_sha256: inputs.effectiveDigest },
     harness: inputs.agent.harness, runner_version: '0.2.0', adapter_version: '0.2.0', judge_kind: inputs.contest.judge.kind,
     ...(inputs.contest.judge.kind !== 'local'
       ? {
           judge_selector: {
             kind: inputs.contest.judge.kind,
-            ...(inputs.contest.judge.account_id ? { account_id: inputs.contest.judge.account_id } : {}),
-            ...(inputs.contest.judge.pool ? { pool: inputs.contest.judge.pool } : {}),
-            ...(inputs.contest.judge.handle ? { handle: inputs.contest.judge.handle } : {}),
+            ...(normalizedJudgeAuth?.auth ? { auth: normalizedJudgeAuth.auth } : {}),
+            ...(normalizedJudgeAuth?.account_id ? { account_id: normalizedJudgeAuth.account_id } : {}),
+            ...(normalizedJudgeAuth?.pool ? { pool: normalizedJudgeAuth.pool } : {}),
+            ...(normalizedJudgeAuth?.handle ? { handle: normalizedJudgeAuth.handle } : {}),
             ...(inputs.contest.judge.base_url ? { base_url: inputs.contest.judge.base_url } : {}),
           },
         }
@@ -295,7 +308,7 @@ export async function runBench(inputs: Inputs, opts: {
             await rm(tmpMeta, { force: true }).catch(() => {});
           }
         }
-        ownedJudge = createProgramJudge(backend, {
+        ownedJudge = createProgramJudge({ ...backend, problems: inputs.contest.problems }, {
           accounts,
           pool,
           ...(ojLease ? { account: ojLease.account } : {}),

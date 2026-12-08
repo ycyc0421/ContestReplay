@@ -61,6 +61,7 @@ export const resultSchema = z.strictObject({
   model: v3ModelSchema,
   score: z.number().nonnegative(),
   max_score: count,
+  total_problems: count.optional(),
   telemetry: telemetrySchema.optional(),
   submissions: z.array(submission),
 });
@@ -217,6 +218,7 @@ export async function exportRun(root: string, id: string): Promise<Result> {
     contest_revision: meta.contest_revision ?? input_sha256.contest,
     score: terminal.score,
     max_score: terminal.max_score,
+    ...(problems ? { total_problems: problems.length } : {}),
     model: {
       requested: model.model,
       observed: [...observed],
@@ -299,6 +301,7 @@ function mergeCompatibleRun(existing: Result, incoming: Result): Result {
   const scoring_mode = mergeOptionalField(existing.scoring_mode, incoming.scoring_mode, runId);
   const points_known = mergeOptionalField(existing.points_known, incoming.points_known, runId);
   const agent_name = mergeOptionalField(existing.agent_name, incoming.agent_name, runId);
+  const total_problems = mergeOptionalField(existing.total_problems, incoming.total_problems, runId);
   const telemetry = mergeOptionalField(existing.telemetry, incoming.telemetry, runId);
   const vendor = mergeOptionalField(existing.model.vendor, incoming.model.vendor, runId);
   const reasoning_effort = mergeOptionalField(existing.model.reasoning_effort, incoming.model.reasoning_effort, runId);
@@ -331,6 +334,7 @@ function mergeCompatibleRun(existing: Result, incoming: Result): Result {
     },
     score: existing.score,
     max_score: existing.max_score,
+    ...(total_problems !== undefined ? { total_problems } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     submissions,
   });
@@ -359,6 +363,12 @@ export type ScoredResult = {
   primary: number;
   secondary: number;
   solved: number;
+  solved_count: number;
+  total_problems: number;
+  raw_score: number;
+  raw_max_score: number;
+  scoring_mode: ScoringMode;
+  mode_primary: number;
   penalty_minutes?: number;
   points?: number;
   tie_break_ms: number;
@@ -451,10 +461,19 @@ export function scoreResult(result: Result, mode: ScoringMode = result.scoring_m
   }
 
   const resolvedLastAc = solved > 0 ? lastAcMs : undefined;
+  const totalProblems = result.total_problems ?? Object.keys(per_problem).length;
+  const unifiedBase = (scoringMode: ScoringMode, modePrimary: number) => ({
+    solved_count: solved,
+    total_problems: totalProblems,
+    raw_score: result.score,
+    raw_max_score: result.max_score,
+    scoring_mode: scoringMode,
+    mode_primary: modePrimary,
+  });
 
   if (mode === 'icpc') {
     return {
-      mode, primary: solved, secondary: penaltyMinutes, solved, penalty_minutes: penaltyMinutes,
+      mode, primary: solved, secondary: penaltyMinutes, solved, ...unifiedBase('icpc', solved), penalty_minutes: penaltyMinutes,
       tie_break_ms: lastAcMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}), per_problem,
     };
   }
@@ -462,12 +481,12 @@ export function scoreResult(result: Result, mode: ScoringMode = result.scoring_m
     if (canComputeIoiFromSubs) {
       const total = Math.round(ioiPoints * 1000) / 1000;
       return {
-        mode, primary: total, secondary: lastImproveMs, solved, points: total,
+        mode, primary: total, secondary: lastImproveMs, solved, ...unifiedBase('ioi', total), points: total,
         tie_break_ms: lastImproveMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}), per_problem,
       };
     }
     return {
-      mode, primary: result.score, secondary: lastAcMs, solved, points: result.score,
+      mode, primary: result.score, secondary: lastAcMs, solved, ...unifiedBase('ioi', result.score), points: result.score,
       tie_break_ms: lastAcMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}),
       scoring_unavailable: true,
       per_problem,
@@ -476,19 +495,19 @@ export function scoreResult(result: Result, mode: ScoringMode = result.scoring_m
   if (mode === 'cf') {
     if (result.points_known === false || missingCfWeight) {
       return {
-        mode, primary: result.score, secondary: lastAcMs, solved, points: result.score,
+        mode, primary: result.score, secondary: lastAcMs, solved, ...unifiedBase('cf', result.score), points: result.score,
         tie_break_ms: lastAcMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}),
         scoring_unavailable: true, per_problem,
       };
     }
     const total = Math.round(cfPoints * 100) / 100;
     return {
-      mode, primary: total, secondary: lastAcMs, solved, points: total,
+      mode, primary: total, secondary: lastAcMs, solved, ...unifiedBase('cf', total), points: total,
       tie_break_ms: lastAcMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}), per_problem,
     };
   }
   return {
-    mode: 'last_ac', primary: result.score, secondary: lastAcMs, solved, points: result.score,
+    mode: 'last_ac', primary: result.score, secondary: lastAcMs, solved, ...unifiedBase('last_ac', result.score), points: result.score,
     tie_break_ms: lastAcMs, ...(resolvedLastAc !== undefined ? { last_ac_ms: resolvedLastAc } : {}), per_problem,
   };
 }

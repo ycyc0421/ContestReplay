@@ -51,6 +51,9 @@ export async function codeforcesContest(path: string, raw: unknown, signal?: Abo
   return saveContest(path, { schema_version: 2, contest_id: input.id, data_version: 1, title: result.contest.name,
     source: { name: 'Codeforces', url: `https://codeforces.com/contest/${input.contest}` },
     materials: { entrypoint: { kind: 'pdf', path: input.pdf } },
-    problems: result.problems.map(p => ({ id: p.index, max_points: typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1 ? Math.round(p.points) : 1 })),
+    problems: result.problems.map(p => {
+      const verified = typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1;
+      return { id: p.index, max_points: verified ? Math.round(p.points!) : 1, points_verified: verified };
+    }),
     judge: { kind: 'codeforces', contest_id: input.contest, handle: input.handle, languages: input.languages, points_known: pointsKnown } });
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { AlertTriangle, Bot, FilePlus2 } from 'lucide-react';
@@ -29,6 +29,7 @@ export function ConfigsPage() {
   const navigate = useNavigate();
   const client = useQueryClient();
   const [editor, dispatch] = useReducer(configEditorReducer, initialConfigEditorState);
+  const [drawerFooterEl, setDrawerFooterEl] = useState<HTMLDivElement | null>(null);
   const requestSeq = useRef(0);
   const drawerGenRef = useRef(0);
   const lastUrlKey = useRef('');
@@ -61,7 +62,6 @@ export function ConfigsPage() {
     });
   }, []);
 
-  // Rehydrate drawer state from URL search params on initial mount / back-forward navigation
   useEffect(() => {
     const key = `${search.drawer ?? ''}:${search.path ?? ''}`;
     if (key === lastUrlKey.current) return;
@@ -78,7 +78,6 @@ export function ConfigsPage() {
     } else if (search.drawer === 'edit-contest' && search.path) {
       loadForEdit('contest', search.path);
     } else {
-      // Normalize incomplete edit-* URLs missing path to closed drawer
       lastUrlKey.current = ':';
       dispatch({ type: 'CLOSE' });
       patchSearch({}, { clearDrawer: true, replace: true });
@@ -111,7 +110,6 @@ export function ConfigsPage() {
   const handleSaved = async (kind: ConfigKind, ownerGen: number, intent: 'save' | 'batch' = 'save') => {
     await invalidateConfigGraph(client);
     if (intent !== 'save') return;
-    // Only close the drawer if this save still owns the active drawer session
     if (drawerGenRef.current !== ownerGen) return;
     drawerGenRef.current += 1;
     lastUrlKey.current = ':';
@@ -139,21 +137,21 @@ export function ConfigsPage() {
     switch (editor.phase) {
       case 'creating':
         return editor.kind === 'agent'
-          ? { eyebrow: '新建 Agent 配置', title: '新建 Agent', description: '定义模型、Provider 接入与 Harness 参数，保存为独立可复现清单。' }
-          : { eyebrow: '新建 Contest 配置', title: '新建 Contest', description: '配置题面材料、本地或远端判题后端与赛时预算。' };
+          ? { eyebrow: '新建 Agent', title: '新建 Agent', description: '选择模型、Provider 与执行参数。' }
+          : { eyebrow: '新建 Contest', title: '新建 Contest', description: '上传题面、配置判题与赛时规则。' };
       case 'loading':
-        return { eyebrow: '正在读取配置', title: editor.path, description: '正在从本机工作区加载清单与修订摘要…' };
+        return { eyebrow: '正在读取配置', title: editor.path, description: '正在从本机工作区加载配置…' };
       case 'editing_agent':
         return {
-          eyebrow: '编辑 Agent 配置',
+          eyebrow: '编辑 Agent',
           title: editor.item.name ?? editor.item.id ?? editor.item.path,
-          description: `文件：${editor.item.path} · 格式：${editor.item.format.toUpperCase()}`,
+          description: `${editor.item.id ?? ''} · ${editor.item.format.toUpperCase()} 清单`,
         };
       case 'editing_contest':
         return {
-          eyebrow: '编辑 Contest 配置',
+          eyebrow: '编辑 Contest',
           title: (editor.item.document as { title?: string })?.title ?? editor.item.contest_id ?? editor.item.path,
-          description: `文件：${editor.item.path}`,
+          description: editor.item.contest_id ? `Contest ID：${editor.item.contest_id}` : '编辑本地比赛清单',
         };
       case 'load_error':
         return { eyebrow: '无法加载配置', title: editor.path, description: '读取目标清单失败。' };
@@ -166,7 +164,7 @@ export function ConfigsPage() {
     <PageHeader
       eyebrow="04 · 配置库"
       title="配置库"
-      description="集中检索、编辑、克隆并派生可复现的 Agent 与 Contest 配置；新建与编辑在右侧抽屉完成，不打断列表上下文。"
+      description="集中管理 Agent 与 Contest 配置，点击条目即可在右侧抽屉中编辑。"
       actions={
         <div className="flex gap-2">
           <Button variant="secondary" onClick={() => openNew('agent')}><Bot className="size-4" />新建 Agent</Button>
@@ -195,6 +193,7 @@ export function ConfigsPage() {
       eyebrow={drawerMeta.eyebrow}
       title={drawerMeta.title}
       description={drawerMeta.description}
+      footer={<div ref={setDrawerFooterEl} className="w-full" />}
     >
       {editor.phase === 'loading' && (
         <div className="space-y-4">
@@ -213,19 +212,19 @@ export function ConfigsPage() {
       )}
       {editor.phase === 'creating' && editor.kind === 'agent' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <AgentForm key={`new-agent-${ownerGen}`} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
+        return <AgentForm key={`new-agent-${ownerGen}`} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
       })()}
       {editor.phase === 'creating' && editor.kind === 'contest' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <ContestForm key={`new-contest-${ownerGen}`} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
+        return <ContestForm key={`new-contest-${ownerGen}`} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
       })()}
       {editor.phase === 'editing_agent' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <AgentForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
+        return <AgentForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
       })()}
       {editor.phase === 'editing_contest' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <ContestForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
+        return <ContestForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
       })()}
     </SlideDrawer>
   </>;

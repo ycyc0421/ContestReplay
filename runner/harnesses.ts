@@ -33,8 +33,6 @@ const adapters = {
     fields: [
       { id: 'reasoning_effort', label: '推理强度', kind: 'select', required: false, default: 'default',
         options: ['default', ...efforts].map(value => ({ value, label: value === 'default' ? '使用模型默认值' : value })) },
-      { id: 'service_tier', label: '服务档位', kind: 'select', required: false, default: 'default',
-        options: serviceTiers.map(value => ({ value, label: value === 'default' ? '使用模型默认值' : value })) },
     ],
     options: codexOptions, model: codexModel, env: codexEnv,
   },
@@ -60,6 +58,17 @@ export function parseNative(kind: HarnessKind, content: string): NativeOverride 
   const result = override.safeParse(raw);
   if (!result.success) throw new Error('Only model_verbosity (low, medium, high) may be overridden; safety, provider, MCP and environment settings are runner-managed');
   return result.data;
+}
+export function resolveCodexServiceTier(
+  speedTier?: SpeedTier,
+  explicitServiceTier?: ServiceTier,
+): Exclude<ServiceTier, 'default'> | undefined {
+  if (explicitServiceTier && explicitServiceTier !== 'default') {
+    return explicitServiceTier;
+  }
+  if (speedTier === 'fast') return 'fast';
+  if (speedTier === 'ultrafast') return 'priority';
+  return undefined;
 }
 export function codexConfigServiceTier(serviceTier?: string): 'fast' | undefined {
   if (serviceTier === 'fast' || serviceTier === 'priority') return 'fast';

@@ -138,16 +138,27 @@ test('Agent name does not affect agent_revision or invalidate plans, while servi
   await verifyPlan(plan, true, store);
   await verifyJob(plan, plan.jobs[0], store);
 
-  // Change execution-affecting service_tier: effectiveDigest & agent_revision MUST change, invalidating existing plan!
+  // speed_tier: 'fast' automatically derives Codex service_tier: 'fast'
+  assert.equal(initial.profile.service_tier, 'fast');
+
+  // Explicit service_tier override ('standard') changes effectiveDigest & agent_revision, invalidating existing plan!
+  await writeFile(agentFile, JSON.stringify({
+    ...baseDoc,
+    harness: { ...baseDoc.harness, options: { reasoning_effort: 'high', service_tier: 'standard' } },
+  }));
+  const overridden = await loadAgent(agentFile, store);
+  assert.equal(overridden.profile.service_tier, 'standard');
+  assert.notEqual(overridden.effectiveDigest, initial.effectiveDigest);
+  assert.notEqual(agentRevision(overridden, fakeImage), agentRevision(initial, fakeImage));
+  await assert.rejects(verifyPlan(plan, false, store), /regenerate the plan/);
+
+  // Explicit legacy service_tier: 'priority' remains readable and valid
   await writeFile(agentFile, JSON.stringify({
     ...baseDoc,
     harness: { ...baseDoc.harness, options: { reasoning_effort: 'high', service_tier: 'priority' } },
   }));
   const priority = await loadAgent(agentFile, store);
   assert.equal(priority.profile.service_tier, 'priority');
-  assert.notEqual(priority.effectiveDigest, initial.effectiveDigest);
-  assert.notEqual(agentRevision(priority, fakeImage, protocolDigest), agentRevision(initial, fakeImage, protocolDigest));
-  await assert.rejects(verifyPlan(plan, false, store), /regenerate the plan/);
 
   // CLI cr agent init supports --name, --speed-tier, --service-tier
   const cliOut = join(dir, 'cli-agent.yaml');

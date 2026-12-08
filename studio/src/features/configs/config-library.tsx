@@ -1,16 +1,19 @@
 import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { AlertTriangle, Bot, Copy, FileCheck2, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { AlertTriangle, Bot, Copy, FileCheck2, MoreHorizontal, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AgentVariantsResponse, CatalogAgent } from '@studio-api';
 import { studioApi } from '@/lib/api';
+import { formatCatalogIssue, judgeKindLabels } from '@/lib/utils';
 import { invalidateConfigGraph, queryKeys } from '@/state/query-keys';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Input, Field } from '@/components/ui/fields';
 import { ConfirmDialog, Dialog, DialogContent, DialogHeader, Note } from '@/components/ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Separator } from '@/components/ui/separator';
 import { Tooltip } from '@/components/ui/tooltip';
 import { EmptyState } from '@/components/empty-state';
 import { AnimatedPanel } from '@/design-system/motion';
@@ -42,7 +45,7 @@ function CloneAgentDialog({ agent, onClose }: { agent: CatalogAgent; onClose: ()
     }),
     onSuccess: async result => {
       await invalidateConfigGraph(client);
-      toast.success('Agent 变体已克隆', { description: result.path });
+      toast.success('Agent 配置已克隆', { description: result.path });
       onClose();
     },
     onError: (error: Error) => toast.error('克隆失败', { description: error.message }),
@@ -52,7 +55,7 @@ function CloneAgentDialog({ agent, onClose }: { agent: CatalogAgent; onClose: ()
       <DialogContent>
         <DialogHeader
           title={`克隆 ${agent.name ?? agent.id}`}
-          description="生成一份独立 Agent Manifest；原配置与历史 Revision 保持不变。"
+          description="复制为一份独立 Agent 配置；原配置与历史记录不受影响。"
         />
         <form className="space-y-5" onSubmit={event => { event.preventDefault(); clone.mutate(); }}>
           <Field label="新 Agent ID"><Input className="font-mono text-xs" value={id} onChange={event => setId(event.target.value)} /></Field>
@@ -144,11 +147,11 @@ function VariantDialog({ agent, existingPaths, onClose }: { agent: CatalogAgent;
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent className="max-w-3xl">
         <DialogHeader
-          title={`派生 ${agent.name ?? agent.id}`}
-          description="按推理强度 × 速度档位生成独立配置。先 Dry-run 校验全部变体，再一次性写入；失败不会留下半批文件。"
+          title={`派生变体矩阵 · ${agent.name ?? agent.id}`}
+          description="按推理强度 × 速度档位批量生成多份独立配置。先预览校验全部变体，确认后一次性创建。"
         />
         {item.isLoading ? <div className="skeleton h-48 border" />
-          : isLegacy ? <Note>此配置使用旧版 Agent 格式（未包含 contestreplay.dev/agent Manifest），无法直接派生变体矩阵。请先基于模型 API 接入创建新版 Manifest Agent。</Note>
+          : isLegacy ? <Note>此配置使用旧版环境变量格式，无法直接派生变体矩阵。请先基于 Provider 新建配置。</Note>
           : <div className="space-y-5">
               <div>
                 <div className="mb-2 text-xs font-medium">推理强度</div>
@@ -181,7 +184,7 @@ function VariantDialog({ agent, existingPaths, onClose }: { agent: CatalogAgent;
               {matchingPreview && (
                 <div className="scrollbar-thin max-h-64 overflow-auto rounded-[3px] border">
                   <div className="border-b bg-muted/40 px-3 py-2 text-[11px] font-medium text-muted-foreground">
-                    {matchingPreview.response.dry_run ? 'Dry-run 校验预览' : '已创建变体'}
+                    {matchingPreview.response.dry_run ? '预演校验结果' : '已创建变体'}
                   </div>
                   {matchingPreview.response.variants.map(variant => (
                     <div key={variant.id} className="flex items-center gap-3 border-b px-3 py-2 last:border-b-0">
@@ -198,7 +201,7 @@ function VariantDialog({ agent, existingPaths, onClose }: { agent: CatalogAgent;
               )}
               {hasCollision && (
                 <p className="border-l-2 border-warning pl-3 text-xs text-warning">
-                  输出 ID 与源配置或已有文件冲突（{collidingIds.join('、')}）。请调整组合，避免 Dry-run 后创建失败。
+                  输出 ID 与源配置或已有文件冲突（{collidingIds.join('、')}）。请调整组合后再预览。
                 </p>
               )}
               <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
@@ -230,13 +233,62 @@ function VariantDialog({ agent, existingPaths, onClose }: { agent: CatalogAgent;
   );
 }
 
-const judgeLabels: Record<string, string> = {
-  local: '本地答案',
-  codeforces: 'Codeforces',
-  qoj: 'QOJ',
-  vjudge: 'VJudge',
-  hydro: 'Hydro',
-};
+function AgentMoreMenu({
+  agent,
+  onVariants,
+  onClone,
+  onDelete,
+}: {
+  agent: CatalogAgent;
+  onVariants: () => void;
+  onClone: () => void;
+  onDelete: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="ghost" size="icon" aria-label={`更多操作 ${agent.id}`}>
+          <MoreHorizontal className="size-4" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-60 p-1.5">
+        <button
+          type="button"
+          disabled={!agent.valid}
+          onClick={() => { setOpen(false); onVariants(); }}
+          className="flex w-full items-start gap-2.5 rounded-[2px] px-2.5 py-2 text-left transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Sparkles className="mt-0.5 size-3.5 shrink-0 text-primary" />
+          <span className="min-w-0">
+            <span className="block text-xs font-medium text-foreground">派生变体矩阵</span>
+            <span className="mt-0.5 block text-[11px] text-muted-foreground">按推理强度 × 速度批量生成</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => { setOpen(false); onClone(); }}
+          className="flex w-full items-start gap-2.5 rounded-[2px] px-2.5 py-2 text-left transition-colors hover:bg-muted"
+        >
+          <Copy className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0">
+            <span className="block text-xs font-medium text-foreground">克隆为独立配置</span>
+            <span className="mt-0.5 block text-[11px] text-muted-foreground">复制当前参数并指定新 ID</span>
+          </span>
+        </button>
+        <Separator className="my-1" />
+        <button
+          type="button"
+          onClick={() => { setOpen(false); onDelete(); }}
+          className="flex w-full items-center gap-2.5 rounded-[2px] px-2.5 py-2 text-left text-xs font-medium text-danger transition-colors hover:bg-red-500/10"
+        >
+          <Trash2 className="size-3.5 shrink-0" />
+          <span>删除配置</span>
+        </button>
+      </PopoverContent>
+    </Popover>
+  );
+}
 
 export function ConfigLibrary({
   activeTab,
@@ -330,63 +382,79 @@ export function ConfigLibrary({
             <EmptyState
               icon={Bot}
               title={normalizedQuery ? '没有匹配的 Agent 配置' : '尚未创建 Agent 配置'}
-              description={normalizedQuery ? '试试清空搜索词或切换其他模型关键字。' : '点击右上角「新建 Agent」创建第一份评测配置。'}
+              description={normalizedQuery ? '试试清空搜索词或切换其他模型关键字。' : '点击「新建 Agent」创建第一份评测配置。'}
               action={!normalizedQuery && onCreateAgent ? <Button variant="secondary" onClick={onCreateAgent}><Plus className="size-4" />新建 Agent</Button> : undefined}
             />
           ) : (
             <div className="divide-y">
               {filteredAgents.map(agent => {
                 const hasDistinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
+                const isLegacyEnv = agent.provider_mode === 'legacy_env';
+                const formattedIssues = agent.issues.map(formatCatalogIssue);
                 return (
-                  <div key={agent.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(200px,1.2fr)_minmax(180px,1fr)_120px_220px] lg:items-center">
+                  <div key={agent.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(200px,1.2fr)_minmax(180px,1fr)_136px_228px] lg:items-center">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-semibold">{hasDistinctName ? agent.name : agent.id}</span>
+                        <button
+                          type="button"
+                          onClick={() => onEditAgent(agent.path)}
+                          className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
+                        >
+                          {hasDistinctName ? agent.name : agent.id}
+                        </button>
                         {!agent.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
                       </div>
                       <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                        {hasDistinctName ? `${agent.id} · ${agent.path}` : agent.path}
+                        {hasDistinctName ? `${agent.id} · ${agent.model}` : agent.model}
                       </div>
                     </div>
                     <div className="min-w-0">
-                      <div className="truncate font-mono text-xs">{agent.model}</div>
-                      <div className="mt-1 text-[11px] text-muted-foreground">
-                        {agent.vendor ?? '未标厂商'} · {agent.harness} · {agent.speed_tier ?? 'standard'}
+                      <div className="truncate text-xs text-foreground">
+                        {agent.harness}{agent.reasoning_effort ? ` · ${agent.reasoning_effort}` : ''} · {agent.speed_tier ?? 'standard'}
+                      </div>
+                      <div className="mt-1 truncate text-[11px] text-muted-foreground">
+                        {agent.vendor ?? '未标厂商'}{agent.provider ? ` · ${agent.provider}` : ''}
                       </div>
                     </div>
-                    <div>
-                      {agent.provider_available
-                        ? <Badge>Provider 就绪</Badge>
-                        : <span className="text-xs text-warning">Provider 未就绪</span>}
+                    <div className="flex flex-col items-start gap-1">
+                      {isLegacyEnv ? (
+                        <>
+                          <Badge>环境变量（旧版）</Badge>
+                          {agent.credential_ready === false && <span className="text-[11px] text-warning">环境变量未就绪</span>}
+                        </>
+                      ) : agent.provider_available ? (
+                        <Badge>Provider 就绪</Badge>
+                      ) : (
+                        <span className="text-xs text-warning">Provider 未就绪</span>
+                      )}
                     </div>
-                    <div className="flex flex-wrap gap-0.5 lg:justify-end">
-                      <Tooltip content="加入新批次">
-                        <Button variant="ghost" size="icon" aria-label={`将 ${agent.id} 加入批次`} disabled={!agent.valid} onClick={() => addToBatch('agent', agent.path)}>
-                          <Plus className="size-4" />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content="派生变体矩阵">
-                        <Button variant="ghost" size="icon" aria-label={`派生 ${agent.id} 变体`} disabled={!agent.valid} onClick={() => setVariants(agent)}>
-                          <Sparkles className="size-4" />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content="克隆">
-                        <Button variant="ghost" size="icon" aria-label={`克隆 ${agent.id}`} onClick={() => setCloning(agent)}>
-                          <Copy className="size-4" />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content="编辑">
-                        <Button variant="ghost" size="icon" aria-label={`编辑 ${agent.id}`} loading={loadingPath === agent.path} onClick={() => onEditAgent(agent.path)}>
-                          <Pencil className="size-4" />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content="删除">
-                        <Button variant="ghost" size="icon" aria-label={`删除 ${agent.id}`} onClick={() => setDeleting({ kind: 'agent', path: agent.path, label: agent.name ?? agent.id })}>
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </Tooltip>
+                    <div className="flex flex-wrap items-center gap-1 lg:justify-end">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        aria-label={`将 ${agent.id} 加入批次`}
+                        disabled={!agent.valid}
+                        onClick={() => addToBatch('agent', agent.path)}
+                      >
+                        <Plus className="size-3.5" />加入批次
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`编辑 ${agent.id}`}
+                        loading={loadingPath === agent.path}
+                        onClick={() => onEditAgent(agent.path)}
+                      >
+                        <Pencil className="size-3.5" />编辑
+                      </Button>
+                      <AgentMoreMenu
+                        agent={agent}
+                        onVariants={() => setVariants(agent)}
+                        onClone={() => setCloning(agent)}
+                        onDelete={() => setDeleting({ kind: 'agent', path: agent.path, label: agent.name ?? agent.id })}
+                      />
                     </div>
-                    {agent.issues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{agent.issues.join('；')}</p>}
+                    {formattedIssues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{formattedIssues.join('；')}</p>}
                   </div>
                 );
               })}
@@ -406,44 +474,58 @@ export function ConfigLibrary({
             <EmptyState
               icon={FileCheck2}
               title={normalizedQuery ? '没有匹配的 Contest 配置' : '尚未创建 Contest 配置'}
-              description={normalizedQuery ? '试试清空搜索词或换个赛事关键字。' : '点击右上角「新建 Contest」录入题面与判题方式。'}
+              description={normalizedQuery ? '试试清空搜索词或换个赛事关键字。' : '点击「新建 Contest」录入题面与判题方式。'}
               action={!normalizedQuery && onCreateContest ? <Button variant="secondary" onClick={onCreateContest}><Plus className="size-4" />新建 Contest</Button> : undefined}
             />
           ) : (
             <div className="divide-y">
               {filteredContests.map(contest => (
-                <div key={contest.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(220px,1.3fr)_minmax(180px,1fr)_110px_140px] lg:items-center">
+                <div key={contest.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(220px,1.3fr)_minmax(180px,1fr)_100px_228px] lg:items-center">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate text-sm font-semibold">{contest.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => onEditContest(contest.path)}
+                        className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
+                      >
+                        {contest.title}
+                      </button>
                       {!contest.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
                     </div>
                     <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                      {contest.id} · v{contest.data_version} · {contest.path}
+                      {contest.id} · 数据 v{contest.data_version}{contest.protocol_preset ? ` · ${contest.protocol_preset}` : ''}
                     </div>
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {judgeLabels[contest.judge_kind] ?? contest.judge_kind} · {contest.problem_count} 题 · {Math.round(contest.time_limit_ms / 60000)} 分钟
+                    {judgeKindLabels[contest.judge_kind] ?? contest.judge_kind} · {contest.problem_count} 题 · {Math.round(contest.time_limit_ms / 60000)} 分钟
                   </div>
                   <div><Badge>{contest.scoring_mode ?? '默认计分'}</Badge></div>
-                  <div className="flex gap-0.5 lg:justify-end">
-                    <Tooltip content="加入新批次">
-                      <Button variant="ghost" size="icon" aria-label={`将 ${contest.id} 加入批次`} disabled={!contest.valid} onClick={() => addToBatch('contest', contest.path)}>
-                        <Plus className="size-4" />
-                      </Button>
-                    </Tooltip>
-                    <Tooltip content="编辑">
-                      <Button variant="ghost" size="icon" aria-label={`编辑 ${contest.id}`} loading={loadingPath === contest.path} onClick={() => onEditContest(contest.path)}>
-                        <Pencil className="size-4" />
-                      </Button>
-                    </Tooltip>
+                  <div className="flex flex-wrap items-center gap-1 lg:justify-end">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      aria-label={`将 ${contest.id} 加入批次`}
+                      disabled={!contest.valid}
+                      onClick={() => addToBatch('contest', contest.path)}
+                    >
+                      <Plus className="size-3.5" />加入批次
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`编辑 ${contest.id}`}
+                      loading={loadingPath === contest.path}
+                      onClick={() => onEditContest(contest.path)}
+                    >
+                      <Pencil className="size-3.5" />编辑
+                    </Button>
                     <Tooltip content="删除">
                       <Button variant="ghost" size="icon" aria-label={`删除 ${contest.id}`} onClick={() => setDeleting({ kind: 'contest', path: contest.path, label: contest.title })}>
                         <Trash2 className="size-4" />
                       </Button>
                     </Tooltip>
                   </div>
-                  {contest.issues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{contest.issues.join('；')}</p>}
+                  {contest.issues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{contest.issues.map(formatCatalogIssue).join('；')}</p>}
                 </div>
               ))}
             </div>

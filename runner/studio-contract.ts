@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+const nonNegInt = z.number().int().nonnegative();
+const nonNegNum = z.number().nonnegative();
+const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/);
+const httpUrlSchema = z.url({ protocol: /^https?$/ }).max(4096);
+
 export const manifestFormatSchema = z.enum(['toml', 'yaml', 'json']);
 export const harnessFieldSchema = z.strictObject({
   id: z.string(), label: z.string(), kind: z.enum(['select', 'text', 'number', 'boolean']),
@@ -55,14 +60,35 @@ export const capabilitiesSchema = z.strictObject({
   })).min(1),
   protocol_presets: z.array(protocolPresetInfoSchema).optional(),
 });
+export const connectionProtocolSchema = z.enum(['passthrough', 'responses', 'chat-completions', 'anthropic-messages']);
+export type ConnectionProtocolContract = z.infer<typeof connectionProtocolSchema>;
+export const providerModeSchema = z.enum(['provider', 'legacy_env']);
+export type ProviderMode = z.infer<typeof providerModeSchema>;
+
 export const connectionResponseSchema = z.looseObject({
-  id: z.string(), label: z.string(), protocol: z.string(), base_url: z.string(), credential_ref: z.string(), approved_origin: z.string(),
+  id: z.string(), label: z.string(), protocol: connectionProtocolSchema, base_url: z.string(), credential_ref: z.string(), approved_origin: z.string(),
   supports_fast: z.boolean().optional(), supports_ultrafast: z.boolean().optional(),
 });
 export const providerResponseSchema = connectionResponseSchema.extend({
   backend: z.enum(['secret-service', 'file']), credential_available: z.boolean(),
 });
 export const providersResponseSchema = z.strictObject({ providers: z.array(providerResponseSchema) });
+export const createProviderRequestSchema = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional(),
+  label: z.string().trim().min(1).max(120),
+  protocol: connectionProtocolSchema.default('passthrough'),
+  base_url: z.url({ protocol: /^https?$/ }).max(4096),
+  secret: z.string().trim().min(1).max(8192).regex(/^[\x21-\x7e]+$/),
+  supports_fast: z.boolean().optional(),
+  supports_ultrafast: z.boolean().optional(),
+});
+export const updateProviderRequestSchema = z.strictObject({
+  label: z.string().trim().min(1).max(120).optional(),
+  protocol: connectionProtocolSchema.optional(),
+  base_url: z.url({ protocol: /^https?$/ }).max(4096).optional(),
+  supports_fast: z.boolean().optional(),
+  supports_ultrafast: z.boolean().optional(),
+});
 export const materialResponseSchema = z.strictObject({ path: z.string(), name: z.string(), size: z.number(), sha256: z.string(), kind: z.enum(['entrypoint', 'attachment']) });
 export const effectiveConfigSchema = z.looseObject({ content: z.string(), format: manifestFormatSchema, revision: z.string().optional() });
 
@@ -73,7 +99,9 @@ export const scoringModeResponseSchema = z.enum(['icpc', 'cf', 'ioi', 'last_ac']
 export const catalogAgentSchema = z.strictObject({
   id: z.string(), name: z.string().optional(), path: z.string(), model: z.string(), vendor: z.string().optional(),
   speed_tier: speedTierResponseSchema.optional(),
-  harness: z.string(), provider: z.string().optional(), provider_available: z.boolean(), valid: z.boolean(), issues: z.array(z.string()),
+  reasoning_effort: z.string().optional(),
+  harness: z.string(), provider: z.string().optional(), provider_mode: providerModeSchema.optional(),
+  provider_available: z.boolean(), credential_ready: z.boolean().optional(), valid: z.boolean(), issues: z.array(z.string()),
 });
 export const catalogContestSchema = z.strictObject({
   id: z.string(), path: z.string(), title: z.string(), data_version: z.number(),
@@ -99,6 +127,18 @@ export const liveSummarySchema = z.strictObject({
   active: z.boolean(),
 });
 
+export const finalSummarySchema = z.strictObject({
+  solved_count: nonNegInt,
+  total_problems: nonNegInt,
+  raw_score: nonNegNum,
+  raw_max_score: nonNegNum,
+  scoring_mode: scoringModeResponseSchema,
+  mode_primary: nonNegNum,
+  elapsed_ms: nonNegInt,
+  duration_ms: nonNegInt,
+});
+export type FinalSummary = z.infer<typeof finalSummarySchema>;
+
 export const runStatusSchema = z.enum(['queued', 'running', 'completed', 'void', 'cancelled', 'interrupted']);
 export const studioJobSchema = z.strictObject({
   status: runStatusSchema,
@@ -108,13 +148,18 @@ export const studioJobSchema = z.strictObject({
   agent_name: z.string().optional(),
   agent_revision: z.string(),
   contest_id: z.string(),
+  contest_title: z.string().optional(),
+  contest_revision: sha256Digest.optional(),
   data_version: z.number().int().positive(),
+  protocol_preset: protocolPresetResponseSchema.optional(),
+  protocol_sha256: sha256Digest.optional(),
   harness: z.enum(['builtin-responses', 'codex']),
   model_family_id: z.string().optional(),
   speed_tier: speedTierResponseSchema.optional(),
   repeat_index: z.number().int().min(1).max(20).optional(),
   repeat_total: z.number().int().min(1).max(20).optional(),
   live_summary: liveSummarySchema.optional(),
+  final_summary: finalSummarySchema.optional(),
 });
 export const batchSummarySchema = z.strictObject({
   id: z.uuid(),
@@ -134,7 +179,11 @@ export const planResponseSchema = z.strictObject({
     agent_name: z.string().optional(),
     agent_revision: z.string(),
     contest_id: z.string(),
+    contest_title: z.string().optional(),
+    contest_revision: sha256Digest.optional(),
     data_version: z.number().int().positive(),
+    protocol_preset: protocolPresetResponseSchema.optional(),
+    protocol_sha256: sha256Digest.optional(),
     speed_tier: speedTierResponseSchema.optional(),
     repeat_index: z.number().int().min(1).max(20).optional(),
     repeat_total: z.number().int().min(1).max(20).optional(),
@@ -192,15 +241,26 @@ export const preflightReportSchema = z.strictObject({
 
 export const coverageCellSchema = z.strictObject({
   agent_id: z.string(),
+  agent_name: z.string().optional(),
   agent_revision: z.string(),
   contest_id: z.string(),
+  contest_title: z.string().optional(),
+  contest_revision: sha256Digest.optional(),
   data_version: z.number().int().positive(),
+  protocol_preset: protocolPresetResponseSchema.optional(),
+  protocol_sha256: sha256Digest.optional(),
   completed_count: z.number().int().nonnegative(),
   void_count: z.number().int().nonnegative(),
   latest_status: runStatusSchema,
   latest_run_id: z.uuid().optional(),
   best_score: z.number().nonnegative().optional(),
   max_score: z.number().nonnegative().optional(),
+  solved_count: nonNegInt.optional(),
+  total_problems: nonNegInt.optional(),
+  raw_score: nonNegNum.optional(),
+  raw_max_score: nonNegNum.optional(),
+  scoring_mode: scoringModeResponseSchema.optional(),
+  mode_primary: nonNegNum.optional(),
 });
 export const coverageResponseSchema = z.strictObject({
   cells: z.array(coverageCellSchema),
@@ -212,11 +272,6 @@ export const coverageResponseSchema = z.strictObject({
 // (100% browser-safe: ZERO node:* imports)
 // ---------------------------------------------------------------------------
 
-const nonNegInt = z.number().int().nonnegative();
-const nonNegNum = z.number().nonnegative();
-const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/);
-const httpUrlSchema = z.url({ protocol: /^https?$/ }).max(4096);
-
 // --- OJ Accounts ---
 export const ojPlatformSchema = z.enum(['codeforces', 'qoj', 'vjudge', 'hydro']);
 export const ojTransportSchema = z.enum(['cookie', 'submitter']);
@@ -224,6 +279,12 @@ export const ojBackendSchema = z.enum(['secret-service', 'file', 'executable']);
 export const ojAccountIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 export const ojPoolNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 export const ojHandleSchema = z.string().trim().min(1).max(80).regex(/^[^\r\n\t]+$/);
+export const remoteJudgeAuthSchema = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('account'), account_id: ojAccountIdSchema }),
+  z.strictObject({ mode: z.literal('pool'), pool: ojPoolNameSchema }),
+  z.strictObject({ mode: z.literal('env'), handle: ojHandleSchema.optional() }),
+]);
+export type RemoteJudgeAuth = z.infer<typeof remoteJudgeAuthSchema>;
 
 export const ojAccountSchema = z.strictObject({
   id: ojAccountIdSchema,
@@ -412,6 +473,10 @@ export const runProgressSchema = z.strictObject({
   max_score: nonNegNum,
   solved_count: nonNegInt,
   problem_count: nonNegInt,
+  total_problems: nonNegInt.optional(),
+  raw_score: nonNegNum.optional(),
+  raw_max_score: nonNegNum.optional(),
+  mode_primary: nonNegNum.optional(),
   problem_breakdown_unavailable: z.boolean().optional(),
   problems: z.array(runProgressProblemSchema),
   recent_activity: z.array(runProgressActivitySchema),
@@ -615,6 +680,12 @@ export const scoredResultSchema = z.strictObject({
   primary: z.number(),
   secondary: z.number(),
   solved: nonNegInt,
+  solved_count: nonNegInt.optional(),
+  total_problems: nonNegInt.optional(),
+  raw_score: nonNegNum.optional(),
+  raw_max_score: nonNegNum.optional(),
+  scoring_mode: scoringModeResponseSchema.optional(),
+  mode_primary: z.number().optional(),
   penalty_minutes: nonNegInt.optional(),
   points: nonNegNum.optional(),
   tie_break_ms: nonNegInt,
@@ -667,6 +738,7 @@ export const rankedResultSchema = z.strictObject({
   model: rankedResultModelSchema,
   score: nonNegNum,
   max_score: nonNegInt,
+  total_problems: nonNegInt.optional(),
   telemetry: rankedResultTelemetrySchema.optional(),
   submissions: z.array(rankedResultSubmissionSchema),
 });
@@ -780,6 +852,8 @@ export const contestItemResponseSchema = z.strictObject({
   judge_kind: z.string().optional(),
   protocol_preset: protocolPresetResponseSchema.optional(),
   scoring_mode: scoringModeResponseSchema.optional(),
+  auth: remoteJudgeAuthSchema.optional(),
+  points_known: z.boolean().optional(),
   judge: z.unknown().optional(),
 });
 

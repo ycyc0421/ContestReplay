@@ -71,6 +71,10 @@ export const runProgressSchema = z.strictObject({
   max_score: points,
   solved_count: count,
   problem_count: count,
+  total_problems: count.optional(),
+  raw_score: points.optional(),
+  raw_max_score: points.optional(),
+  mode_primary: points.optional(),
   problem_breakdown_unavailable: z.boolean().optional(),
   problems: z.array(runProgressProblemSchema),
   recent_activity: z.array(runProgressActivitySchema),
@@ -92,6 +96,18 @@ export const liveRunSummarySchema = z.strictObject({
   active: z.boolean(),
 });
 export type LiveRunSummary = z.infer<typeof liveRunSummarySchema>;
+
+export const finalRunSummarySchema = z.strictObject({
+  solved_count: count,
+  total_problems: count,
+  raw_score: points,
+  raw_max_score: points,
+  scoring_mode: scoringModeSchema,
+  mode_primary: points,
+  elapsed_ms: count,
+  duration_ms: count,
+});
+export type FinalRunSummary = z.infer<typeof finalRunSummarySchema>;
 
 export const logSliceSchema = z.strictObject({
   stream: z.enum(['stdout', 'stderr']),
@@ -1729,6 +1745,16 @@ export async function readRunProgress(
   const score = state.status === 'completed' && state.terminalScore !== undefined && !state.seededProblems && state.scoringMode !== 'icpc' && state.terminalScore > projected.score
     ? roundScore(state.terminalScore) : projected.score;
 
+  const rawProjection = state.scoringMode === 'last_ac' || state.scoringMode === 'ioi'
+    ? projected
+    : projectBoard(state.problems, state.submissions, state.timeLimitMs, projectionTime, 'last_ac');
+  const rawMaxScore = state.seededProblems
+    ? Math.max(rawProjection.max_score, state.terminalMaxScore ?? state.meta.max_score ?? 0)
+    : (state.terminalMaxScore ?? state.meta.max_score ?? rawProjection.max_score);
+  const rawScore = state.status === 'completed' && state.terminalScore !== undefined
+    ? roundScore(state.terminalScore)
+    : rawProjection.score;
+
   return runProgressSchema.parse({
     run_id: state.runId,
     status: state.status,
@@ -1752,10 +1778,28 @@ export async function readRunProgress(
     max_score: maxScore,
     solved_count: projected.solved_count,
     problem_count: problems.length,
+    total_problems: problems.length,
+    raw_score: rawScore,
+    raw_max_score: roundScore(rawMaxScore),
+    mode_primary: score,
     ...(!state.seededProblems ? { problem_breakdown_unavailable: true } : {}),
     problems,
     recent_activity: state.recentActivities,
     telemetry: state.telemetry,
+  });
+}
+
+export function summarizeCompletedRun(progress: RunProgress): FinalRunSummary {
+  const mode = progress.scoring_mode ?? 'last_ac';
+  return finalRunSummarySchema.parse({
+    solved_count: progress.solved_count,
+    total_problems: progress.total_problems ?? progress.problem_count,
+    raw_score: progress.raw_score ?? progress.score,
+    raw_max_score: progress.raw_max_score ?? progress.max_score,
+    scoring_mode: mode,
+    mode_primary: progress.mode_primary ?? progress.score,
+    elapsed_ms: progress.elapsed_ms,
+    duration_ms: progress.elapsed_ms,
   });
 }
 

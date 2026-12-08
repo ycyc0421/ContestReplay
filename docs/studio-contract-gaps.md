@@ -39,7 +39,8 @@
 - `native_sha256`：原生覆盖原文。
 - `effective_sha256`：最终有效配置。
 
-Agent Revision 应由实际影响运行的 Harness、模型、有效配置、镜像和协议计算。厂商标签和凭据引用不参与 Revision；原生覆盖必须参与。
+- **Agent Revision 与运行协议指纹分离**：`agent_revision` 仅由实际影响运行的 Agent 有效配置（Harness、模型、Endpoint/API、`speed_tier`、`effective_sha256`、原生覆盖、Allowlist 环境变量）与容器镜像摘要计算，**不再混入** Contest 协议预设；同一 Agent 在同一批次、计划与覆盖矩阵中始终只有一个稳定 `agent_revision`。厂商标签、展示名和凭据引用不参与 `agent_revision`。运行协议指纹以独立字段 `protocol_sha256`（与 `protocol_preset`）记录在 `PlanJob`、`run.json`、`StudioJob` 与 `CoverageCell` 中，覆盖率与去重按 `(agent_revision, contest_revision, protocol_sha256)` 隔离。
+- **Agent 速度档位收敛**：`speed_tier`（`standard` / `fast` / `ultrafast`）为唯一面向用户的速度设置；`GET /api/capabilities` 不再为 Codex 暴露冲突的 `service_tier` 常规表单字段，适配器自动将 `speed_tier` 推导为 Codex `service_tier`（`fast` → `fast`，`ultrafast` → `priority`，`standard` → 默认），同时完全兼容读取旧 Manifest 或显式 `harness.options.service_tier` 覆盖。
 
 ## 2. 建议的 Agent Manifest
 
@@ -186,12 +187,13 @@ approved_origin: https://api.openai.com
 | 路由 | 请求 JSON | 成功响应 |
 | --- | --- | --- |
 | `GET /api/providers` | — | `200`，`{ providers: Provider[] }` |
-| `POST /api/providers` | `{ id?, label, protocol, base_url, secret }` | `201`，`Provider` |
-| `PATCH /api/providers/:id` | `{ label?, protocol?, base_url? }` | `200`，`Provider` |
+| `GET /api/providers/:id` | — | `200`，`Provider` |
+| `POST /api/providers` | `{ id?, label, protocol, base_url, secret, supports_fast?, supports_ultrafast? }` | `201`，`Provider` |
+| `PATCH` / `PUT /api/providers/:id` | `{ label?, protocol?, base_url?, supports_fast?, supports_ultrafast? }` | `200`，`Provider` |
 | `POST /api/providers/:id/rotate` | `{ secret }` | `200`，`Provider` |
 | `DELETE /api/providers/:id` | — | `200`，`{ deleted: true }` |
 
-`Provider` 包含上例元数据及 `backend: 'secret-service' | 'file'`、`credential_available: boolean`。后者表示凭据可在本机读取，不表示上游已验证。当前只支持 `responses` 协议。写操作要求同源且携带 `X-CR-Studio: 1`。跨 origin 修改、引用中删除返回 `409`。同 origin 路径修改会使旧计划失效；标签和密钥轮换不会。
+`Provider` 包含上例元数据及 `backend: 'secret-service' | 'file'`、`credential_available: boolean`、可选 `supports_fast?: boolean` 与 `supports_ultrafast?: boolean`。`credential_available` 表示凭据可在本机读取，不表示上游已验证。`protocol` 支持 `passthrough`、`responses`、`chat-completions` 与 `anthropic-messages`（新建缺省为 `passthrough`；当前 Codex / 内置 Responses Harness 运行时要求 `responses` 或 `passthrough`）。写操作要求同源且携带 `X-CR-Studio: 1`。跨 origin 修改、引用中删除返回 `409`。同 origin 路径修改会使旧计划失效；标签和密钥轮换不会。
 
 旧 `/api/connections` 的 GET、PATCH、DELETE 保持原响应结构。`cr provider add/rotate` 和旧 `cr connection add/rotate` 均可通过 `--secret-stdin` 管理同一凭据库。模型 API Provider 不提供上游连接测试接口（仅 OJ 账号提供下述只读会话探测接口 `POST /api/oj-accounts/probe`）。
 
@@ -255,14 +257,18 @@ Studio 在 `/connections?tab=oj`（兼容 `/providers?tab=oj`）提供与 Provid
 - `rules.time_limit_ms`、`rules.max_submissions`
 - Judge backend 与题目表
 
-请求为 `{ file, document }`，输出目录须已存在且位于 Studio 启动目录内。`document.judge = { kind: "local", problems: [...] }` 时同时生成：
+请求为 `{ file?, document, judge? }`：省略 `file` 时后端默认托管保存到 `contests/<contest_id>/contest.json`（避免根目录 `contest.json` 碰撞）；显式传入 `file` 或编辑已有 Contest 时保留原路径兼容，输出目录须已存在且位于 Studio 启动目录内。`document.judge = { kind: "local", problems: [...] }` 时同时生成：
 
 - `contest.json` 的 `problems` 和 `judge.kind = local`
-- `judge.json` 的 `problems[].accepted_answers`
+- 不可变本地判题表 `<stem>.judge.<hash>.json` 的 `problems[].accepted_answers`
 
 两边题号、分值和总分必须一致。当前评分语义为去除提交答案首尾空白后，与任一 accepted answer 精确匹配。
 
-Codeforces 继续使用 `contest.json` 中的远端判题配置，**不生成 `judge.json`**。语言 ID 和专用账号必填；题号与远端不一致时提供 `problem_map`。若省略 `problems`，后端尝试从历史赛导入题号。
+远端 OJ（Codeforces / QOJ / VJudge / Hydro）使用 `contest.json` 中的远端判题配置，**不生成 `judge.json`**，并统一采用以下规范化契约（100% 向后兼容旧字段）：
+
+- **一体化题目表**：`problems[]` 每项支持可选 `remote_id?: string` 与 `points_verified?: boolean`；有效远端题号按 `problem.remote_id ?? judge.problem_map?.[problem.id] ?? problem.id` 解析，两者同时存在且冲突时拒绝；`points_verified` 自动推导并同步 Codeforces `points_known`（与显式 `judge.points_known` 冲突时拒绝）。迁移 `judge.problem_map` 到 `problems[].remote_id` 保持 `contest_revision` 不变。
+- **远端认证 tagged union**：远端 `judge` 支持规范化 `auth`: `{ mode: 'account', account_id } | { mode: 'pool', pool } | { mode: 'env', handle? }`，同时 100% 兼容旧平铺 `account_id` / `pool` / `handle`（拒绝矛盾混用）。所有 Judge 适配器、Preflight、OJ 账号删除守卫与 `GET /api/contests/item` 共用同一规范化解析器，并在详情响应中返回归一化 `auth` 与 `points_known`。
+- **逻辑 ID 与路径双支持**：`/api/agents/item` 与 `/api/contests/item`（`GET` / `PUT` / `DELETE`）在保持 `path` 100% 兼容的同时支持按逻辑 `id` 解析（不存在返回 `404`，重复 ID 返回 `409`）。
 
 新判题类型必须先定义版本化评分契约；不能接受任意宿主脚本路径并直接执行。
 
@@ -281,13 +287,14 @@ Codeforces 继续使用 `contest.json` 中的远端判题配置，**不生成 `j
 - 旧 Manifest 继续可读；是否升级由用户显式确认。CLI 使用 `cr agent init --provider <id>` 创建新版 Manifest，未指定 Provider 时保留旧版 TOML 行为；`--connection` 和 `cr connection` 继续作为兼容别名。
 - 新导出的结果清单使用 `schema_version: 2`，可选的 `model.vendor` 支持 `cr results rank --vendor`；合并与排名继续读取旧版 v1，`--family` 只用于旧分类。旧计划需重新生成；历史批次仍可读取。
 
-## 9. 配置目录与稀疏矩阵
+## 9. 配置目录、展示快照、统一分数口径与稀疏矩阵
 
-- `GET /api/catalog/agents`、`GET /api/catalog/contests` 返回可用于选择器的元数据、有效性和 Provider 就绪状态，不返回答案、秘密或私有材料内容。
+- `GET /api/catalog/agents`、`GET /api/catalog/contests` 返回可用于选择器的元数据、有效性和 Provider 就绪状态，不返回答案、秘密或私有材料内容。`catalog/agents` 明确区分 `provider_mode: 'provider' | 'legacy_env'`：未绑定 Provider 的遗留 `api_key_env` Agent 不会误报 `provider_available: true`（报告 `provider_available: false`，并单独以 `credential_ready` 反映本机凭据可用性）。
 - `POST /api/matrix` 对所选轴执行轻量兼容校验，不检查镜像、不调用模型上游。
-- Batch Spec v2 使用 `cells: [{ agent, contest }]` 表达稀疏组合；v1 的 `agents × contests` 继续表达完整笛卡尔积。
-- cells 不得重复，最多 1000 个；只校验实际选中的组合，未被选中的不兼容格不阻断计划。
-- Plan 仍锁定原有完整 Job 结构，目录路径只是输入引用，不改变最终运行语义。
+- Batch Spec v2 使用 `cells: [{ agent, contest, repeats? }]` 表达稀疏组合；v1 的 `agents × contests` 继续表达完整笛卡尔积。
+- cells 不得重复，最多 1000 个（展开后上限 5000 个任务）；只校验实际选中的组合，未被选中的不兼容格不阻断计划。
+- **展示元数据快照与完赛摘要**：`PlanJob`、`POST /api/plan`、`StudioJob` 与 `CoverageCell` 携带人类可读的 `contest_title`（缺省回退 `contest_id`）和 `agent_name`；`GET /api/batches` 为已完赛任务附带 `final_summary`（`solved_count`、`total_problems`、`raw_score`、`raw_max_score`、`scoring_mode`、`mode_primary`、`elapsed_ms`、`duration_ms`）。
+- **Standings 与 Coverage 统一分数契约**：`results.ts`（`ScoredResult`）、`progress.ts`（`RunProgress` / `FinalRunSummary`）、`/api/coverage` 与 `sqlite-index.ts`（`CoverageCell`）统一暴露 `solved_count`、`total_problems`、`raw_score`、`raw_max_score`、`scoring_mode` 与 `mode_primary`，消除 ICPC 等模式下不同视图的口径分裂。
 
 ## 10. 后端验收清单
 

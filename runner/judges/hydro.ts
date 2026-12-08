@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import type { OjAccount, OjAccountPool, OjAccounts } from '../oj-accounts.js';
+import {
+  normalizeRemoteJudgeAuth,
+  resolveEffectiveProblemMap,
+  type OjAccount,
+  type OjAccountPool,
+  type OjAccounts,
+  type RemoteJudgeAuth,
+} from '../oj-accounts.js';
 import {
   type ContestPreview,
   type ContestPreviewProblem,
@@ -290,8 +297,11 @@ export interface HydroJudgeConfig {
    * Set `live_contest: true` with `contest_id` only when submitting inside an active Hydro contest (`?tid=<contest_id>`).
    */
   live_contest?: boolean;
+  auth?: RemoteJudgeAuth;
   handle?: string;
+  pool?: string;
   languages: Record<string, string>;
+  problems?: ReadonlyArray<{ id: string; remote_id?: string }>;
   problem_map?: Record<string, string>;
   account_id?: string;
   settlement_ms?: number;
@@ -313,16 +323,27 @@ export function createHydroJudge(config: HydroJudgeConfig, deps: HydroJudgeDeps 
   const settlementMs = config.settlement_ms ?? HYDRO_DEFAULT_SETTLEMENT_MS;
   const prefix = domainPrefix(config.domain);
 
+  const effectiveMap = config.problems
+    ? resolveEffectiveProblemMap('hydro', config.problems, config.problem_map)
+    : config.problem_map ?? {};
   const targetFor = (problem: string) =>
-    Object.hasOwn(config.problem_map ?? {}, problem) ? config.problem_map![problem]! : problem;
+    Object.hasOwn(effectiveMap, problem) ? effectiveMap[problem]! : problem;
+
+  const normalizedAuth = normalizeRemoteJudgeAuth({
+    kind: 'hydro',
+    auth: config.auth,
+    account_id: config.account_id,
+    pool: config.pool,
+    handle: config.handle,
+  });
 
   function resolveTransport() {
     return resolveAdapterTransport({
       platform: 'hydro',
       baseUrl,
       origin,
-      configHandle: config.handle,
-      configAccountId: config.account_id,
+      configHandle: normalizedAuth.handle,
+      configAccountId: normalizedAuth.account_id,
       deps,
     });
   }

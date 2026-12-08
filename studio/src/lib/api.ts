@@ -98,7 +98,7 @@ export const studioApi = {
   cloneAgent: (input: { source_path: string; id: string; name?: string; overrides?: Record<string, unknown> }) => api('/api/agents/clone', documentPathSchema, input),
   agentVariants: (input: { base_document: Record<string, unknown>; reasoning_efforts?: string[]; speed_tiers?: string[]; service_tiers?: string[]; dry_run: boolean }) => api('/api/agents/variants', agentVariantsResponseSchema, input),
   previewAgent: (document: unknown, file?: string) => api('/api/agents/preview', effectiveConfigSchema, { document, ...(file ? { file } : {}) }),
-  saveContestDocument: (file: string, document: unknown) => api('/api/contests', documentPathSchema, { file, document }),
+  saveContestDocument: (document: unknown, file?: string) => api('/api/contests', documentPathSchema, file?.trim() ? { file: file.trim(), document } : { document }),
   contestItem: (path: string) => api(`/api/contests/item?path=${encodeURIComponent(path)}&include_judge=1`, contestItemResponseSchema),
   updateContest: (path: string, document: unknown) => api('/api/contests/item', documentPathSchema, { path, document }, 'PUT'),
   previewContest: (input: { platform: 'codeforces' | 'qoj' | 'vjudge' | 'hydro'; contest_id: number | string; gym?: boolean; base_url?: string; domain?: string; account_id?: string; local_problems?: string[]; pdf_path?: string; manifest_path?: string; manifest_contest_id?: string }) => api('/api/contests/preview', contestPreviewResponseSchema, input),
@@ -121,8 +121,8 @@ export const studioApi = {
       throw error;
     }
   },
-  createProvider: (input: { id?: string; label: string; protocol: string; base_url: string; secret: string }) => api('/api/providers', providerResponseSchema, input),
-  updateProvider: (id: string, input: { label?: string; protocol?: string; base_url?: string }) => api(`/api/providers/${segment(id)}`, providerResponseSchema, input, 'PATCH'),
+  createProvider: (input: { id?: string; label: string; protocol: string; base_url: string; secret: string; supports_fast?: boolean; supports_ultrafast?: boolean }) => api('/api/providers', providerResponseSchema, input),
+  updateProvider: (id: string, input: { label?: string; protocol?: string; base_url?: string; supports_fast?: boolean; supports_ultrafast?: boolean }) => api(`/api/providers/${segment(id)}`, providerResponseSchema, input, 'PATCH'),
   rotateProvider: (id: string, secret: string) => api(`/api/providers/${segment(id)}/rotate`, providerResponseSchema, { secret }),
   deleteProvider: (id: string) => api(`/api/providers/${segment(id)}`, z.strictObject({ deleted: z.boolean() }), undefined, 'DELETE'),
   ojAccounts: () => api('/api/oj-accounts', ojAccountsResponseSchema),

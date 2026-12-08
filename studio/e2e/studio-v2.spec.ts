@@ -260,16 +260,19 @@ test('plans repeated cells with parallel workers and preflight', async ({ page }
   await page.getByRole('checkbox', { name: /agent-a/ }).click();
   await page.getByRole('checkbox', { name: /Demo Final/ }).click();
   await page.getByRole('button', { name: '调整矩阵', exact: true }).click();
-  await page.getByRole('combobox', { name: '每格重复' }).click();
+  await page.getByRole('combobox', { name: '全局重复次数' }).click();
   await page.getByRole('option', { name: '2 次' }).click();
   await expect(page.getByText('1 Cells · 2 个任务')).toBeVisible();
   await page.getByRole('button', { name: '核对执行计划' }).click();
   expect(planned.cells[0].repeats).toBe(2);
+  // Preflight runs automatically upon entering Step 3 and displays local contests as 本地答案就绪
+  await expect(page.getByText('Preflight 全部通过')).toBeVisible();
+  await expect(page.getByText('本地答案就绪')).toBeVisible();
+  expect(preflightPayload).toEqual({ cells: [{ agent: agent.path, contest: contest.path }] });
   await page.getByRole('combobox', { name: '执行并发' }).click();
   await page.getByRole('option', { name: '4 路并行' }).click();
-  await page.getByRole('button', { name: '运行 Preflight' }).click();
+  await page.getByRole('button', { name: '重新运行 Preflight' }).click();
   await expect(page.getByText('Preflight 全部通过')).toBeVisible();
-  expect(preflightPayload).toEqual({ cells: [{ agent: agent.path, contest: contest.path }] });
   await page.getByRole('button', { name: '确认并启动批次' }).click();
   expect(launched.concurrency).toBe(4);
 });

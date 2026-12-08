@@ -686,7 +686,6 @@ export function createWorkbenchMcpServer(opts: WorkbenchMcpOptions): McpServer {
               const baseRevision = agentRevision(
                 { profile, effectiveDigest },
                 PREVIEW_PLACEHOLDER_IMAGE,
-                protocolDigest,
               );
               agents.set(ref, {
                 absPath: confined.absPath,

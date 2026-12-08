@@ -8,23 +8,32 @@ export function CollapsibleSection({
   title,
   summary,
   defaultOpen = false,
+  open: controlledOpen,
+  onOpenChange,
   children,
   className,
 }: {
   title: string;
   summary?: string;
   defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   children: ReactNode;
   className?: string;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [internalOpen, setInternalOpen] = useState(defaultOpen);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const reduced = useReducedMotion();
   return (
     <div className={cn('rounded-[3px] border bg-muted/20', className)}>
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
+        onClick={() => setOpen(!open)}
         className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
       >
         <span className="flex min-w-0 items-center gap-2">

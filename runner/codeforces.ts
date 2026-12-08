@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import type { Inputs } from './config.js';
+import { normalizeRemoteJudgeAuth, resolveEffectiveProblemMap, type Inputs } from './config.js';
 import { submitCodeforcesWeb } from './cf-web.js';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -51,12 +51,16 @@ export interface ProgramJudge {
   submit(problem: string, language: string, source: string, signal: AbortSignal): Promise<number>;
   verdicts(ids: number[], problems: Map<number, string>, signal: AbortSignal): Promise<Map<number, string>>;
 }
-export function codeforces(backend: Backend): ProgramJudge {
-  const handle = backend.handle;
+export function codeforces(backend: Backend, problems?: ReadonlyArray<{ id: string; remote_id?: string }>): ProgramJudge {
+  const normalizedAuth = normalizeRemoteJudgeAuth(backend);
+  const handle = normalizedAuth.handle;
   if (!handle) throw new Error('Legacy Codeforces adapter requires handle');
   const executable = cfExecutable();
   let checkedContest: Promise<unknown> | undefined;
-  const targetFor = (problem: string) => Object.hasOwn(backend.problem_map ?? {}, problem) ? backend.problem_map![problem]! : problem;
+  const effectiveMap = problems
+    ? resolveEffectiveProblemMap('codeforces', problems, backend.problem_map)
+    : backend.problem_map ?? {};
+  const targetFor = (problem: string) => Object.hasOwn(effectiveMap, problem) ? effectiveMap[problem]! : problem;
   return {
     async submit(problem, language, source, signal) {
       checkedContest ??= importCodeforces(backend.contest_id, signal);

@@ -53,7 +53,8 @@ test('edits an Agent and dry-runs then applies a variant matrix', async ({ page 
   expect(updated.path).toBe(baseAgent.path);
   expect(updated.document.name).toBe('Base / Fast');
   expect(updated.document.speed_tier).toBe('fast');
-  await page.getByRole('button', { name: '派生 agent-base 变体', exact: true }).click();
+  await page.getByRole('button', { name: '更多操作 agent-base', exact: true }).click();
+  await page.getByRole('button', { name: /派生变体矩阵/ }).click();
   // Toggling default effort on while standard speed is the only speed triggers source collision guard.
   await page.getByRole('checkbox', { name: 'effort default', exact: true }).click();
   await expect(page.getByText(/输出 ID 与源配置或已有文件冲突/)).toBeVisible();
@@ -129,7 +130,7 @@ test('preserves external native_config, shows legacy Agent read-only, and clears
 
   // External native_config { path, sha256, format } is preserved on name-only save and preview sends file: initial.path
   await page.getByRole('button', { name: '编辑 agent-base', exact: true }).click();
-  await page.getByRole('tab', { name: '最终预览' }).click();
+  await page.getByRole('button', { name: /高级选项与配置预览/ }).click();
   await page.getByRole('button', { name: '生成脱敏预览' }).click();
   await expect(page.getByText('model_verbosity = "low"')).toBeVisible();
   expect(previewReq.file).toBe(baseAgent.path);
@@ -143,7 +144,7 @@ test('preserves external native_config, shows legacy Agent read-only, and clears
 
   // Re-open agent-base, remove external native_config, and save
   await page.getByRole('button', { name: '编辑 agent-base', exact: true }).click();
-  await page.getByRole('tab', { name: '原生覆盖' }).click();
+  await page.getByRole('button', { name: /高级选项与配置预览/ }).click();
   await page.getByLabel('移除已绑定的外部原生覆盖文件').check();
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
   expect(updates[1].document.harness.native_config).toBeUndefined();
@@ -155,7 +156,8 @@ test('preserves external native_config, shows legacy Agent read-only, and clears
   await page.getByRole('button', { name: '关闭抽屉' }).click();
 
   // Deleting an Agent removes it cleanly from the library
-  await page.getByRole('button', { name: '删除 demo-codex', exact: true }).click();
+  await page.getByRole('button', { name: '更多操作 demo-codex', exact: true }).click();
+  await page.getByRole('button', { name: '删除配置', exact: true }).click();
   await page.getByRole('button', { name: '删除配置', exact: true }).click();
   await expect(page.getByRole('button', { name: '编辑 demo-codex', exact: true })).toHaveCount(0);
 });
@@ -249,28 +251,29 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await page.goto('/configs');
   await page.getByRole('tab', { name: /Contests/ }).click();
   await page.getByRole('button', { name: '编辑 cf-partial', exact: true }).click();
-  await page.getByRole('button', { name: '继续', exact: true }).click();
-  await page.getByRole('button', { name: '继续', exact: true }).click();
+  // Edit mode unlocks all 4 steps: jump directly to 判题配置 in 1 click
+  await page.getByRole('button', { name: /判题配置/ }).click();
   await page.getByRole('button', { name: '拉取赛事信息' }).click();
   await expect(page.getByText(/未自动映射的本地题号/)).toBeVisible();
-  // Saved weight A=1 does NOT match upstream C=500 -> points_known MUST remain false until user confirms
-  await expect(page.getByText(/points_known = false/)).toBeVisible();
+  // Saved weight A=1 does NOT match upstream C=500 -> 待核对满分 notice shown (points_known=false)
+  await expect(page.getByText('待核对满分', { exact: true })).toBeVisible();
   expect(previewReq.manifest_path).toBe('contests/cf-partial.json');
   expect(previewReq.manifest_contest_id).toBe('cf-partial');
   expect(previewReq.pdf_path).toBe('paper.pdf');
   // Existing problem B must NOT be dropped, and explicit mapping A->C must NOT be overwritten by suggestion A->A
   await expect(page.getByLabel('远程题目 1 题号')).toHaveValue('A');
+  await expect(page.getByLabel('远程题目 1 远端题号')).toHaveValue('C');
   await expect(page.getByLabel('远程题目 2 题号')).toHaveValue('B');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
-  expect(savedCf.document.problems).toEqual([{ id: 'A', max_points: 1 }, { id: 'B', max_points: 1000 }]);
-  expect(savedCf.document.judge.problem_map).toEqual({ A: 'C' });
+  expect(savedCf.document.problems).toEqual([{ id: 'A', max_points: 1, remote_id: 'C' }, { id: 'B', max_points: 1000 }]);
+  expect(savedCf.document.judge.handle).toBe('cf_bot');
+  expect(savedCf.document.judge.auth).toBeUndefined();
   expect(savedCf.document.judge.points_known).toBe(false);
 
   // Creating a fresh CF contest: preview verifies A=500, but editing A to 1 MUST drop points_known to false;
   // manual confirmation only binds the confirmed weights and invalidates on subsequent edits.
   let createdCf: any;
-  await page.route('**/api/contests', route => { createdCf = route.request().postDataJSON(); return route.fulfill({ status: 201, json: { path: 'contests/cf-new.json' } }); });
+  await page.route('**/api/contests', route => { createdCf = route.request().postDataJSON(); return route.fulfill({ status: 201, json: { path: 'contests/cf-new/contest.json' } }); });
   await page.route('**/api/contests/preview', route => route.fulfill({ json: {
     preview: { platform: 'codeforces', contest_ref: '2000', title: 'Codeforces 2000', status: 'finished', problems: [{ remote_id: 'A', title: 'Alpha', max_points: 500 }], suggested_languages: [] },
     language_presets: [{ id: 'cpp17', label: 'C++17', remote_id: '54' }],
@@ -284,27 +287,31 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await page.getByRole('combobox', { name: '判题后端' }).click();
   await page.getByRole('option', { name: 'Codeforces', exact: true }).click();
   await page.getByLabel('Codeforces 赛事 ID').fill('2000');
+  await page.getByRole('tab', { name: '环境变量（兼容）' }).click();
   await page.getByLabel('专用用户名（Handle）').fill('cf_bot');
   await page.getByRole('button', { name: '拉取赛事信息' }).click();
   await expect(page.getByLabel('远程题目 1 分值')).toHaveValue('500');
   // Override verified 500 with unverified 1 -> notice appears, points_known becomes false
   await page.getByLabel('远程题目 1 分值').fill('1');
-  await expect(page.getByText(/points_known = false/)).toBeVisible();
+  await expect(page.getByText('待核对满分', { exact: true })).toBeVisible();
   // Confirming binds to weight=1, then changing weight to 2 clears confirmation so restoring 1 does NOT silently reactivate it
-  await page.getByLabel(/我已手工核对并确认当前全部题目真实满分/).check();
-  await expect(page.getByText(/如再修改题号或分值需重新确认/)).toBeVisible();
+  await page.getByLabel(/我已手工核对并确认全部题目满分/).check();
+  await expect(page.getByText('题目满分已核对', { exact: true })).toBeVisible();
   await page.getByLabel('远程题目 1 分值').fill('2');
-  await expect(page.getByText(/points_known = false/)).toBeVisible();
+  await expect(page.getByText('待核对满分', { exact: true })).toBeVisible();
   await page.getByLabel('远程题目 1 分值').fill('1');
-  await expect(page.getByLabel(/我已手工核对并确认当前全部题目真实满分/)).not.toBeChecked();
-  await expect(page.getByText(/points_known = false/)).toBeVisible();
+  await expect(page.getByLabel(/我已手工核对并确认全部题目满分/)).not.toBeChecked();
+  await expect(page.getByText('待核对满分', { exact: true })).toBeVisible();
   // Confirming on a custom mirror must match between UI display and saved manifest (points_known=true)
+  await page.getByRole('button', { name: /高级：自定义语言与题号映射 JSON/ }).click();
   await page.getByLabel('Base URL').fill('https://mirror.codeforces.com');
-  await page.getByLabel(/我已手工核对并确认当前全部题目真实满分/).check();
-  await expect(page.getByText(/如再修改题号或分值需重新确认/)).toBeVisible();
+  await page.getByLabel(/我已手工核对并确认全部题目满分/).check();
+  await expect(page.getByText('题目满分已核对', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '仅保存', exact: true }).click();
+  expect(createdCf.file).toBeUndefined();
   expect(createdCf.document.problems).toEqual([{ id: 'A', max_points: 1 }]);
+  expect(createdCf.document.judge.auth).toEqual({ mode: 'env', handle: 'cf_bot' });
   expect(createdCf.document.judge.base_url).toBe('https://mirror.codeforces.com');
   expect(createdCf.document.judge.points_known).toBe(true);
 
@@ -366,14 +373,13 @@ test('preserves sub-minute time limit, PDF digest and local judge binding on met
   await page.getByRole('combobox', { name: '判题后端' }).click();
   await page.getByRole('option', { name: 'QOJ', exact: true }).click();
   await page.getByLabel('远程题目 1 题号').fill('A');
+  await page.getByLabel('远程题目 1 远端题号').fill('1001');
   await page.getByLabel('远程题目 1 分值').fill('100');
-  await page.getByLabel('题号映射 problem_map').fill('{"A": "1001"}');
   await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '仅保存', exact: true }).click();
-  expect(createdQoj.document.problems).toEqual([{ id: 'A', max_points: 100 }]);
+  expect(createdQoj.document.problems).toEqual([{ id: 'A', max_points: 100, remote_id: '1001' }]);
   expect(createdQoj.document.judge.kind).toBe('qoj');
   expect(createdQoj.document.judge.languages).toEqual({ cpp17: 'C++17' });
-  expect(createdQoj.document.judge.problem_map).toEqual({ A: '1001' });
 });
 
 test('updates Contest data and local judge atomically', async ({ page }) => {

@@ -25,6 +25,41 @@ type RaceEntry = { result: Result };
 const compatibilityKey = (result: Result) =>
   JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256]);
 
+export function secondaryHeaderFor(mode: string): string {
+  switch (mode) {
+    case 'icpc':
+      return '罚时';
+    case 'cf':
+      return '末次 AC';
+    case 'ioi':
+      return '最后提交';
+    case 'last_ac':
+      return '最后 AC';
+    default:
+      return '辅助指标';
+  }
+}
+
+export function formatSecondaryMetric(row: Pick<RankedRow, 'scoring'>): string {
+  const { scoring } = row;
+  if (scoring.mode === 'icpc') {
+    return `${formatNumber(scoring.penalty_minutes ?? scoring.secondary)} min`;
+  }
+  if (scoring.mode === 'cf') {
+    return formatDuration(scoring.last_ac_ms ?? scoring.tie_break_ms ?? scoring.secondary, true);
+  }
+  if (scoring.mode === 'last_ac') {
+    return formatDuration(scoring.last_ac_ms ?? scoring.tie_break_ms, true);
+  }
+  if (scoring.mode === 'ioi') {
+    return formatDuration(scoring.tie_break_ms, true);
+  }
+  if (scoring.penalty_minutes !== undefined) {
+    return `${formatNumber(scoring.penalty_minutes)} min`;
+  }
+  return formatNumber(scoring.secondary);
+}
+
 function RaceToggle({ entry, selected, onToggle }: { entry: RaceEntry; selected: boolean; onToggle: (entry: RaceEntry) => void }) {
   return (
     <button
@@ -92,12 +127,14 @@ export function ResultsPage() {
       actions={selected.size > 0 ? (
         <div className="flex items-center gap-2">
           <Button variant="secondary" onClick={() => setSelected(new Set())}><X className="size-4" />清空 {selected.size}</Button>
-          <Button onClick={() => setTab('race')}><Flag className="size-4" />开始 Ghost Racing</Button>
+          {tab !== 'race' && (
+            <Button onClick={() => setTab('race')}><Flag className="size-4" />开始 Ghost Racing</Button>
+          )}
         </div>
       ) : undefined}
     />
 
-    <div className="mb-5 flex flex-col gap-3 border-b pb-4 xl:flex-row xl:items-center xl:justify-between">
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b pb-4">
       <SegmentedTabs
         id="results-tab"
         panelIdPrefix="results-panel"
@@ -112,17 +149,19 @@ export function ResultsPage() {
       />
       {tab !== 'coverage' && (
         <div className="flex flex-wrap items-center gap-2">
-          <Select value={scoring} onValueChange={setScoring}>
+          <Select value={scoring} onValueChange={setScoring} ariaLabel="计分口径" triggerClassName="w-40">
             <SelectItem value="auto">场次默认计分</SelectItem>
             <SelectItem value="icpc">ICPC 罚时</SelectItem>
             <SelectItem value="cf">CF 积分</SelectItem>
             <SelectItem value="ioi">IOI 部分分</SelectItem>
             <SelectItem value="last_ac">最后 AC 时间</SelectItem>
           </Select>
-          <Select value={groupBy} onValueChange={value => setGroupBy(value as 'revision' | 'model')}>
-            <SelectItem value="revision">按完整 Revision</SelectItem>
-            <SelectItem value="model">模型主代表 + 变体</SelectItem>
-          </Select>
+          {tab === 'standings' && (
+            <Select value={groupBy} onValueChange={value => setGroupBy(value as 'revision' | 'model')} ariaLabel="分组方式" triggerClassName="w-44">
+              <SelectItem value="revision">按完整 Revision</SelectItem>
+              <SelectItem value="model">模型主代表 + 变体</SelectItem>
+            </Select>
+          )}
         </div>
       )}
     </div>
@@ -135,40 +174,47 @@ export function ResultsPage() {
           : <div className="space-y-6">
               {groups.map((rows, groupIndex) => {
                 const first = rows[0]!.result;
+                const mode = rows[0]!.scoring.mode;
+                const isIcpc = mode === 'icpc';
                 return (
                   <Card key={`${first.contest_id}-${first.contest_revision}-${groupIndex}`} className="overflow-hidden">
                     <div className="flex flex-col gap-2 border-b px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
                       <div>
                         <div className="text-[11px] font-medium text-primary">赛事分组 #{String(groupIndex + 1).padStart(2, '0')}</div>
                         <h2 className="mt-0.5 text-sm font-semibold">{first.contest_title ?? first.contest_id}</h2>
-                        <p className="mt-1 font-mono text-[10px] text-muted-foreground">{first.contest_id} · 数据 v{first.data_version} · {first.protocol_id} v{first.protocol_version}</p>
+                        <p className="mt-1 font-mono text-[10px] text-muted-foreground">
+                          {first.contest_id} · 数据 v{first.data_version} · {first.protocol_preset ?? first.protocol_id} ({shortId(first.protocol_sha256)})
+                        </p>
                       </div>
-                      <Badge>{rows[0]!.scoring.mode}</Badge>
+                      <Badge>{mode.toUpperCase()}</Badge>
                     </div>
-                    <div className="scrollbar-thin overflow-auto">
-                      <table className="w-full min-w-[1000px] text-left text-xs">
+                    <div className="scrollbar-thin overflow-x-auto">
+                      <table className="w-full min-w-[740px] text-left text-xs">
                         <thead className="bg-muted/35 text-xs font-medium text-muted-foreground">
                           <tr>
-                            <th className="w-12 px-4 py-3">名次</th>
-                            <th>Agent / 模型</th>
-                            <th>得分</th>
-                            <th>通过题数</th>
-                            <th>次要指标</th>
-                            <th>耗时 / 模型等待</th>
-                            <th>推理强度 / 速度</th>
-                            <th className="px-4 text-right">竞速 / 运行</th>
+                            <th className="w-16 whitespace-nowrap px-4 py-3">名次</th>
+                            <th className="min-w-[200px] py-3 pr-3">Agent / 模型</th>
+                            <th className="whitespace-nowrap py-3 pr-3">{isIcpc ? '通过 / 原始分' : '得分 / 通过'}</th>
+                            <th className="whitespace-nowrap py-3 pr-3">{secondaryHeaderFor(mode)}</th>
+                            <th className="whitespace-nowrap py-3 pr-3">耗时 / 等待</th>
+                            <th className="whitespace-nowrap py-3 pr-3">推理 / 速度</th>
+                            <th className="sticky right-0 w-24 whitespace-nowrap border-l border-border/35 bg-[#f6f6f3] px-3 py-3 text-right dark:bg-[#202123]">操作</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y">
                           {rows.map(row => {
                             const result = row.result;
                             const variants = row.variants ?? [];
+                            const solved = row.scoring.solved_count ?? row.scoring.solved;
+                            const totalProblems = row.scoring.total_problems ?? result.total_problems;
+                            const rawScore = row.scoring.raw_score ?? result.score;
+                            const rawMaxScore = row.scoring.raw_max_score ?? result.max_score;
                             return (
                               <tr key={result.run_id} className="align-top">
-                                <td className="px-4 py-4 font-mono text-lg">{row.rank ?? '—'}</td>
-                                <td className="py-4">
+                                <td className="whitespace-nowrap px-4 py-4 font-mono text-lg tabular-nums">{row.rank ?? '—'}</td>
+                                <td className="py-4 pr-3">
                                   <div className="font-medium">{result.agent_name ?? result.agent_id}</div>
-                                  <div className="mt-1 font-mono text-[10px] text-muted-foreground">{result.agent_id} · {shortId(result.agent_revision)}</div>
+                                  <div className="mt-1 font-mono text-[10px] text-muted-foreground">{result.agent_id} · rev {shortId(result.agent_revision)}</div>
                                   <div className="mt-1 text-[10px] text-muted-foreground">{result.model.requested}{result.model.vendor ? ` · ${result.model.vendor}` : ''}</div>
                                   {variants.length > 0 && (
                                     <details className="mt-3 border-l pl-3">
@@ -187,21 +233,35 @@ export function ResultsPage() {
                                     </details>
                                   )}
                                 </td>
-                                <td className="py-4">
-                                  <div className="font-mono text-sm font-semibold">{formatNumber(row.scoring.primary)}</div>
-                                  <div className="mt-1 font-mono text-[10px] text-muted-foreground">{formatNumber(result.score)} / {formatNumber(result.max_score)} 原始分</div>
+                                <td className="whitespace-nowrap py-4 pr-3">
+                                  {isIcpc ? (
+                                    <>
+                                      <div className="font-mono text-sm font-semibold tabular-nums">
+                                        {totalProblems ? `${solved} / ${totalProblems} 题` : `${solved} 题`}
+                                      </div>
+                                      <div className="mt-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                        {formatNumber(rawScore)} / {formatNumber(rawMaxScore)} 分
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="font-mono text-sm font-semibold tabular-nums">{formatNumber(row.scoring.primary)}</div>
+                                      <div className="mt-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                        {totalProblems ? `${solved}/${totalProblems} 题` : `${solved} 题`} · {formatNumber(rawScore)}/{formatNumber(rawMaxScore)}
+                                      </div>
+                                    </>
+                                  )}
                                 </td>
-                                <td className="py-4 font-mono">{row.scoring.solved}</td>
-                                <td className="py-4 font-mono">{formatNumber(row.scoring.secondary)}{row.scoring.penalty_minutes !== undefined ? ' min' : ''}</td>
-                                <td className="py-4">
-                                  <div className="font-mono">{formatDuration(row.finish_ms, true)}</div>
-                                  <div className="mt-1 font-mono text-[10px] text-muted-foreground">{result.telemetry ? `模型等待 ${formatDuration(result.telemetry.model_wait_ms, true)}` : '—'}</div>
+                                <td className="whitespace-nowrap py-4 pr-3 font-mono tabular-nums">{formatSecondaryMetric(row)}</td>
+                                <td className="whitespace-nowrap py-4 pr-3">
+                                  <div className="font-mono tabular-nums">{formatDuration(row.finish_ms, true)}</div>
+                                  <div className="mt-1 font-mono text-[10px] text-muted-foreground tabular-nums">{result.telemetry ? `等待 ${formatDuration(result.telemetry.model_wait_ms, true)}` : '—'}</div>
                                 </td>
-                                <td className="py-4">
+                                <td className="whitespace-nowrap py-4 pr-3">
                                   <div className="font-mono text-[10px]">{result.model.reasoning_effort ?? 'default'}</div>
                                   <div className="mt-1"><Badge>{result.model.speed_tier ?? 'standard'}</Badge></div>
                                 </td>
-                                <td className="px-4 py-4">
+                                <td className="sticky right-0 border-l border-border/50 bg-card px-3 py-4">
                                   <div className="flex justify-end gap-1">
                                     <RaceToggle entry={row} selected={selected.has(result.run_id)} onToggle={toggleRace} />
                                     <Button variant="ghost" size="icon" asChild aria-label={`查看 ${result.agent_id} 运行`}>
@@ -240,9 +300,9 @@ export function ResultsPage() {
       {tab === 'coverage' && <CoveragePanel />}
     </AnimatedPanel>
 
-    {selectedEntries.length > 0 && tab !== 'race' && (
+    {selectedEntries.length > 0 && tab === 'standings' && (
       <div className="mt-5 border-l-2 border-primary bg-card px-4 py-3 text-xs text-muted-foreground">
-        已选择 {selectedEntries.map(entry => entry.result.agent_name ?? entry.result.agent_id).join('、')}，将使用相同赛时轴比较。
+        已选择 {selectedEntries.map(entry => entry.result.agent_name ?? entry.result.agent_id).join('、')}，点击右上角「开始 Ghost Racing」即可在同一赛时轴上对比。
       </div>
     )}
   </>;

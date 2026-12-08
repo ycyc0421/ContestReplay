@@ -14,6 +14,7 @@ import {
   judgeSchema,
   resolveAgentManifest,
   resolveContest,
+  resolveEffectiveProblemMap,
   sha256,
   validated,
 } from './config.js';
@@ -2621,7 +2622,10 @@ export async function batchImportContests(
       const detectedProblemIds = normalized.synth_problems
         ? normalized.synth_problems.map(p => p.id)
         : pdfInfo?.problem_ids ?? [];
-      if (rawJudge.kind !== 'local' && !rawJudge.problem_map && normalized.auto_problem_map !== false) {
+      const hasInlineRemoteIds = Array.isArray(problems) && problems.some(
+        p => p && typeof p === 'object' && typeof (p as { remote_id?: unknown }).remote_id === 'string',
+      );
+      if (rawJudge.kind !== 'local' && !rawJudge.problem_map && !hasInlineRemoteIds && normalized.auto_problem_map !== false) {
         const validProblems = Array.isArray(problems)
           ? problems.filter(
               (p): p is { id: string; max_points: number } =>
@@ -2849,35 +2853,25 @@ export async function batchImportContests(
           finalProblems ??= externalJudge.problems.map(({ id, max_points }) => ({ id, max_points }));
         }
       } else {
-        // Codeforces invariants (identical to resolveContest).
+        // Remote judge invariants (identical to resolveContest, supporting both inline problems[].remote_id and legacy judge.problem_map).
         if (!finalProblems || finalProblems.length === 0 || Object.keys(parsedContest.judge.languages).length === 0) {
           errors.push({
             index: i,
             id: contestId,
             path: ['document', 'judge'],
-            message: 'Codeforces requires explicit non-empty problems and language IDs',
+            message: `${parsedContest.judge.kind} requires explicit non-empty problems and language IDs`,
             code: 'validation',
           });
           continue;
         }
-        const mapping = parsedContest.judge.problem_map ?? {};
-        if (Object.keys(mapping).some(key => !finalProblems!.some(p => p.id === key))) {
+        try {
+          resolveEffectiveProblemMap(parsedContest.judge.kind, finalProblems, parsedContest.judge.problem_map);
+        } catch (err) {
           errors.push({
             index: i,
             id: contestId,
             path: ['document', 'judge', 'problem_map'],
-            message: 'Unknown problem in Codeforces mapping',
-            code: 'validation',
-          });
-          continue;
-        }
-        const targets = finalProblems.map(p => (Object.hasOwn(mapping, p.id) ? mapping[p.id]! : p.id));
-        if (new Set(targets).size !== targets.length || targets.some(t => !/^[A-Za-z0-9]{1,12}$/.test(t))) {
-          errors.push({
-            index: i,
-            id: contestId,
-            path: ['document', 'judge', 'problem_map'],
-            message: 'Invalid or duplicate Codeforces target',
+            message: err instanceof Error ? err.message : 'Invalid remote problem mapping',
             code: 'validation',
           });
           continue;

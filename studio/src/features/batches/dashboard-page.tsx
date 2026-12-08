@@ -1,14 +1,133 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { Activity, AlertTriangle, ArrowUpRight, CheckCircle2, Layers3, Plus, RotateCw } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowUpRight, Check, CheckCircle2, FolderCog, Layers3, Link2, Plus, RotateCw } from 'lucide-react';
 import { motion } from 'motion/react';
 import { studioApi } from '@/lib/api';
+import { cn } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
 import { Card, PageHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/empty-state';
 import { Separator } from '@/components/ui/separator';
 import { BatchCard } from './batch-card';
+
+function EmptyWorkspaceGuide() {
+  const providersQuery = useQuery({ queryKey: queryKeys.providers, queryFn: studioApi.providers, retry: false });
+  const ojQuery = useQuery({ queryKey: queryKeys.ojAccounts, queryFn: studioApi.ojAccounts, retry: false });
+  const agentsQuery = useQuery({ queryKey: queryKeys.catalogAgents, queryFn: studioApi.catalogAgents, retry: false });
+  const contestsQuery = useQuery({ queryKey: queryKeys.catalogContests, queryFn: studioApi.catalogContests, retry: false });
+
+  const providerCount = providersQuery.data?.providers.length ?? 0;
+  const ojCount = ojQuery.data?.accounts.length ?? 0;
+  const validAgents = (agentsQuery.data?.agents ?? []).filter(a => a.valid).length;
+  const validContests = (contestsQuery.data?.contests ?? []).filter(c => c.valid).length;
+  const loading = providersQuery.isLoading || ojQuery.isLoading || agentsQuery.isLoading || contestsQuery.isLoading;
+
+  const hasConnections = providerCount > 0 || ojCount > 0;
+  const hasConfigs = validAgents > 0 && validContests > 0;
+  const nextStep = hasConfigs ? 3 : hasConnections || validAgents > 0 || validContests > 0 ? 2 : 1;
+
+  const steps = [
+    {
+      num: '01',
+      title: '连接模型或 OJ',
+      icon: Link2,
+      done: hasConnections,
+      active: nextStep === 1,
+      status: loading
+        ? '正在检查工作区连接…'
+        : hasConnections
+          ? `已登记 ${providerCount} 个模型 API · ${ojCount} 个 OJ 账号`
+          : '先添加模型 API Provider 或 OJ 评测账号',
+      cta: hasConnections ? '管理连接' : '前往配置连接',
+      to: '/connections' as const,
+    },
+    {
+      num: '02',
+      title: '创建 Agent 与 Contest',
+      icon: FolderCog,
+      done: hasConfigs,
+      active: nextStep === 2,
+      status: loading
+        ? '正在扫描本地配置…'
+        : validAgents > 0 || validContests > 0
+          ? `${validAgents} 个可用 Agent · ${validContests} 场可用 Contest`
+          : '准备至少 1 个 Agent 与 1 场 Contest',
+      cta: hasConfigs ? '管理配置库' : '前往配置库',
+      to: '/configs' as const,
+    },
+    {
+      num: '03',
+      title: '发起首批评测',
+      icon: Layers3,
+      done: false,
+      active: nextStep === 3,
+      status: hasConfigs
+        ? '配置已就绪，选择组合并核对计划后即可启动'
+        : '完成前两步后，编排评测矩阵并锁定修订启动',
+      cta: '发起首批评测',
+      to: '/batches/new' as const,
+    },
+  ];
+
+  return (
+    <Card className="overflow-hidden">
+      <div className="border-b px-5 py-5 sm:px-6">
+        <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.14em] text-primary">
+          <span>Workspace Readiness</span>
+        </div>
+        <h3 className="mt-1.5 text-base font-semibold tracking-tight">赛道待命</h3>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+          {hasConfigs
+            ? '工作区配置已就绪，选择 Agent 与 Contest 组合即可发起第一批评测。'
+            : '当前工作区尚无批次记录。按以下 3 步完成环境与配置准备，即可启动首批评测。'}
+        </p>
+      </div>
+      <div className="grid divide-y md:grid-cols-3 md:divide-x md:divide-y-0">
+        {steps.map(step => {
+          const Icon = step.icon;
+          return (
+            <div
+              key={step.num}
+              className={cn(
+                'flex flex-col justify-between gap-4 p-5 sm:p-6',
+                step.active && 'bg-muted/20',
+              )}
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-primary">
+                    <span>{step.num}</span>
+                    {step.done && (
+                      <span className="inline-flex items-center gap-1 rounded-[2px] border border-primary/25 bg-primary/5 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                        <Check className="size-3" strokeWidth={2.5} />已就绪
+                      </span>
+                    )}
+                  </span>
+                  <Icon className="size-4 text-muted-foreground/60" />
+                </div>
+                <div className="mt-3 text-sm font-semibold">{step.title}</div>
+                <p className="mt-1.5 text-xs leading-5 text-muted-foreground">{step.status}</p>
+              </div>
+              <div>
+                <Button
+                  asChild
+                  variant={step.active ? 'primary' : 'secondary'}
+                  size="sm"
+                >
+                  <Link to={step.to}>
+                    {step.cta}
+                    <ArrowUpRight className="size-3.5" />
+                  </Link>
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
 
 export function DashboardPage() {
   const query = useQuery({ queryKey: queryKeys.batches, queryFn: studioApi.batches, refetchInterval: 1200 });
@@ -33,7 +152,7 @@ export function DashboardPage() {
     <Separator className="mb-4" />
     {query.isError ? <Card><EmptyState icon={AlertTriangle} title="暂时无法读取批次" description={(query.error as Error).message} action={<Button variant="secondary" onClick={() => void query.refetch()}>重新连接</Button>} /></Card>
       : query.isLoading ? <div className="space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-[98px] rounded-card border bg-card" />)}</div>
-      : batches.length === 0 ? <Card><EmptyState icon={Layers3} title="赛道待命" description="从已有的 Agent 与 Contest 配置生成执行矩阵，确认计划后即可开始第一场比赛。" action={<Button variant="ghost" asChild><Link to="/batches/new" className="text-primary">创建第一个批次<ArrowUpRight className="size-4" /></Link></Button>} /></Card>
+      : batches.length === 0 ? <EmptyWorkspaceGuide />
       : <div className="space-y-3">{batches.map(batch => <BatchCard key={batch.id} batch={batch} busy={query.data?.busy ?? false} defaultOpen={batch === batches[0]} />)}</div>}
   </>;
 }
