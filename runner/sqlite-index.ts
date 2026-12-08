@@ -14,6 +14,7 @@ import {
 import { revisionFor, sha256 } from './config.js';
 import { Connections, type Connection } from './connections.js';
 import { speedTierSchema } from './harnesses.js';
+import { readRunProgress } from './progress.js';
 import { protocolDigestForPreset, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
 import { canonical, documentFormat, parseDocumentText } from './serialization.js';
 
@@ -23,7 +24,8 @@ const PLANNER_PLACEHOLDER_IMAGE = `sha256:${'0'.repeat(64)}`;
 const SKIPPED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', 'runs']);
 const MAX_CONFIG_BYTES = 1_048_576; // 1 MiB
 const MAX_BATCH_BYTES = 16 * 1024 * 1024; // 16 MiB
-const EVENTS_TAIL_BYTES = 256 * 1024; // 256 KiB tail scan for run_ended
+const EVENTS_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB streaming read chunks
+const MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap per JSONL line
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -65,27 +67,89 @@ async function readBoundedNoFollow(filePath: string, maxBytes: number): Promise<
   }
 }
 
-async function readTailNoFollow(filePath: string, maxTailBytes: number): Promise<string> {
+interface StreamedEventsSummary {
+  status?: string;
+  reason?: string;
+  score?: number;
+  max_score?: number;
+  solved_count?: number;
+}
+
+async function scanEventsStreamingNoFollow(filePath: string): Promise<StreamedEventsSummary> {
   const handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-    if (info.size === 0) return '';
-    const start = Math.max(0, info.size - maxTailBytes);
-    const len = info.size - start;
-    const buf = Buffer.allocUnsafe(len);
+    if (info.size === 0) return {};
+
+    const solvedProblems = new Set<string>();
+    let sawJudged = false;
+    let terminal: StreamedEventsSummary = {};
+
+    const consumeLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      try {
+        const parsed = record(JSON.parse(line));
+        if (parsed.type === 'submission_judged') {
+          sawJudged = true;
+          const verdict = textVal(parsed.verdict)?.trim().toLowerCase();
+          const problemId = textVal(parsed.problem_id);
+          if (problemId && (verdict === 'accepted' || verdict === 'ac' || verdict === 'ok')) {
+            solvedProblems.add(problemId);
+          }
+        } else if (parsed.type === 'run_ended') {
+          terminal = {
+            status: textVal(parsed.status),
+            reason: textVal(parsed.reason),
+            score: numVal(parsed.score),
+            max_score: numVal(parsed.max_score),
+          };
+        }
+      } catch {
+        // Ignore partial or malformed lines.
+      }
+    };
+
+    const buf = Buffer.allocUnsafe(EVENTS_STREAM_CHUNK_BYTES);
     let offset = 0;
-    while (offset < len) {
-      const { bytesRead } = await handle.read(buf, offset, len - offset, start + offset);
+    let carry = '';
+    let skippingOversizeLine = false;
+    while (offset < info.size) {
+      const toRead = Math.min(EVENTS_STREAM_CHUNK_BYTES, info.size - offset);
+      const { bytesRead } = await handle.read(buf, 0, toRead, offset);
       if (!bytesRead) break;
       offset += bytesRead;
+      const chunk = buf.subarray(0, bytesRead).toString('utf8');
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk.charCodeAt(i) === 10) {
+          if (skippingOversizeLine) {
+            skippingOversizeLine = false;
+            carry = '';
+          } else {
+            consumeLine(carry + chunk.slice(start, i));
+            carry = '';
+          }
+          start = i + 1;
+        }
+      }
+      if (start < chunk.length && !skippingOversizeLine) {
+        carry += chunk.slice(start);
+        if (carry.length > MAX_EVENT_LINE_BYTES) {
+          carry = '';
+          skippingOversizeLine = true;
+        }
+      }
     }
-    const text = buf.subarray(0, offset).toString('utf8');
-    if (start > 0) {
-      const nl = text.indexOf('\n');
-      return nl === -1 ? '' : text.slice(nl + 1);
+    if (carry && !skippingOversizeLine) {
+      consumeLine(carry);
     }
-    return text;
+
+    if (sawJudged) {
+      terminal.solved_count = solvedProblems.size;
+    }
+    return terminal;
   } finally {
     await handle.close();
   }
@@ -488,56 +552,6 @@ const batchFileSchema = z.object({
     }),
   ),
 });
-
-function parseEventsTerminal(rawText: string): {
-  status?: string;
-  reason?: string;
-  score?: number;
-  max_score?: number;
-  solved_count?: number;
-} {
-  let result: { status?: string; reason?: string; score?: number; max_score?: number; solved_count?: number } = {};
-  const lines = rawText.split('\n');
-  const solvedProblems = new Set<string>();
-  let sawJudged = false;
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    try {
-      const parsed = record(JSON.parse(line));
-      if (parsed.type === 'submission_judged') {
-        sawJudged = true;
-        const verdict = textVal(parsed.verdict)?.trim().toLowerCase();
-        const problemId = textVal(parsed.problem_id);
-        if (problemId && (verdict === 'accepted' || verdict === 'ac' || verdict === 'ok')) {
-          solvedProblems.add(problemId);
-        }
-      }
-    } catch {
-      // Ignore partial or malformed lines.
-    }
-  }
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]?.trim();
-    if (!line) continue;
-    try {
-      const parsed = record(JSON.parse(line));
-      if (parsed.type === 'run_ended') {
-        result = {
-          status: textVal(parsed.status),
-          reason: textVal(parsed.reason),
-          score: numVal(parsed.score),
-          max_score: numVal(parsed.max_score),
-          ...(sawJudged ? { solved_count: solvedProblems.size } : {}),
-        };
-        break;
-      }
-    } catch {
-      // Ignore partial or malformed trailing line.
-    }
-  }
-  return result;
-}
 
 interface RunQueryRow {
   run_id: string;
@@ -1763,26 +1777,57 @@ export class WorkspaceIndex {
         const dataVersion = numVal(meta.data_version) ?? batchInfo?.data_version ?? 1;
         if (!agentId || !contestId || !agentRevision) continue;
 
-        let terminal: { status?: string; reason?: string; score?: number; max_score?: number; solved_count?: number } = {};
+        const rulesObj = record(meta.rules);
+        let runScoringMode = textVal(meta.scoring_mode) ?? textVal(rulesObj.scoring_mode) ?? null;
+        let runTotalProblems = Array.isArray(meta.problems) ? meta.problems.length : null;
+        let status = batchInfo?.status ?? 'running';
+        let reason = batchInfo?.reason ?? null;
+        let runScore: number | null = null;
+        let runMaxScore: number | null = null;
+        let runSolvedCount: number | null = null;
+        let runModePrimary: number | null = null;
+
         if (eventsStat && eventsStat.size > 0) {
-          try {
-            const tailText = await readTailNoFollow(eventsPath, EVENTS_TAIL_BYTES);
-            terminal = parseEventsTerminal(tailText);
-          } catch {
-            // Leave terminal empty if events.jsonl cannot be read.
+          const progress = await readRunProgress(root, name, { maxActivity: 0 }).catch(() => undefined);
+          if (progress) {
+            status = progress.status === 'unknown' ? (batchInfo?.status ?? 'running') : progress.status;
+            reason = progress.reason ?? batchInfo?.reason ?? null;
+            runScoringMode = progress.scoring_mode ?? runScoringMode;
+            const totalProbs = progress.total_problems ?? progress.problem_count;
+            if (!progress.problem_breakdown_unavailable || totalProbs > 0) {
+              runTotalProblems = totalProbs;
+            }
+            const rawScore = progress.raw_score ?? progress.score;
+            const rawMaxScore = progress.raw_max_score ?? progress.max_score;
+            const modePrimary = progress.mode_primary ?? progress.score;
+            if (status === 'completed') {
+              runScore = rawScore;
+              runMaxScore = rawMaxScore;
+              runSolvedCount = progress.solved_count;
+              runModePrimary = modePrimary;
+            } else {
+              runScore = rawScore > 0 ? rawScore : null;
+              runMaxScore = rawMaxScore > 0 ? rawMaxScore : null;
+              runSolvedCount = progress.solved_count > 0 ? progress.solved_count : null;
+              runModePrimary = modePrimary > 0 ? modePrimary : null;
+            }
+          } else {
+            try {
+              const terminal = await scanEventsStreamingNoFollow(eventsPath);
+              status = terminal.status ?? batchInfo?.status ?? 'running';
+              reason = terminal.reason ?? batchInfo?.reason ?? null;
+              runScore = terminal.score ?? null;
+              runMaxScore = terminal.max_score ?? null;
+              runSolvedCount = terminal.solved_count ?? null;
+              runModePrimary =
+                runScoringMode === 'icpc' && runSolvedCount !== null
+                  ? runSolvedCount
+                  : (terminal.score ?? null);
+            } catch {
+              // Leave terminal empty if events.jsonl cannot be read.
+            }
           }
         }
-
-        const status = terminal.status ?? batchInfo?.status ?? 'running';
-        const reason = terminal.reason ?? batchInfo?.reason ?? null;
-        const rulesObj = record(meta.rules);
-        const runScoringMode = textVal(meta.scoring_mode) ?? textVal(rulesObj.scoring_mode) ?? null;
-        const runTotalProblems = Array.isArray(meta.problems) ? meta.problems.length : null;
-        const runSolvedCount = terminal.solved_count ?? null;
-        const runModePrimary =
-          runScoringMode === 'icpc' && runSolvedCount !== null
-            ? runSolvedCount
-            : (terminal.score ?? null);
         const createdAt =
           textVal(meta.started_at) ??
           textVal(meta.created_at) ??
@@ -1811,8 +1856,8 @@ export class WorkspaceIndex {
           mode_primary: runModePrimary,
           status,
           reason,
-          score: terminal.score ?? null,
-          max_score: terminal.max_score ?? null,
+          score: runScore,
+          max_score: runMaxScore,
           created_at: createdAt,
           indexed_at: nowIso,
           state: {

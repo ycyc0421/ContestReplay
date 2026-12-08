@@ -133,9 +133,14 @@ function AgentList({
                 <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
                   <span>{agent.vendor ?? '未标厂商'}</span>
                   {agent.speed_tier && agent.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{agent.speed_tier}</Badge>}
-                  {isLegacyEnv
-                    ? <Badge className="px-1.5 py-0.5 text-[9px]">环境变量（旧版）</Badge>
-                    : !agent.provider_available && <span className="text-warning">Provider 未就绪</span>}
+                  {isLegacyEnv ? (
+                    <>
+                      <Badge className="px-1.5 py-0.5 text-[9px]">环境变量（旧版）</Badge>
+                      {agent.credential_ready === false && <span className="text-warning">环境变量未就绪</span>}
+                    </>
+                  ) : (
+                    !agent.provider_available && <span className="text-warning">Provider 未就绪</span>
+                  )}
                   {!agent.valid && <span className="text-danger">配置无效</span>}
                 </div>
               </div>

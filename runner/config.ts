@@ -437,7 +437,19 @@ export async function resolveContest(
     }
     effectiveProblemMap = resolveEffectiveProblemMap(remoteJudge.kind, v.problems, remoteJudge.problem_map);
     effectivePointsKnown = resolveEffectivePointsKnown(remoteJudge, v.problems);
-    normalizedAuth = normalizeRemoteJudgeAuth(remoteJudge).auth;
+    const normalizedAuthResult = normalizeRemoteJudgeAuth(remoteJudge);
+    // Only expose canonical `judgeAuth` when semantically lossless:
+    // - explicit `judge.auth` is always exact;
+    // - legacy flat `account_id` / `pool` without extra `handle` filter map losslessly to account/pool auth;
+    // - legacy flat `handle` (explicit_env: false) or `pool+handle` / `account_id+handle` must NOT be
+    //   coerced into `auth: { mode: 'env', handle }` (which would flip explicit_env to true and skip OJ pools).
+    if (
+      remoteJudge.auth ||
+      ((normalizedAuthResult.auth?.mode === 'account' || normalizedAuthResult.auth?.mode === 'pool') &&
+        !normalizedAuthResult.handle)
+    ) {
+      normalizedAuth = normalizedAuthResult.auth;
+    }
   }
   const contest = { ...v, problems: v.problems!, statement: v.materials.entrypoint };
   const judgeDefinition = v.judge.kind === 'local'

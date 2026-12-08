@@ -11,6 +11,7 @@ export type ProblemDraft = {
   id: string;
   remoteId?: string;
   maxPoints: number;
+  pointsVerified?: boolean;
   answers: string;
 };
 export type MaterialArtifact = { path: string; name: string; size: number; sha256: string; kind: 'entrypoint' | 'attachment' };
@@ -152,6 +153,10 @@ export function contestWizardReducer(
         : undefined;
       const replacePlaceholders = isUntouchedDefault || prevPointsKnown === false;
 
+      const trackPointsVerified =
+        state.problems.some(p => p.pointsVerified !== undefined) ||
+        event.initialProblemDrafts.some(p => p.pointsVerified !== undefined);
+
       const nextProblems: ProblemDraft[] = orderedIds.length
         ? orderedIds.map(localId => {
             const existing = isUntouchedDefault ? undefined : state.problems.find(p => p.id.trim() === localId);
@@ -162,10 +167,18 @@ export function contestWizardReducer(
             const resolvedMaxPoints = existing
               ? (replacePlaceholders && remotePoints !== undefined ? remotePoints : existing.maxPoints)
               : remotePoints ?? event.initialProblemDrafts.find(p => p.id === localId)?.maxPoints ?? 1;
+            const resolvedPointsVerified = !trackPointsVerified
+              ? undefined
+              : remotePoints !== undefined && resolvedMaxPoints === remotePoints
+                ? true
+                : existing && existing.maxPoints === resolvedMaxPoints && existing.pointsVerified !== undefined
+                  ? existing.pointsVerified
+                  : false;
             return {
               id: localId,
               remoteId: explicitRemote ?? existing?.remoteId ?? '',
               maxPoints: resolvedMaxPoints,
+              ...(resolvedPointsVerified !== undefined ? { pointsVerified: resolvedPointsVerified } : {}),
               answers: existing?.answers ?? event.initialProblemDrafts.find(p => p.id === localId)?.answers ?? '',
             };
           })

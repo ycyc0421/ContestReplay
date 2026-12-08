@@ -160,6 +160,23 @@ function AgentManifestForm({
   const source = initial?.document as AgentDocument | undefined;
   const sourceHarness = source?.harness && typeof source.harness === 'object' ? source.harness : undefined;
   const initialHarness = capabilities.harnesses.find(item => item.id === sourceHarness?.kind) ?? capabilities.harnesses[0]!;
+  const rawLegacyServiceTier = typeof sourceHarness?.options?.service_tier === 'string'
+    ? sourceHarness.options.service_tier
+    : undefined;
+  const explicitLegacyServiceTier = rawLegacyServiceTier && rawLegacyServiceTier !== 'default'
+    ? rawLegacyServiceTier
+    : undefined;
+  const mappedLegacySpeedTier: 'standard' | 'fast' | 'ultrafast' | undefined =
+    rawLegacyServiceTier === 'fast'
+      ? 'fast'
+      : rawLegacyServiceTier === 'priority'
+        ? 'ultrafast'
+        : rawLegacyServiceTier === 'standard' || rawLegacyServiceTier === 'default'
+          ? 'standard'
+          : undefined;
+  const initialSpeedTier: 'standard' | 'fast' | 'ultrafast' = source?.speed_tier ?? mappedLegacySpeedTier ?? 'standard';
+  const derivedServiceTierForSpeed = (speed: 'standard' | 'fast' | 'ultrafast'): 'fast' | 'priority' | undefined =>
+    speed === 'fast' ? 'fast' : speed === 'ultrafast' ? 'priority' : undefined;
   const initialOptions: Record<string, string> = Object.fromEntries(
     Object.entries(sourceHarness?.options ?? {})
       .filter(([key]) => key !== 'service_tier')
@@ -171,7 +188,7 @@ function AgentManifestForm({
     defaultValues: {
       id: source?.id ?? '',
       name: source?.name ?? '',
-      speedTier: source?.speed_tier ?? 'standard',
+      speedTier: initialSpeedTier,
       vendor: source ? (source.vendor ?? 'unspecified') : (capabilities.features.agent_vendor ? 'openai' : 'unspecified'),
       connection: source?.provider ?? source?.connection ?? 'default',
       harness: initialHarness.id,
@@ -198,18 +215,27 @@ function AgentManifestForm({
       ...(capabilities.features.agent_vendor && values.vendor && values.vendor !== 'unspecified' ? { vendor: values.vendor } : {}),
       model: values.model,
     };
-    const options = Object.fromEntries(
-      Object.entries(values.harnessOptions)
-        .filter(([key, value]) => key !== 'service_tier' && value && value !== 'default')
-        .map(([key, value]) => {
-          const field = harness?.fields.find(item => item.id === key);
-          if (field?.kind === 'number') {
-            const parsed = Number(value);
-            return [key, Number.isFinite(parsed) ? parsed : value];
-          }
-          return [key, value];
-        }),
+    const preserveExplicitServiceTier = Boolean(
+      sameHarness &&
+      explicitLegacyServiceTier &&
+      values.speedTier === initialSpeedTier &&
+      explicitLegacyServiceTier !== derivedServiceTierForSpeed(initialSpeedTier),
     );
+    const options = {
+      ...Object.fromEntries(
+        Object.entries(values.harnessOptions)
+          .filter(([key, value]) => key !== 'service_tier' && value && value !== 'default')
+          .map(([key, value]) => {
+            const field = harness?.fields.find(item => item.id === key);
+            if (field?.kind === 'number') {
+              const parsed = Number(value);
+              return [key, Number.isFinite(parsed) ? parsed : value];
+            }
+            return [key, value];
+          }),
+      ),
+      ...(preserveExplicitServiceTier ? { service_tier: explicitLegacyServiceTier } : {}),
+    };
     const nativeOverride = harness?.supports_overrides && !removeNative
       ? values.nativeConfig.trim()
         ? { format: harness.native_format, ...(sameHarness && sourceHarness?.native_config?.schema ? { schema: sourceHarness.native_config.schema } : {}), content: values.nativeConfig }
@@ -228,7 +254,7 @@ function AgentManifestForm({
         ...(nativeOverride ? { native_config: nativeOverride } : {}),
       },
     };
-  }, [capabilities, values, harness, sourceHarness, sameHarness, hasExternalNative, removeNative]);
+  }, [capabilities, values, harness, sourceHarness, sameHarness, hasExternalNative, removeNative, explicitLegacyServiceTier, initialSpeedTier]);
 
   const documentSignature = useMemo(() => JSON.stringify(document), [document]);
   const activePreview = previewState?.signature === documentSignature ? previewState : undefined;

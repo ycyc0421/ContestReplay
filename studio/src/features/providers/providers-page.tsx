@@ -38,8 +38,10 @@ function ProviderEditor({ editor, onClose }: { editor: Editor; onClose: () => vo
   const [protocol, setProtocol] = useState<ConnectionProtocolContract>(provider?.protocol ?? 'responses');
   const [baseUrl, setBaseUrl] = useState(provider?.base_url ?? 'https://api.openai.com/v1');
   const [secret, setSecret] = useState('');
-  const [supportsFast, setSupportsFast] = useState(Boolean(provider?.supports_fast));
-  const [supportsUltrafast, setSupportsUltrafast] = useState(Boolean(provider?.supports_ultrafast));
+  const [supportsFast, setSupportsFast] = useState(provider?.supports_fast !== false);
+  const [supportsUltrafast, setSupportsUltrafast] = useState(provider?.supports_ultrafast !== false);
+  const [fastTouched, setFastTouched] = useState(false);
+  const [ultrafastTouched, setUltrafastTouched] = useState(false);
   const client = useQueryClient();
   const save = useMutation({
     mutationFn: () => editor.mode === 'create'
@@ -56,8 +58,8 @@ function ProviderEditor({ editor, onClose }: { editor: Editor; onClose: () => vo
           label: label.trim(),
           protocol,
           base_url: baseUrl.trim(),
-          supports_fast: supportsFast,
-          supports_ultrafast: supportsUltrafast,
+          ...(fastTouched || provider?.supports_fast !== undefined ? { supports_fast: supportsFast } : {}),
+          ...(ultrafastTouched || provider?.supports_ultrafast !== undefined ? { supports_ultrafast: supportsUltrafast } : {}),
         }),
     onSuccess: async () => {
       await invalidateProviderGraph(client);
@@ -99,7 +101,10 @@ function ProviderEditor({ editor, onClose }: { editor: Editor; onClose: () => vo
                 type="checkbox"
                 className="mt-0.5"
                 checked={supportsFast}
-                onChange={event => setSupportsFast(event.target.checked)}
+                onChange={event => {
+                  setSupportsFast(event.target.checked);
+                  setFastTouched(true);
+                }}
               />
               <span>
                 <span className="font-medium text-foreground">支持 Fast 档位</span>
@@ -111,7 +116,10 @@ function ProviderEditor({ editor, onClose }: { editor: Editor; onClose: () => vo
                 type="checkbox"
                 className="mt-0.5"
                 checked={supportsUltrafast}
-                onChange={event => setSupportsUltrafast(event.target.checked)}
+                onChange={event => {
+                  setSupportsUltrafast(event.target.checked);
+                  setUltrafastTouched(true);
+                }}
               />
               <span>
                 <span className="font-medium text-foreground">支持 Ultrafast 档位</span>

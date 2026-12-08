@@ -119,17 +119,15 @@ export function normalizeRemoteJudgeAuth(
       throw new Error('Conflicting judge.auth.handle and legacy handle');
     }
     const effectiveHandle = authHandle ?? legacyHandle;
-    if (judge.kind === 'codeforces') {
-      if (!effectiveHandle) {
-        throw new Error('Codeforces judge with env auth requires handle');
-      }
-      if (!CODEFORCES_HANDLE_RE.test(effectiveHandle)) {
-        throw new Error('Invalid Codeforces handle');
-      }
+    if (!effectiveHandle) {
+      throw new Error(`${judge.kind ?? 'Remote'} judge with env auth requires handle`);
+    }
+    if (judge.kind === 'codeforces' && !CODEFORCES_HANDLE_RE.test(effectiveHandle)) {
+      throw new Error('Invalid Codeforces handle');
     }
     return {
-      auth: { mode: 'env', ...(effectiveHandle ? { handle: effectiveHandle } : {}) },
-      ...(effectiveHandle ? { handle: effectiveHandle } : {}),
+      auth: { mode: 'env', handle: effectiveHandle },
+      handle: effectiveHandle,
       explicit_env: true,
     };
   }

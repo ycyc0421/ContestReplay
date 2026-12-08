@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   agentRevision,
@@ -696,4 +697,266 @@ test('Stage 1.3 & 1.4: Split agent_revision/protocol_sha256, display snapshots, 
   assert.equal(sqlCell.raw_max_score, 600);
   assert.equal(sqlCell.scoring_mode, 'icpc');
   assert.equal(sqlCell.mode_primary, 3);
+});
+
+test('Review regressions: P1-3 legacy flat handle auth, P1-4 >256KiB events & CF/IOI parity + pre-v4 SQLite upgrade, P2-2 non-CF env handle, P2-4 PUT path+id', async t => {
+  const { base, root, store, ojAccounts, req } = await setupStudioFixture(t, 'cr-v4-regressions-');
+
+  // --- P2-2: normalizeRemoteJudgeAuth rejects env mode without handle across ALL 4 remote platforms ---
+  for (const kind of ['codeforces', 'qoj', 'vjudge', 'hydro']) {
+    assert.throws(
+      () => normalizeRemoteJudgeAuth({ kind, auth: { mode: 'env' } }),
+      /with env auth requires handle/i,
+      `${kind} env auth must require handle`,
+    );
+  }
+
+  // --- P1-3 & P2-4: legacy flat handle round-trip preserves stored OJ pool lookup, and PUT accepts path + id ---
+  await ojAccounts.create({
+    id: 'cf-legacy-acc',
+    label: 'CF Legacy Alice',
+    platform: 'codeforces',
+    handle: 'alice_cf',
+    pool: 'main',
+    transport: 'cookie',
+    secret: 'JSESSIONID=alice123',
+  });
+  const pdfPath = join(base, 'paper.pdf');
+  await synthesizeTextContestPdf([
+    { id: 'A', title: 'Alpha', body: 'Solve A.' },
+    { id: 'B', title: 'Beta', body: 'Solve B.' },
+  ], pdfPath);
+  await mkdir(join(base, 'contests'), { recursive: true });
+  const legacyCfPath = join(base, 'contests', 'legacy-flat-cf.json');
+  const legacyCfDoc = {
+    schema_version: 2,
+    contest_id: 'legacy-flat-cf',
+    data_version: 1,
+    title: 'Legacy Flat Handle CF',
+    source: { name: 'Codeforces' },
+    materials: { entrypoint: { kind: 'pdf', path: '../paper.pdf' } },
+    problems: [{ id: 'A', max_points: 500 }, { id: 'B', max_points: 1000 }],
+    judge: {
+      kind: 'codeforces',
+      contest_id: 2051,
+      handle: 'alice_cf',
+      languages: { cpp20: '89' },
+      points_known: true,
+    },
+  };
+  await writeFile(legacyCfPath, JSON.stringify(legacyCfDoc, null, 2));
+
+  // GET /api/contests/item must NOT coerce legacy flat handle (explicit_env: false) into canonical auth: { mode: 'env' }
+  const getLegacy = await req('/api/contests/item?path=contests/legacy-flat-cf.json');
+  assert.equal(getLegacy.status, 200, getLegacy.text);
+  assert.equal(getLegacy.value.auth, undefined);
+
+  // P2-4: PUT /api/contests/item accepts combined { path, id, document } cleanly (matching /api/agents/item)
+  const putCombined = await req('/api/contests/item', {
+    method: 'PUT',
+    body: {
+      path: 'contests/legacy-flat-cf.json',
+      id: 'legacy-flat-cf',
+      document: {
+        ...legacyCfDoc,
+        title: 'Legacy Flat Handle CF (Edited)',
+      },
+    },
+  });
+  assert.equal(putCombined.status, 200, putCombined.text);
+  const reloadedLegacy = await loadContest(legacyCfPath);
+  assert.equal(reloadedLegacy.contest.title, 'Legacy Flat Handle CF (Edited)');
+  assert.equal(reloadedLegacy.contest.judge.handle, 'alice_cf');
+  assert.equal(reloadedLegacy.contest.judge.auth, undefined);
+  // Stored OJ account for alice_cf MUST still match via resolveOjAccountPolicy!
+  const policyAfterEdit = await resolveOjAccountPolicy(reloadedLegacy.contest.judge, ojAccounts);
+  assert.equal(policyAfterEdit.mode, 'account_pool');
+  assert.equal(policyAfterEdit.matchedAccounts[0].id, 'cf-legacy-acc');
+
+  // --- P1-4 (a): WorkspaceIndex handles >256 KiB events.jsonl without truncating early ACs and aligns CF & IOI mode_primary ---
+  await store.create({
+    id: 'openai-p14',
+    label: 'OpenAI P14',
+    protocol: 'responses',
+    base_url: 'https://api.openai.com/v1',
+    secret: 'sk-p14-secret-key',
+    supports_fast: true,
+  });
+  const agentRes = await req('/api/agents', {
+    body: {
+      document: {
+        kind: 'contestreplay.dev/agent',
+        schema_version: 1,
+        id: 'codex-p14',
+        name: 'Codex P14',
+        model: 'gpt-5.3-codex',
+        provider: 'openai-p14',
+        harness: { kind: 'codex', version: '0.170.0', options: { reasoning_effort: 'high' } },
+      },
+    },
+  });
+  assert.equal(agentRes.status, 201, agentRes.text);
+  const loadedAgent = await loadAgent(agentRes.value.path, store);
+
+  // Create 3 contests: ICPC, CF, IOI
+  const makeLocalContest = async (contestId, scoringMode, maxPoints) => {
+    const res = await req('/api/contests', {
+      body: {
+        document: {
+          schema_version: 2,
+          contest_id: contestId,
+          data_version: 1,
+          title: `Contest ${contestId}`,
+          source: { name: 'Local' },
+          materials: { entrypoint: { kind: 'pdf', path: pdfPath } },
+          rules: { time_limit_ms: 7_200_000, max_submissions: 100, protocol_preset: 'cf-2h', scoring_mode: scoringMode },
+          judge: {
+            kind: 'local',
+            problems: [
+              { id: 'A', max_points: maxPoints[0], accepted_answers: ['1'] },
+              { id: 'B', max_points: maxPoints[1], accepted_answers: ['2'] },
+            ],
+          },
+        },
+      },
+    });
+    assert.equal(res.status, 201, res.text);
+    return loadContest(res.value.path);
+  };
+
+  const icpcContest = await makeLocalContest('big-icpc', 'icpc', [200, 200]);
+  const cfContest = await makeLocalContest('big-cf', 'cf', [500, 1000]);
+  const ioiContest = await makeLocalContest('big-ioi', 'ioi', [100, 100]);
+
+  const seedLargeRun = async (loadedContest, scoringMode, judgeEvents, terminalScore, terminalMax) => {
+    const runId = randomUUID();
+    const runDir = join(root, runId);
+    await mkdir(runDir, { recursive: true });
+    const protoSha = protocolDigestForPreset('cf-2h');
+    await writeFile(join(runDir, 'run.json'), JSON.stringify({
+      schema_version: 1,
+      run_id: runId,
+      created_at: '2026-06-02T10:00:00.000Z',
+      contest_id: loadedContest.contest.contest_id,
+      contest_title: loadedContest.contest.title,
+      data_version: 1,
+      contest_revision: loadedContest.contestRevision,
+      input_sha256: { contest: loadedContest.contestDigest },
+      problems: loadedContest.contest.problems.map(({ id, max_points }) => ({ id, max_points })),
+      points_known: true,
+      protocol_id: 'codex-pdf-pages-mcp',
+      protocol_version: 2,
+      protocol_preset: 'cf-2h',
+      protocol_sha256: protoSha,
+      scoring_mode: scoringMode,
+      rules: loadedContest.contest.rules,
+      agent_id: 'codex-p14',
+      agent_name: 'Codex P14',
+      agent_revision: agentRevision(loadedAgent, fakeImage),
+      agent_digests: {
+        source_sha256: loadedAgent.agentDigest,
+        profile_sha256: loadedAgent.profileDigest,
+        effective_sha256: loadedAgent.effectiveDigest,
+      },
+      harness: { kind: 'codex', version: '0.170.0' },
+      model: { model: 'gpt-5.3-codex', speed_tier: 'standard', reasoning_effort: 'high' },
+    }, null, 2));
+
+    const events = [{ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started', started_at: '2026-06-02T10:00:00.000Z' }];
+    for (const ev of judgeEvents) {
+      events.push({ schema_version: 1, seq: events.length + 1, ...ev });
+    }
+    // Pad > 350 KiB AFTER the early submission events so a 256 KiB tail read would lose them!
+    for (let i = 0; i < 1600; i++) {
+      events.push({
+        schema_version: 1,
+        seq: events.length + 1,
+        elapsed_ms: 2_000_000 + i,
+        type: 'progress',
+        detail: 'p'.repeat(220),
+      });
+    }
+    events.push({
+      schema_version: 1,
+      seq: events.length + 1,
+      elapsed_ms: 3_600_000,
+      type: 'run_ended',
+      status: 'completed',
+      reason: 'finish',
+      score: terminalScore,
+      max_score: terminalMax,
+    });
+    await writeFile(join(runDir, 'events.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const st = await stat(join(runDir, 'events.jsonl'));
+    assert.ok(st.size > 300 * 1024, `expected >300KiB events.jsonl, got ${st.size}`);
+    return runId;
+  };
+
+  // ICPC: early AC on A & B well before >350 KiB padding
+  const icpcRunId = await seedLargeRun(icpcContest, 'icpc', [
+    { elapsed_ms: 60_000, type: 'submission_received', submission_id: 's1', problem_id: 'A' },
+    { elapsed_ms: 61_000, type: 'submission_judged', submission_id: 's1', problem_id: 'A', verdict: 'accepted', points_awarded: 200, max_points: 200 },
+    { elapsed_ms: 120_000, type: 'submission_received', submission_id: 's2', problem_id: 'B' },
+    { elapsed_ms: 121_000, type: 'submission_judged', submission_id: 's2', problem_id: 'B', verdict: 'accepted', points_awarded: 200, max_points: 200 },
+  ], 400, 400);
+
+  // CF: 1 WA + AC on A (500 pts) at 25 min -> 500 * (1 - 25/250) - 50 = 400 pts (NOT raw 500!)
+  const cfRunId = await seedLargeRun(cfContest, 'cf', [
+    { elapsed_ms: 600_000, type: 'submission_received', submission_id: 's1', problem_id: 'A' },
+    { elapsed_ms: 601_000, type: 'submission_judged', submission_id: 's1', problem_id: 'A', verdict: 'wrong_answer', points_awarded: 0, max_points: 500 },
+    { elapsed_ms: 1_500_000, type: 'submission_received', submission_id: 's2', problem_id: 'A' },
+    { elapsed_ms: 1_501_000, type: 'submission_judged', submission_id: 's2', problem_id: 'A', verdict: 'accepted', points_awarded: 500, max_points: 500 },
+  ], 500, 1500);
+
+  // IOI: partial 60 on A, later regressed to 20 on A -> IOI best-subtask primary = 60 (NOT raw 20!)
+  const ioiRunId = await seedLargeRun(ioiContest, 'ioi', [
+    { elapsed_ms: 300_000, type: 'submission_received', submission_id: 's1', problem_id: 'A' },
+    { elapsed_ms: 301_000, type: 'submission_judged', submission_id: 's1', problem_id: 'A', verdict: 'partial', score: 60, points_awarded: 60, max_points: 100 },
+    { elapsed_ms: 600_000, type: 'submission_received', submission_id: 's2', problem_id: 'A' },
+    { elapsed_ms: 601_000, type: 'submission_judged', submission_id: 's2', problem_id: 'A', verdict: 'partial', score: 20, points_awarded: 20, max_points: 100 },
+  ], 20, 200);
+
+  // --- P1-4 (b): Pre-v4 SQLite database (schema_version = 3 with legacy table definitions & rows) upgrades cleanly ---
+  const dbPath = join(root, '.index.sqlite');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO meta (key, value) VALUES ('schema_version', '3');
+    CREATE TABLE agents (path TEXT PRIMARY KEY, id TEXT NOT NULL, model TEXT NOT NULL, harness TEXT NOT NULL, valid INTEGER NOT NULL, issues_json TEXT NOT NULL, mtime_ms REAL NOT NULL, size INTEGER NOT NULL, indexed_at TEXT NOT NULL);
+    CREATE TABLE contests (path TEXT PRIMARY KEY, id TEXT NOT NULL, title TEXT NOT NULL, data_version INTEGER NOT NULL, judge_kind TEXT NOT NULL, problem_count INTEGER NOT NULL, time_limit_ms INTEGER NOT NULL, valid INTEGER NOT NULL, issues_json TEXT NOT NULL, mtime_ms REAL NOT NULL, size INTEGER NOT NULL, indexed_at TEXT NOT NULL);
+    CREATE TABLE runs (run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_revision TEXT NOT NULL, contest_id TEXT NOT NULL, data_version INTEGER NOT NULL, status TEXT NOT NULL, indexed_at TEXT NOT NULL);
+    INSERT INTO runs (run_id, agent_id, agent_revision, contest_id, data_version, status, indexed_at) VALUES ('stale-v3-run', 'old-agent', 'rev', 'old-c', 1, 'completed', '2025-01-01T00:00:00.000Z');
+  `);
+  legacyDb.close();
+
+  const upgradedIndex = new WorkspaceIndex(root);
+  t.after(() => upgradedIndex.close());
+  await upgradedIndex.sync({ base, root, store });
+
+  const icpcCell = upgradedIndex.queryCoverage({ agentIds: ['codex-p14'], contestIds: ['big-icpc'] })[0];
+  const cfCell = upgradedIndex.queryCoverage({ agentIds: ['codex-p14'], contestIds: ['big-cf'] })[0];
+  const ioiCell = upgradedIndex.queryCoverage({ agentIds: ['codex-p14'], contestIds: ['big-ioi'] })[0];
+  assert.ok(icpcCell && cfCell && ioiCell);
+
+  // Verify 100% parity with readRunProgress and scoreResult
+  const icpcProg = await readRunProgress(root, icpcRunId);
+  assert.equal(icpcCell.solved_count, 2);
+  assert.equal(icpcCell.mode_primary, icpcProg.mode_primary);
+  assert.equal(icpcCell.best_score, 2);
+  assert.equal(icpcCell.raw_score, 400);
+
+  const cfProg = await readRunProgress(root, cfRunId);
+  const cfScored = scoreResult(await exportRun(root, cfRunId), 'cf');
+  assert.equal(cfCell.solved_count, 1);
+  assert.equal(cfCell.mode_primary, cfProg.mode_primary);
+  assert.ok(cfCell.mode_primary < cfCell.raw_score, 'CF mode_primary must reflect time-decay/WA deduction rather than raw score');
+  assert.equal(cfCell.raw_score, 500);
+  assert.equal(cfScored.raw_score, 500);
+
+  const ioiProg = await readRunProgress(root, ioiRunId);
+  const ioiScored = scoreResult(await exportRun(root, ioiRunId), 'ioi');
+  assert.equal(ioiCell.mode_primary, ioiProg.mode_primary);
+  assert.equal(ioiCell.mode_primary, ioiScored.mode_primary);
+  assert.equal(ioiCell.mode_primary, 60);
+  assert.equal(ioiCell.raw_score, 20);
 });

@@ -25,12 +25,12 @@ type RaceEntry = { result: Result };
 const compatibilityKey = (result: Result) =>
   JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256]);
 
-function secondaryHeaderFor(mode: string): string {
+export function secondaryHeaderFor(mode: string): string {
   switch (mode) {
     case 'icpc':
       return '罚时';
     case 'cf':
-      return '罚时 / 耗时';
+      return '末次 AC';
     case 'ioi':
       return '最后提交';
     case 'last_ac':
@@ -40,10 +40,13 @@ function secondaryHeaderFor(mode: string): string {
   }
 }
 
-function formatSecondaryMetric(row: RankedRow): string {
+export function formatSecondaryMetric(row: Pick<RankedRow, 'scoring'>): string {
   const { scoring } = row;
   if (scoring.mode === 'icpc') {
     return `${formatNumber(scoring.penalty_minutes ?? scoring.secondary)} min`;
+  }
+  if (scoring.mode === 'cf') {
+    return formatDuration(scoring.last_ac_ms ?? scoring.tie_break_ms ?? scoring.secondary, true);
   }
   if (scoring.mode === 'last_ac') {
     return formatDuration(scoring.last_ac_ms ?? scoring.tie_break_ms, true);

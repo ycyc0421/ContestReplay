@@ -51,7 +51,7 @@ export function CoveragePanel() {
                 const rawScore = cell.raw_score ?? cell.best_score;
                 const rawMaxScore = cell.raw_max_score ?? cell.max_score;
                 return (
-                  <tr key={`${cell.agent_id}-${cell.agent_revision}-${cell.contest_id}-${cell.data_version}-${cell.protocol_sha256 ?? ''}`}>
+                  <tr key={`${cell.agent_id}-${cell.agent_revision}-${cell.contest_id}-${cell.data_version}-${cell.contest_revision ?? ''}-${cell.protocol_sha256 ?? ''}`}>
                     <td className="px-4 py-3.5">
                       <div className="font-medium">{agentDisplay}</div>
                       <div className="mt-1 font-mono text-[10px] text-muted-foreground">

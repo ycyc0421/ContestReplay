@@ -1355,9 +1355,16 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
       const payload = await body();
       if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
         const obj = payload as Record<string, unknown>;
-        if (!obj.path && typeof obj.id === 'string') {
-          const resolvedRel = await resolveContestPathById(base, root, obj.id);
-          const { id: _ignoredId, ...rest } = obj;
+        const { id: rawId, ...rest } = obj;
+        if (typeof obj.path === 'string' && obj.path.trim()) {
+          if (rawId !== undefined) {
+            if (typeof rawId !== 'string') throw new FieldError(['id'], 'Invalid Contest id');
+            identifierSchema.parse(rawId);
+          }
+          return { data: await updateContestDocument(root, base, rest, signal) };
+        }
+        if (typeof rawId === 'string') {
+          const resolvedRel = await resolveContestPathById(base, root, rawId);
           return { data: await updateContestDocument(root, base, { ...rest, path: resolvedRel }, signal) };
         }
       }

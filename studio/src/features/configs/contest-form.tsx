@@ -177,7 +177,7 @@ function RemoteProblemTable({ problems, setProblems }: { problems: ProblemDraft[
                 type="number"
                 min="1"
                 value={problem.maxPoints}
-                onChange={event => update(index, { maxPoints: Number(event.target.value) })}
+                onChange={event => update(index, { maxPoints: Number(event.target.value), pointsVerified: undefined })}
               />
               <Button
                 type="button"
@@ -218,14 +218,14 @@ type ContestDocument = {
 type LocalJudge = { problems?: { id: string; max_points?: number; accepted_answers?: string[] }[] };
 
 function deriveInitialAuth(initial?: ContestItemResponse, sourceJudge?: JudgeDocument): { authMode: AuthMode; accountId: string; pool: string; handle: string } {
-  const canonical = initial?.auth ?? sourceJudge?.auth;
+  const canonical = sourceJudge?.auth ?? initial?.auth;
   if (canonical) {
     if (canonical.mode === 'account') return { authMode: 'account', accountId: canonical.account_id, pool: '', handle: '' };
     if (canonical.mode === 'pool') return { authMode: 'pool', accountId: '', pool: canonical.pool, handle: '' };
     return { authMode: 'env', accountId: '', pool: '', handle: canonical.handle ?? '' };
   }
-  if (sourceJudge?.account_id) return { authMode: 'account', accountId: sourceJudge.account_id, pool: '', handle: '' };
-  if (sourceJudge?.pool) return { authMode: 'pool', accountId: '', pool: sourceJudge.pool, handle: '' };
+  if (sourceJudge?.account_id) return { authMode: 'account', accountId: sourceJudge.account_id, pool: '', handle: sourceJudge.handle ?? '' };
+  if (sourceJudge?.pool) return { authMode: 'pool', accountId: '', pool: sourceJudge.pool, handle: sourceJudge.handle ?? '' };
   if (sourceJudge?.handle) return { authMode: 'env', accountId: '', pool: '', handle: sourceJudge.handle };
   return { authMode: 'account', accountId: '', pool: '', handle: '' };
 }
@@ -265,6 +265,7 @@ function ContestManifestForm({
         id: problem.id,
         remoteId: problem.remote_id ?? sourceJudge?.problem_map?.[problem.id] ?? '',
         maxPoints: problem.max_points,
+        ...(problem.points_verified !== undefined ? { pointsVerified: problem.points_verified } : {}),
         answers: (localJudge?.problems?.find(item => item.id === problem.id)?.accepted_answers ?? []).join('\n'),
       }))
     : localJudge?.problems?.length
@@ -275,6 +276,14 @@ function ContestManifestForm({
   const initialAuth = deriveInitialAuth(initial, sourceJudge);
   const initialProblemMap = problemMapFromDrafts(initialProblemDrafts);
   const sourceEffectivePointsKnown = initial?.points_known ?? sourceJudge?.points_known;
+  const hasLegacyFlatAuth = Boolean(
+    initial &&
+    sourceJudge &&
+    !sourceJudge.auth &&
+    Boolean(sourceJudge.handle),
+  );
+  const [authTouched, setAuthTouched] = useState(false);
+  const lastManualPdfPathRef = useRef(sourceEntrypoint?.path ?? 'problems.pdf');
 
   const [wizard, dispatch] = useReducer(contestWizardReducer, {
     step: 0,
@@ -491,7 +500,9 @@ function ContestManifestForm({
       if (values.judge === 'codeforces') {
         if (values.authMode === 'account' && !values.accountId) { setError('accountId', { message: '请选择已登记的 Codeforces 账号，或切换认证模式' }); return false; }
         if (values.authMode === 'pool' && !values.pool.trim()) { setError('pool', { message: '请填写账号池名称' }); return false; }
-        if (values.authMode === 'env' && !values.handle.trim()) { setError('handle', { message: '环境变量模式下请填写 Codeforces 用户名' }); return false; }
+      }
+      if (values.authMode === 'env' && !values.handle.trim()) {
+        setError('handle', { message: '环境变量模式下请填写专用用户名（Handle）' }); return false;
       }
       if (values.judge === 'hydro' && !values.baseUrl.trim()) {
         setError('baseUrl', { message: 'Hydro 判题必须填写 Base URL' }); return false;
@@ -572,21 +583,32 @@ function ContestManifestForm({
           })
         : undefined;
 
+      const preserveLegacyFlatAuth = Boolean(
+        hasLegacyFlatAuth && !authTouched && sourceJudge && form.judge === sourceJudge.kind,
+      );
       const canonicalAuth: RemoteJudgeAuth | undefined = (() => {
-        if (form.judge === 'local') return undefined;
+        if (form.judge === 'local' || preserveLegacyFlatAuth) return undefined;
         if (form.authMode === 'account') {
           return form.accountId ? { mode: 'account', account_id: form.accountId } : undefined;
         }
         if (form.authMode === 'pool') {
           return form.pool.trim() ? { mode: 'pool', pool: form.pool.trim() } : undefined;
         }
-        return { mode: 'env', ...(form.handle.trim() ? { handle: form.handle.trim() } : {}) };
+        return { mode: 'env', handle: form.handle.trim() };
       })();
 
       const remote = form.judge !== 'local' ? {
         kind: form.judge,
         ...(form.cfId.trim() ? { contest_id: form.judge === 'codeforces' ? Number(form.cfId) : form.cfId.trim() } : {}),
-        ...(canonicalAuth ? { auth: canonicalAuth } : {}),
+        ...(preserveLegacyFlatAuth
+          ? {
+              ...(sourceJudge?.account_id ? { account_id: sourceJudge.account_id } : {}),
+              ...(sourceJudge?.pool ? { pool: sourceJudge.pool } : {}),
+              ...(sourceJudge?.handle ? { handle: sourceJudge.handle } : {}),
+            }
+          : canonicalAuth
+            ? { auth: canonicalAuth }
+            : {}),
         ...(form.baseUrl.trim() ? { base_url: form.baseUrl.trim() } : {}),
         ...(form.judge === 'hydro' && form.domain.trim() ? { domain: form.domain.trim() } : {}),
         ...(form.judge === 'codeforces' && form.gym === 'gym' ? { gym: true } : {}),
@@ -596,11 +618,34 @@ function ContestManifestForm({
         languages: normalizedLanguages,
       } : undefined;
 
-      const explicitProblems = wizard.problems.map(problem => ({
-        id: problem.id.trim(),
-        max_points: problem.maxPoints,
-        ...(remote && problem.remoteId?.trim() ? { remote_id: problem.remoteId.trim() } : {}),
-      }));
+      const draftsHavePointsVerified = Boolean(
+        remote &&
+        (wizard.problems.some(p => p.pointsVerified !== undefined) ||
+          source?.problems?.some(p => p.points_verified !== undefined)),
+      );
+      const hasUnverifiedDraft = wizard.problems.some(p => p.pointsVerified !== true);
+      const explicitProblems = wizard.problems.map(problem => {
+        let pointsVerifiedField: { points_verified?: boolean } = {};
+        if (remote && draftsHavePointsVerified) {
+          if (form.judge === 'codeforces' && submittedCfPointsKnown !== undefined) {
+            pointsVerifiedField = {
+              points_verified: submittedCfPointsKnown
+                ? true
+                : hasUnverifiedDraft
+                  ? problem.pointsVerified === true
+                  : false,
+            };
+          } else if (problem.pointsVerified !== undefined) {
+            pointsVerifiedField = { points_verified: problem.pointsVerified };
+          }
+        }
+        return {
+          id: problem.id.trim(),
+          max_points: problem.maxPoints,
+          ...(remote && problem.remoteId?.trim() ? { remote_id: problem.remoteId.trim() } : {}),
+          ...pointsVerifiedField,
+        };
+      });
 
       const document = remote ? {
         kind: 'contestreplay.dev/contest', schema_version: 2, contest_id: form.id, data_version: form.dataVersion, title: form.title || form.id,
@@ -702,8 +747,15 @@ function ContestManifestForm({
   });
 
   const changeMaterialMode = (mode: 'upload' | 'path') => {
+    if (wizard.materialMode === 'path' && values.pdf.trim()) {
+      lastManualPdfPathRef.current = values.pdf;
+    }
     dispatch({ type: 'SET_MATERIAL_MODE', mode });
-    setValue('pdf', mode === 'upload' ? wizard.uploaded?.path ?? '' : 'problems.pdf', { shouldValidate: true });
+    setValue(
+      'pdf',
+      mode === 'upload' ? wizard.uploaded?.path ?? '' : lastManualPdfPathRef.current || sourceEntrypoint?.path || 'problems.pdf',
+      { shouldValidate: true },
+    );
   };
 
   const currentLangMap = stringRecord(values.languages);
@@ -846,7 +898,16 @@ function ContestManifestForm({
                     </div>
                   )}
                 </> : (
-                  <Field label="题面 PDF" hint="相对于清单或受管理路径" error={errors.pdf?.message}><Input className="font-mono text-xs" {...register('pdf')} /></Field>
+                  <Field label="题面 PDF" hint="相对于清单或受管理路径" error={errors.pdf?.message}>
+                    <Input
+                      className="font-mono text-xs"
+                      {...register('pdf', {
+                        onChange: event => {
+                          lastManualPdfPathRef.current = (event.target as HTMLInputElement).value;
+                        },
+                      })}
+                    />
+                  </Field>
                 )}
               </div>
               {errors.pdf && <p role="alert" className="text-xs text-danger">{errors.pdf.message}</p>}
@@ -921,6 +982,7 @@ function ContestManifestForm({
                         size="sm"
                         value={values.authMode}
                         onValueChange={mode => {
+                          setAuthTouched(true);
                           setValue('authMode', mode);
                           clearErrors(['accountId', 'pool', 'handle']);
                         }}
@@ -938,7 +1000,7 @@ function ContestManifestForm({
                         {values.authMode === 'account' && (
                           <div className="space-y-2">
                             <Field label="已登记 OJ 账号" error={errors.accountId?.message}>
-                              <Select value={values.accountId || 'none'} onValueChange={value => { setValue('accountId', value === 'none' ? '' : value); clearErrors('accountId'); }}>
+                              <Select value={values.accountId || 'none'} onValueChange={value => { setAuthTouched(true); setValue('accountId', value === 'none' ? '' : value); clearErrors('accountId'); }}>
                                 <SelectItem value="none">{platformAccounts.length ? '请选择 OJ 账号' : `尚未登记 ${judgeLabel} 账号`}</SelectItem>
                                 {platformAccounts.map(account => (
                                   <SelectItem key={account.id} value={account.id}>
@@ -956,12 +1018,12 @@ function ContestManifestForm({
                         )}
                         {values.authMode === 'pool' && (
                           <Field label="账号池" hint="按分组独占租约调度" error={errors.pool?.message}>
-                            <Input placeholder="default" {...register('pool')} />
+                            <Input placeholder="default" {...register('pool', { onChange: () => setAuthTouched(true) })} />
                           </Field>
                         )}
                         {values.authMode === 'env' && (
-                          <Field label="专用用户名（Handle）" hint={values.judge === 'codeforces' ? '必填' : '可选'} error={errors.handle?.message}>
-                            <Input placeholder="cf_handle" {...register('handle')} />
+                          <Field label="专用用户名（Handle）" hint="必填" error={errors.handle?.message}>
+                            <Input placeholder="cf_handle" {...register('handle', { onChange: () => setAuthTouched(true) })} />
                           </Field>
                         )}
                       </div>

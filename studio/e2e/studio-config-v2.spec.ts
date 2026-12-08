@@ -266,7 +266,8 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await expect(page.getByLabel('远程题目 2 题号')).toHaveValue('B');
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
   expect(savedCf.document.problems).toEqual([{ id: 'A', max_points: 1, remote_id: 'C' }, { id: 'B', max_points: 1000 }]);
-  expect(savedCf.document.judge.auth).toEqual({ mode: 'env', handle: 'cf_bot' });
+  expect(savedCf.document.judge.handle).toBe('cf_bot');
+  expect(savedCf.document.judge.auth).toBeUndefined();
   expect(savedCf.document.judge.points_known).toBe(false);
 
   // Creating a fresh CF contest: preview verifies A=500, but editing A to 1 MUST drop points_known to false;

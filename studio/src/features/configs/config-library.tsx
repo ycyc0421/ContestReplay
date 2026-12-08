@@ -416,9 +416,12 @@ export function ConfigLibrary({
                         {agent.vendor ?? '未标厂商'}{agent.provider ? ` · ${agent.provider}` : ''}
                       </div>
                     </div>
-                    <div>
+                    <div className="flex flex-col items-start gap-1">
                       {isLegacyEnv ? (
-                        <Badge>环境变量（旧版）</Badge>
+                        <>
+                          <Badge>环境变量（旧版）</Badge>
+                          {agent.credential_ready === false && <span className="text-[11px] text-warning">环境变量未就绪</span>}
+                        </>
                       ) : agent.provider_available ? (
                         <Badge>Provider 就绪</Badge>
                       ) : (
