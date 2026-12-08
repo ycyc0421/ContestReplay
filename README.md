@@ -13,7 +13,7 @@ docker build -t cr-bench:0.1.0 .
 docker build -f Dockerfile.codex -t cr-codex:0.170.0 .
 ```
 
-源码目录下用 `node dist/cli.js`；安装这个本地包后，命令名为 `cr`。下面示例用自制含图试卷和本地答案表。模型 API Key 可通过 Studio 的 **Providers** 页面、`cr provider add` 或旧版宿主环境变量（示例默认 `OPENAI_API_KEY`）提供。按自己的 API 账号核对 [Codex 示例](examples/demo/codex.toml) 中的模型是否可用。
+源码目录下用 `node dist/cli.js`；安装这个本地包后，命令名为 `cr`。下面示例用自制含图试卷和本地答案表。模型 API Key 可通过 Studio 的 **连接与凭据** 页面（`/connections`，兼容旧路径 `/providers`）、`cr provider add` 或旧版宿主环境变量（示例默认 `OPENAI_API_KEY`）提供。按自己的 API 账号核对 [Codex 示例](examples/demo/codex.toml) 中的模型是否可用。
 
 ```sh
 node dist/cli.js bench run examples/demo/contest.json --agent examples/demo/codex.toml
@@ -25,8 +25,8 @@ node dist/cli.js studio
 - **运行总览**：查看批次与最近提交摘要、展开任务格、导出已完赛结果、停止单格或整批。
 - **新建批次**：三步编排（选择配置目录 → 精修稀疏矩阵/任务列表 → 核对并启动锁定计划），支持每格重复运行、1–8 路受控并行和启动前 Preflight。
 - **结果分析**：按 Revision 或模型主代表查看多口径排名、检查执行覆盖率，并选择同场运行进行 Ghost Racing 同步竞速回放。
-- **配置库**：检索、编辑、克隆和删除 Agent / Contest，按 effort × speed tier 派生 Agent 变体矩阵；支持多 OJ 赛事预览、题号映射、附件保留和本地判题表编辑。
-- **接入与通知**：安全创建、编辑、轮换和删除模型 Provider、OJ 账号及 Push Target；Cookie、API Key 和 Webhook Secret 均只写不读，并可查看脱敏投递记录。
+- **配置库**：列表优先检索、编辑、克隆和删除 Agent / Contest，新建与编辑在右侧滑出抽屉（Scheme A）完成、不打断列表上下文；支持按 effort × speed tier 派生 Agent 变体矩阵、多 OJ 赛事预览、题号映射、附件保留、表单级错误定位和本地判题表编辑。
+- **连接与凭据**（`/connections`，保留 `/providers` 兼容别名）：安全创建、编辑、轮换和删除模型 API Provider、OJ 账号池及事件推送目标；OJ 账号支持直接粘贴/导入 `cookies.txt`、cURL、JSON 或单行 Cookie 请求头并一键只读验证登录态与自动识别用户名（Cookie、API Key 和 Webhook Secret 均只写不读，导入后自动脱敏隐藏），并可查看脱敏投递记录。
 - **Run Inspector**：通过 SSE 查看实时赛时、逐题状态和最近活动，拖动时间轴回放可信事件，或增量读取 `stdout` / `stderr`。
 
 关闭浏览器不会停赛；退出 `cr studio` 会中断当前运行，未启动的格子可显式续跑。Studio 只监听本机，不要把它反向代理到公网。
@@ -59,7 +59,7 @@ Codex 在每场新建的无外网容器中自己跑一个会话，可在临时�
 
 1. **完整题面 PDF**：自行放置或上传到场次目录（题号与平台题号不一致时在 `contest.json` 中配置 `problem_map`）。
 2. **已结束的赛事 ID**：支持普通 Round 与 Gym；用于拉取题号并校验提交归属。
-3. **OJ 账号与语言映射**：在 Studio「接入与通知 → OJ 账号池」登记 write-only Cookie 或授权 submitter，Contest 只引用账号 ID / pool；`languages` 将 Agent 语言标识映射到 Codeforces `programTypeId`（例如 `{"cpp17":54}`），前端提供常见语言预设。运行期间不得在别处使用同一账号提交。
+3. **OJ 账号与语言映射**：在 Studio「连接与凭据 → OJ 账号池」粘贴/导入浏览器导出的 Cookie（支持 `cookies.txt` / cURL / JSON / 请求头，并可一键只读探测登录态与用户名）或登记授权 submitter，Contest 只引用账号 ID / pool；`languages` 将 Agent 语言标识映射到 Codeforces `programTypeId`（例如 `{"cpp17":54}`），前端提供常见语言预设。运行期间不得在别处使用同一账号提交。
 4. **题号映射**：在 Contest 向导中先拉取赛事信息，结合 PDF 识别结果核对 `problem_map`。旧版 `CR_CODEFORCES_COOKIE` / `CR_CODEFORCES_SUBMITTER` 宿主通道仍可读取，但新配置推荐使用账号池，不要把秘密写入清单。
 
 ```sh
@@ -104,7 +104,7 @@ cr results rank combined.json --vendor openai
 
 Studio 的能力接口声明支持的 harness 版本、选项和原生格式。Agent Manifest 和 harness 原生覆盖格式彼此独立；Codex 当前只允许 TOML 覆盖 `model_verbosity`，预览与实际运行共用同一套生成逻辑。Codex 0.170.0 的 `max` 已用真实 CLI 对模拟 Responses 服务验证；上游是否接受仍取决于模型和服务。
 
-本机 Provider 凭据库位于 `${XDG_CONFIG_HOME:-$HOME/.config}/contestreplay`。Linux 有可用的 Secret Service 时优先使用；否则秘密存于该目录下的 `credentials/`，权限为 0600，**不加密**。可用 `CR_CONNECTIONS_DIR` 指定私有目录。Studio 的 Providers 页面可创建、编辑、轮换和删除接入配置；同源 Provider API 支持录入和轮换密钥，但不会返回密钥，CLI 也可以操作同一凭据库。切换 origin 必须新建 Provider；同 origin 更改 API 路径后需重新生成受影响的运行计划。旧环境变量配置继续可用，不会自动迁移。
+本机 Provider 凭据库位于 `${XDG_CONFIG_HOME:-$HOME/.config}/contestreplay`。Linux 有可用的 Secret Service 时优先使用；否则秘密存于该目录下的 `credentials/`，权限为 0600，**不加密**。可用 `CR_CONNECTIONS_DIR` 指定私有目录。Studio 的「连接与凭据」页面（`/connections`，保留 `/providers` 别名）可创建、编辑、轮换和删除接入配置；同源 Provider API 支持录入和轮换密钥，但不会返回密钥，CLI 也可以操作同一凭据库。切换 origin 必须新建 Provider；同 origin 更改 API 路径后需重新生成受影响的运行计划。旧环境变量配置继续可用，不会自动迁移。
 
 在 Bash 中，也可以隐藏输入并将凭据通过 stdin 传给 CLI，不把密钥写入命令参数：
 

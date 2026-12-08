@@ -93,13 +93,13 @@
 
 ### 5.4 配置库与编辑器
 
-配置库优先展示已有 Agent / Contest，而不是把新建表单当作唯一入口。目录支持搜索、有效性状态、加入批次、编辑、克隆、删除和变体派生；路径只在保存结果或高级诊断中出现。Agent 的展示名与稳定 ID 分离，speed tier 明确计入成绩披露；变体矩阵先 Dry-run 再一次性创建。
+配置库采用列表优先与右侧滑出抽屉（Scheme A）：页面主体始终展示可搜索的已有 Agent / Contest 列表，支持有效性状态、加入批次、编辑、克隆、删除和变体派生；路径只在保存结果或高级诊断中出现。Agent 的展示名与稳定 ID 分离，speed tier 明确计入成绩披露；变体矩阵先 Dry-run 再一次性创建。
 
-编辑器使用 Tabs 切换 Agent 与 Contest，切换时保留草稿。编辑保持原序列化格式、附件与未暴露的可复现字段；Contest 数据版本由用户显式管理。多 OJ 表单围绕「拉取赛事 → 选择账号 → 语言预设 → 核对题号映射」组织，而不是要求理解裸 JSON。表单遵循阅读顺序，高级或条件字段归入有边界的小组。Provider 与模型 Vendor 明确分离；locale、Manifest 格式和托管路径不进入引导表单。可配置不等于值得暴露，capabilities 不直接决定 UI 控件数量。
+新建与编辑在不透明右侧 `SlideDrawer`（基于 Radix Dialog，同步 `?drawer=...&path=...` URL 状态并在关闭时归还焦点）中完成，保持列表上下文可见而不打断检索状态。编辑保持原序列化格式、附件与未暴露的可复现字段；Contest 数据版本由用户显式管理。多 OJ 表单围绕「拉取赛事 → 选择账号 → 语言预设 → 核对题号映射」组织，而不是要求理解裸 JSON。表单遵循阅读顺序，后端 `issues[].path` 错误就近绑定到对应字段并自动定位到出错步骤。Provider 与模型 Vendor 明确分离；locale、Manifest 格式和托管路径不进入引导表单。可配置不等于值得暴露，capabilities 不直接决定 UI 控件数量。
 
-### 5.5 接入与通知
+### 5.5 连接与凭据
 
-模型 Provider、OJ 账号池与 Push Target 使用同一注册表页面，不在 Agent / Contest 表单里展开秘密管理。列表只显示名称、平台、协议、endpoint、pool 和本机凭据可用状态；编辑元数据与轮换秘密使用不同 Dialog。秘密输入可临时切换明文以便校对，但保存后立即销毁，不提供回读入口。删除使用确认 Dialog，引用保护等后端错误通过 Toast 反馈。Push 投递记录只展示脱敏状态、HTTP 响应和重试信息。浮层必须相对视口居中，位移动画不能重复叠加 translate。
+模型 API Provider、OJ 账号池与事件推送（Push Target）统一收纳于「连接与凭据」页（`/connections`，保留 `/providers` 兼容别名），不在 Agent / Contest 表单里展开秘密管理。列表只显示名称、平台、协议、endpoint、pool 和本机凭据可用状态；编辑元数据与轮换秘密使用不同 Dialog。模型 API Key（`SecretInput`）支持录入时临时切换明文以便校对，保存后立即销毁、不提供回读入口；OJ 登录 Cookie（`CookieImporter`）采用更严格的不可逆脱敏封存——支持粘贴或拖入 `cookies.txt` / cURL / JSON / 请求头，本地解析规范化后立即替换为脱敏摘要卡片且不提供明文回看，并提供面向目标站点的只读登录态探测与用户名识别。删除使用确认 Dialog，引用保护等后端错误通过 Toast 反馈。Push 投递记录只展示脱敏状态、HTTP 响应和重试信息。浮层必须相对视口居中，位移动画不能重复叠加 translate。
 
 ### 5.6 Run Inspector 与日志
 
@@ -117,11 +117,11 @@ Ghost Racing 只组合 Contest、数据版本和协议一致的运行。共享�
 
 ## 6. 组件策略
 
-基础行为优先使用 **shadcn/ui + Radix UI**，不在业务代码中重复实现可访问性逻辑：
+基础交互优先使用 **shadcn/ui + Radix UI** primitives，并配少量受控设计系统原语，不在业务页面重复实现无障碍逻辑：
 
-- Button、Input、Textarea、Select、Tabs
-- Dialog、Popover、Tooltip、Progress、Separator、Scroll Area
-- Sonner Toast
+- Radix primitives：Dialog（含 `SlideDrawer`）、Popover、Tooltip、Progress、Separator、Scroll Area、Select
+- 统一设计系统原语：`SegmentedTabs`（完整实现 WAI-ARIA Tabs 规范：roving `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘导航、匹配的 `aria-controls`/`aria-labelledby` 关联与弹簧滑动指示器）以及 `RunLogs` 持久 `tablist`、`AnimatedPanel`、`CollapsibleSection`、`CookieImporter`
+- 基础表单与反馈：Button、Input、Textarea、Sonner Toast
 
 业务组件只组合这些 primitives：`BatchLane`、`MetricStrip`、`PlanStepper`、`RunConsole`、`ConfigForm`。图标统一使用 Lucide，线宽和尺寸保持一致。
 
@@ -161,4 +161,4 @@ Ghost Racing 只组合 Contest、数据版本和协议一致的运行。共享�
 - 玻璃拟态滥用、持续漂浮装饰和装饰性阴影。
 - 每次轮询都闪烁、滚动或重新播放动画。
 - 为了“高级感”缩小正文、降低文字对比度或隐藏关键操作。
-- 自己实现 Select、Tabs、Dialog 等已有成熟无障碍 primitive 的基础行为。
+- 在业务页面零散手写不符合 WAI-ARIA 规范的 Select、Dialog 或 Tab 控件（应统一复用 Radix primitives 与 `SegmentedTabs`）。

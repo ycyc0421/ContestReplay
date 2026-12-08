@@ -4,17 +4,14 @@
 
 ## 当前实施状态
 
-当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、托管 Agent 保存、配置目录、稀疏 cells 矩阵、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表和 judge.json 生成。前端已移除模型系列、locale 和 Manifest 格式编辑入口；新建批次采用「选择配置 → 调整矩阵 → 核对启动」三步流程，提供独立搜索与组合筛选、逐格/整行/整列选择、矩阵与任务列表视图，以及保存后加入批次。Providers 页面支持创建、编辑元数据、轮换秘密和删除，秘密只写不读。
+当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、配置目录与 Scheme A 右侧抽屉编辑、稀疏 cells 矩阵与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、SSE 实时进度/增量日志/回放/Ghost Racing/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
 
 仍待后续处理（详见 [`docs/roadmap.md`](roadmap.md)）：
 
-- Agent 对外展示名（`name`）与推理速度档位（`fast` / `ultrafast`）建模。
-- 实时运行进度接口（由 `events.jsonl` 派生题目状态与最近提交活动流）。
-- Codeforces 账号凭据管理与交互式导入重构，以及 QOJ / VJudge 判题后端适配。
-- Contest 托管保存，以及附件上传、材料替换/删除与孤儿上传清理的完整生命周期 UI 与 API。
-- 将后端结构化 issues 精确映射到每个表单项；目前部分错误仍通过 Toast 汇总。
-- 已有配置的查看/编辑/克隆工作流、legacy Manifest 显式迁移界面，以及面向 Coding Agent 的批量自动化接口。
-- 真实 Codeforces 账号与赛事的端到端验收（当前只验证数据契约，不发起真实提交）。
+- Contest 附件上传、替换与孤儿材料清理的完整前端交互（后端材料删除/清理接口已就绪）。
+- 旧版 legacy Manifest 的显式一键迁移预览界面（当前以只读展示并引导新建新版 Manifest）。
+- 真实 OJ 账号与赛事的端到端写入验收（当前自动化测试使用模拟响应验证数据与安全契约，不发起真实提交）。
+- 公开静态榜单的默认展示口径与静态站发布。
 - 新 Harness 所需的扩展字段类型与 native parser；当前允许的原生覆盖仍非常有限，这是有意的安全边界。
 
 ## 1. 当前问题：五层概念被混用
@@ -196,7 +193,7 @@ approved_origin: https://api.openai.com
 
 `Provider` 包含上例元数据及 `backend: 'secret-service' | 'file'`、`credential_available: boolean`。后者表示凭据可在本机读取，不表示上游已验证。当前只支持 `responses` 协议。写操作要求同源且携带 `X-CR-Studio: 1`。跨 origin 修改、引用中删除返回 `409`。同 origin 路径修改会使旧计划失效；标签和密钥轮换不会。
 
-旧 `/api/connections` 的 GET、PATCH、DELETE 保持原响应结构。`cr provider add/rotate` 和旧 `cr connection add/rotate` 均可通过 `--secret-stdin` 管理同一凭据库。没有上游连接测试接口。
+旧 `/api/connections` 的 GET、PATCH、DELETE 保持原响应结构。`cr provider add/rotate` 和旧 `cr connection add/rotate` 均可通过 `--secret-stdin` 管理同一凭据库。模型 API Provider 不提供上游连接测试接口（仅 OJ 账号提供下述只读会话探测接口 `POST /api/oj-accounts/probe`）。
 
 安全约束：
 
@@ -206,6 +203,25 @@ approved_origin: https://api.openai.com
 - 凭据引用和标签不参与 Agent Revision；Base URL 和协议是否参与由有效运行语义决定。
 - 自定义 origin 的授权与连接绑定，不再要求用户理解 `*_BASE_URL` 环境变量。
 - Studio 可在同源的只写接口录入或轮换凭据。浏览器只能读元数据与可用状态，不能读回密钥。
+
+### 5.1 OJ 账号池与只读会话探测
+
+Studio 在 `/connections?tab=oj`（兼容 `/providers?tab=oj`）提供与 Provider 同等级的 write-only OJ 账号管理，并在登记前支持只读会话验证：
+
+| 路由 | 请求 JSON | 成功响应 |
+| --- | --- | --- |
+| `GET /api/oj-accounts` | — | `200`，`{ accounts: OjAccount[] }` |
+| `POST /api/oj-accounts` | `transport: 'cookie'` 传 `{ id?, label, platform, handle, pool?, base_url?, transport, secret }`；`transport: 'submitter'` 传 `executable_path` | `201`，`OjAccount` |
+| `PATCH /api/oj-accounts/:id` | `{ label?, handle?, pool?, base_url?, executable_path? }` | `200`，`OjAccount` |
+| `POST /api/oj-accounts/:id/rotate` | `{ secret }` | `200`，`OjAccount` |
+| `DELETE /api/oj-accounts/:id` | — | `200`，`{ deleted: true }`（引用中返回 `409`） |
+| `POST /api/oj-accounts/probe` | `{ platform, base_url?, secret }` | `200`，`{ ok, authenticated, origin, detected_handle?, message }` |
+
+安全与边界约束：
+
+- **统一凭据校验**：`/api/oj-accounts`、`/api/oj-accounts/:id/rotate` 与 `/api/oj-accounts/probe` 共用 `cookieSecretSchema`，在 `trim()` **之前**强制校验全部字符为可见 ASCII（`[\x20-\x7e]`，拒绝 `\r` / `\n` / `\0`、其他控制字符与非 ASCII 字符，如 `\u00A0`），非法输入直接返回 `400`。
+- **只读探测、不落盘、不回显**：`POST /api/oj-accounts/probe` 仅向目标站点发起单次只读 `GET`（`redirect: 'manual'`，不跟随重定向），超时 10 秒，流式读取响应体设硬上限（VJudge 32 KiB，其余平台 512 KiB，超限立即取消流）。探测不写入凭据库；`detected_handle`、`origin`、`message` 均经过 Cookie 值（含带引号及短值）脱敏过滤，上游异常折叠为固定文案 `400`，绝不回显 Cookie。
+- **前端多格式导入与不可逆隐藏**：`CookieImporter` 在浏览器本地解析 `cookies.txt`（Netscape）、cURL、JSON 与单行 Cookie 请求头，执行 RFC 6265 单向域匹配、HTTP 目标过滤 `Secure`、过期过滤与 cURL fail-closed 来源校验；粘贴或文件导入后立即封存为脱敏摘要卡片且不提供明文回看。
 
 ## 6. Harness 原生覆盖与环境变量
 

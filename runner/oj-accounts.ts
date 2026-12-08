@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { endpoint } from './connections.js';
+import { cookieSecretSchema } from './studio-contract.js';
 
 export const ojPlatformSchema = z.enum(['codeforces', 'qoj', 'vjudge', 'hydro']);
 export type OjPlatform = z.infer<typeof ojPlatformSchema>;
@@ -23,8 +24,8 @@ export const ojExecutablePath = z.string().trim().min(1).max(4096).refine(
   value => isAbsolute(value) && !/[\r\n\0]/.test(value),
   'Executable path must be an absolute path without control characters',
 );
-// Cookies/tokens may contain spaces (e.g. "a=1; b=2") but never CR/LF or non-ASCII control chars.
-export const ojSecretSchema = z.string().trim().min(1).max(16_384).regex(/^[\x20-\x7e]+$/);
+// Cookies/tokens may contain ASCII spaces (e.g. "a=1; b=2") but never CR/LF, control chars, or non-ASCII bytes (validated pre-trim).
+export const ojSecretSchema = cookieSecretSchema;
 
 const isoTimestamp = z.iso.datetime();
 
