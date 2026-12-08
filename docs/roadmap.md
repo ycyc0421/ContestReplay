@@ -2,7 +2,7 @@
 
 本文记录 ContestReplay 在完成 CLI MVP、配置契约与本机 Studio 重写后的产品路线思考、已知问题诊断与待讨论的设计口径。已实现契约见 [Studio 配置契约](studio-contract-gaps.md)，当前用法见 [README](../README.md)。
 
-> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力已落地：Agent 展示名与速度档位、SSE 实时进度、增量日志、时间轴回放、Ghost Racing、多口径排名、CF/Gym + QOJ + VJudge + Hydro、OJ 账号池（含多格式 Cookie 导入与只读会话探测）、配置库右侧抽屉编辑/克隆/变体与表单级 `issues[].path` 错误映射、Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。Studio 结果分析、配置库和「连接与凭据」（`/connections`）管理也已接入。剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
+> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力与 Studio V4 Schema/UX 收口均已落地：Agent 展示名与单一速度档位（`speed_tier`）、`agent_revision` 与 `protocol_sha256` 解耦、SSE 实时进度与完赛摘要、增量日志、时间轴回放、带坐标轴标尺的 Ghost Racing、多口径排名与统一分数覆盖率、CF/Gym + QOJ + VJudge + Hydro、一体化题目表与 `judge.auth` 三选一认证、Contest 托管保存至 `contests/<id>/contest.json`、OJ 账号池（含多格式 Cookie 导入与只读会话探测）、空工作区三步引导、吸底操作右侧抽屉编辑/克隆/变体与表单级 `issues[].path` 错误映射、自动分组 Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。剩余讨论主要涉及公开榜单默认展示口径、Contest 附件完整前端清理、真实 OJ 账号验收与更大规模的样本积累。
 
 ---
 

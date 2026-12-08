@@ -38,10 +38,14 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
   const standings = snapshot?.standings ?? [];
   const milestones = race.milestones.filter(item => item.elapsed_ms <= displayTime).slice(-8).reverse();
 
+  const maxScore = useMemo(
+    () => Math.max(1, ...standings.map(row => row.max_score), ...race.participants.map(row => row.final_score)),
+    [standings, race.participants],
+  );
+
   const chart = useMemo(() => {
-    const width = 720;
-    const height = 180;
-    const maxScore = Math.max(1, ...standings.map(row => row.max_score), ...race.participants.map(row => row.final_score));
+    const width = 1000;
+    const height = 200;
     return race.participants.map((participant, participantIndex) => {
       const points = samples.map(sample => {
         const standing = sample.standings.find(row => row.run_id === participant.run_id);
@@ -51,7 +55,11 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
       }).join(' ');
       return { participant, participantIndex, points };
     });
-  }, [race, samples, standings, duration]);
+  }, [race.participants, samples, duration, maxScore]);
+
+  const yTicks = [maxScore, Number((maxScore / 2).toFixed(1)), 0];
+  const xTicks = [0, 0.25, 0.5, 0.75, 1].map(ratio => Math.round(duration * ratio));
+  const cursorX = duration ? (displayTime / duration) * 1000 : 0;
 
   return (
     <div className="space-y-5">
@@ -60,7 +68,7 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
           <div>
             <div className="text-[11px] font-medium text-primary">同步赛时轴</div>
             <h2 className="mt-0.5 text-sm font-semibold">{race.contest_title ?? race.contest_id}</h2>
-            <p className="mt-1 text-[11px] text-muted-foreground">{race.participants.length} 个 Agent · {race.scoring_mode} · 数据 v{race.data_version}</p>
+            <p className="mt-1 text-[11px] text-muted-foreground">{race.participants.length} 个 Agent · {race.scoring_mode.toUpperCase()} · 数据 v{race.data_version}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" size="icon" aria-label="竞速回到起点" onClick={() => dispatch({ type: 'SEEK', cursor: 0 })}>
@@ -77,7 +85,7 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
               <span className="mr-2 text-[10px] text-muted-foreground">采样时刻</span>
               {formatDuration(displayTime)} / {formatDuration(duration)}
             </span>
-            <Select value={playback.speed} onValueChange={speed => dispatch({ type: 'SET_SPEED', speed })}>
+            <Select value={playback.speed} onValueChange={speed => dispatch({ type: 'SET_SPEED', speed })} ariaLabel="播放倍速" triggerClassName="w-24">
               <SelectItem value="1">1×</SelectItem>
               <SelectItem value="16">16×</SelectItem>
               <SelectItem value="60">60×</SelectItem>
@@ -112,8 +120,8 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
           )}
         </div>
         {samples.length > 0 && (
-          <div className="border-t p-4">
-            <div className="mb-3 flex items-center justify-between">
+          <div className="border-t p-4 sm:px-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">得分曲线</span>
               <div className="flex flex-wrap gap-3">
                 {race.participants.map((participant, index) => (
@@ -123,24 +131,43 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
                 ))}
               </div>
             </div>
-            <svg viewBox="0 -10 720 200" className="h-48 w-full text-primary" role="img" aria-label="各 Agent 得分随赛时变化折线图">
-              <line x1="0" y1="180" x2="720" y2="180" stroke="currentColor" strokeOpacity=".18" />
-              <line x1="0" y1="90" x2="720" y2="90" stroke="currentColor" strokeOpacity=".1" strokeDasharray="3 5" />
-              <line x1="0" y1="0" x2="720" y2="0" stroke="currentColor" strokeOpacity=".1" strokeDasharray="3 5" />
-              {chart.map(({ participant, participantIndex, points }) => (
-                <polyline
-                  key={participant.run_id}
-                  points={points}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeOpacity={Math.max(.35, 1 - participantIndex * .14)}
-                  strokeWidth={participantIndex === 0 ? 2.4 : 1.7}
-                  strokeDasharray={participantIndex % 3 === 2 ? '5 4' : participantIndex % 3 === 1 ? '9 3' : undefined}
-                  vectorEffect="non-scaling-stroke"
-                />
-              ))}
-              <line x1={duration ? displayTime / duration * 720 : 0} x2={duration ? displayTime / duration * 720 : 0} y1="0" y2="180" stroke="currentColor" strokeOpacity=".45" strokeWidth="1" />
-            </svg>
+            <div className="grid grid-cols-[44px_1fr] gap-x-2">
+              <div className="flex h-48 flex-col justify-between py-0.5 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                {yTicks.map((tick, idx) => <span key={idx}>{formatNumber(tick)}</span>)}
+              </div>
+              <div className="min-w-0">
+                <svg
+                  viewBox="0 0 1000 200"
+                  preserveAspectRatio="none"
+                  className="block h-48 w-full text-primary"
+                  role="img"
+                  aria-label="各 Agent 得分随赛时变化折线图"
+                >
+                  <line x1="0" y1="199" x2="1000" y2="199" stroke="currentColor" strokeOpacity=".22" vectorEffect="non-scaling-stroke" />
+                  <line x1="0" y1="100" x2="1000" y2="100" stroke="currentColor" strokeOpacity=".12" strokeDasharray="3 5" vectorEffect="non-scaling-stroke" />
+                  <line x1="0" y1="1" x2="1000" y2="1" stroke="currentColor" strokeOpacity=".12" strokeDasharray="3 5" vectorEffect="non-scaling-stroke" />
+                  {[250, 500, 750].map(x => (
+                    <line key={x} x1={x} y1="0" x2={x} y2="200" stroke="currentColor" strokeOpacity=".08" strokeDasharray="2 4" vectorEffect="non-scaling-stroke" />
+                  ))}
+                  {chart.map(({ participant, participantIndex, points }) => (
+                    <polyline
+                      key={participant.run_id}
+                      points={points}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeOpacity={Math.max(.35, 1 - participantIndex * .14)}
+                      strokeWidth={participantIndex === 0 ? 2.4 : 1.7}
+                      strokeDasharray={participantIndex % 3 === 2 ? '5 4' : participantIndex % 3 === 1 ? '9 3' : undefined}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ))}
+                  <line x1={cursorX} x2={cursorX} y1="0" y2="200" stroke="currentColor" strokeOpacity=".55" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                </svg>
+                <div className="mt-2 flex items-center justify-between font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {xTicks.map((ms, idx) => <span key={idx}>{formatDuration(ms, true)}</span>)}
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </Card>

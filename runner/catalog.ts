@@ -44,12 +44,16 @@ export async function agentCatalog(base: string, store: Connections) {
     if (!agentLike) continue;
     const loaded = await loadAgent(path, store).then(value => ({ value }), error => ({ error }));
     const harness = record(raw.harness);
+    const harnessOptions = record(harness.options);
     const provider = text(raw.provider) ?? text(raw.connection) ?? ('value' in loaded ? loaded.value.connection : undefined);
     const provider_mode: 'provider' | 'legacy_env' = provider || raw.kind === agentKind ? 'provider' : 'legacy_env';
     const id = text(raw.id) ?? text(raw.agent_id) ?? ('value' in loaded ? loaded.value.agent.agent_id : path.split('/').at(-1)!);
     const name = ('value' in loaded ? loaded.value.agentName : undefined) ?? (text(raw.name)?.trim() || undefined);
     const rawTier = speedTierSchema.safeParse(raw.speed_tier);
     const speed_tier = 'value' in loaded ? loaded.value.speedTier : (rawTier.success ? rawTier.data : undefined);
+    const reasoning_effort = ('value' in loaded && 'reasoning_effort' in loaded.value.profile ? loaded.value.profile.reasoning_effort : undefined)
+      ?? text(harnessOptions.reasoning_effort)
+      ?? text(raw.reasoning_effort);
     const providerInfo = provider ? providers.get(provider) : undefined;
     const provider_available = provider_mode === 'provider'
       ? Boolean(providerInfo && providerInfo.credential_available)
@@ -66,6 +70,7 @@ export async function agentCatalog(base: string, store: Connections) {
       id, ...(name ? { name } : {}), path: relative(base, path), model: text(raw.model) ?? ('value' in loaded ? loaded.value.profile.model : ''),
       vendor: text(raw.vendor) ?? ('value' in loaded ? loaded.value.vendor : undefined),
       ...(speed_tier ? { speed_tier } : {}),
+      ...(reasoning_effort ? { reasoning_effort } : {}),
       harness: text(harness.kind) ?? text(raw.harness) ?? ('value' in loaded ? loaded.value.profile.harness : 'unknown'), provider,
       provider_mode,
       provider_available,

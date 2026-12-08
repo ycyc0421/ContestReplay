@@ -18,14 +18,33 @@ export const formatDuration = (value: number, compact = false) => {
 };
 export const formatNumber = (value: number) => new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value);
 
-export const statusMeta: Record<RunStatus, { label: string; className: string }> = {
+export type DisplayStatus = RunStatus | 'partial_void' | 'partial_cancelled';
+
+export const statusMeta: Record<DisplayStatus, { label: string; className: string }> = {
   queued: { label: '等待中', className: 'bg-muted text-muted-foreground' },
   running: { label: '运行中', className: 'bg-zinc-800 text-zinc-50 dark:bg-zinc-200 dark:text-zinc-900' },
   completed: { label: '已完赛', className: 'border-primary/25 bg-primary/5 text-primary' },
+  partial_void: { label: '部分完赛（含作废）', className: 'bg-amber-500/10 text-amber-700 dark:text-amber-400' },
+  partial_cancelled: { label: '部分完赛', className: 'bg-muted text-foreground' },
   void: { label: '已作废', className: 'bg-red-500/10 text-red-600 dark:text-red-400' },
   cancelled: { label: '已停止', className: 'bg-muted text-muted-foreground' },
   interrupted: { label: '已中断', className: 'bg-amber-500/10 text-amber-700 dark:text-amber-400' },
 };
+
+export const judgeKindLabels: Record<string, string> = {
+  local: '本地答案',
+  codeforces: 'Codeforces',
+  qoj: 'QOJ',
+  vjudge: 'VJudge',
+  hydro: 'Hydro',
+};
+
+export function formatCatalogIssue(issue: string): string {
+  if (/^(Connection|Provider) is unavailable/i.test(issue)) {
+    return '所选 Provider 不可用，请重新选择或前往「连接与凭据」检查';
+  }
+  return issue.replace(/\bConnection\b/g, 'Provider').replace(/\bconnection\b/g, 'Provider');
+}
 
 export const reasonLabels: Record<string, string> = {
   batch_stopped: '批次已停止', cancelled: '手动停止', executor_lost: '执行器已退出',

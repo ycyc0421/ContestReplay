@@ -99,6 +99,7 @@ export const scoringModeResponseSchema = z.enum(['icpc', 'cf', 'ioi', 'last_ac']
 export const catalogAgentSchema = z.strictObject({
   id: z.string(), name: z.string().optional(), path: z.string(), model: z.string(), vendor: z.string().optional(),
   speed_tier: speedTierResponseSchema.optional(),
+  reasoning_effort: z.string().optional(),
   harness: z.string(), provider: z.string().optional(), provider_mode: providerModeSchema.optional(),
   provider_available: z.boolean(), credential_ready: z.boolean().optional(), valid: z.boolean(), issues: z.array(z.string()),
 });

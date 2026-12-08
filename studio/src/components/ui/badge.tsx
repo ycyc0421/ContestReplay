@@ -1,8 +1,7 @@
 import { Check } from 'lucide-react';
-import type { RunStatus } from '@studio-api';
-import { cn, statusMeta } from '@/lib/utils';
+import { cn, statusMeta, type DisplayStatus } from '@/lib/utils';
 
-export function StatusBadge({ status }: { status: RunStatus }) {
+export function StatusBadge({ status }: { status: DisplayStatus }) {
   const meta = statusMeta[status];
   return <span className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-[2px] border border-current/10 px-2.5 py-1 text-xs font-medium', meta.className)}>
     {status === 'completed' ? <Check className="size-3" strokeWidth={2.5} /> : <span className={cn('size-1.5 bg-current', status === 'running' && 'animate-pulse-soft')} />}{meta.label}

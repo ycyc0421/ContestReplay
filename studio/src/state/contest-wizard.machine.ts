@@ -7,7 +7,12 @@ import {
   type ProblemRow,
 } from '@/features/configs/cf-points';
 
-export type ProblemDraft = { id: string; maxPoints: number; answers: string };
+export type ProblemDraft = {
+  id: string;
+  remoteId?: string;
+  maxPoints: number;
+  answers: string;
+};
 export type MaterialArtifact = { path: string; name: string; size: number; sha256: string; kind: 'entrypoint' | 'attachment' };
 
 export interface ContestWizardState {
@@ -43,6 +48,16 @@ export type ContestWizardEvent =
       sourceProblems?: ProblemRow[];
     }
   | { type: 'SET_CF_CONFIRMATION'; confirmed: boolean; currentSig?: string };
+
+export function problemMapFromDrafts(drafts: readonly ProblemDraft[]): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const draft of drafts) {
+    const id = draft.id.trim();
+    const remoteId = draft.remoteId?.trim();
+    if (id && remoteId) result[id] = remoteId;
+  }
+  return result;
+}
 
 export function mergePreviewProblemMap(
   existingProblemMap: Record<string, unknown>,
@@ -106,7 +121,8 @@ export function contestWizardReducer(
         state.problems.length === 1 &&
         state.problems[0]!.id === '1' &&
         state.problems[0]!.maxPoints === 1 &&
-        !state.problems[0]!.answers.trim();
+        !state.problems[0]!.answers.trim() &&
+        !state.problems[0]!.remoteId?.trim();
 
       const orderedIds: string[] = [];
       const addId = (candidate: string) => {
@@ -139,7 +155,8 @@ export function contestWizardReducer(
       const nextProblems: ProblemDraft[] = orderedIds.length
         ? orderedIds.map(localId => {
             const existing = isUntouchedDefault ? undefined : state.problems.find(p => p.id.trim() === localId);
-            const mappedRemoteId = mergedMap[localId] ?? localId;
+            const explicitRemote = mergedMap[localId];
+            const mappedRemoteId = explicitRemote ?? localId;
             const remoteProblem = event.result.preview.problems.find(p => p.remote_id === mappedRemoteId);
             const remotePoints = validMaxPoints(remoteProblem?.max_points);
             const resolvedMaxPoints = existing
@@ -147,6 +164,7 @@ export function contestWizardReducer(
               : remotePoints ?? event.initialProblemDrafts.find(p => p.id === localId)?.maxPoints ?? 1;
             return {
               id: localId,
+              remoteId: explicitRemote ?? existing?.remoteId ?? '',
               maxPoints: resolvedMaxPoints,
               answers: existing?.answers ?? event.initialProblemDrafts.find(p => p.id === localId)?.answers ?? '',
             };

@@ -191,8 +191,8 @@ describe('Unmount generation guards', () => {
     const previewSpy = vi.spyOn(studioApi, 'previewAgent').mockReturnValueOnce(pending.promise);
 
     const { unmount } = renderWithProviders(<AgentForm />);
-    const previewTab = await screen.findByRole('tab', { name: '最终预览' });
-    fireEvent.click(previewTab);
+    const advancedBtn = await screen.findByRole('button', { name: /高级选项与配置预览/ });
+    fireEvent.click(advancedBtn);
 
     const previewBtn = await screen.findByRole('button', { name: '生成脱敏预览' });
     fireEvent.click(previewBtn);

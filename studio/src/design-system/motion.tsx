@@ -86,7 +86,7 @@ export function SlideDrawer({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] data-[state=open]:animate-overlay-in data-[state=closed]:animate-overlay-out" />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/25 data-[state=open]:animate-overlay-in data-[state=closed]:animate-overlay-out" />
         <DialogPrimitive.Content
           {...(!description ? { 'aria-describedby': undefined } : {})}
           onCloseAutoFocus={event => {
@@ -139,7 +139,7 @@ export function SlideDrawer({
           </div>
 
           {footer && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t bg-background/85 px-6 py-3.5">
+            <div className="shrink-0 has-[>*:not(:empty)]:border-t has-[>*:not(:empty)]:bg-card has-[>*:not(:empty)]:px-6 has-[>*:not(:empty)]:py-3.5">
               {footer}
             </div>
           )}
