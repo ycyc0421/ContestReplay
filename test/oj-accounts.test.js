@@ -366,6 +366,13 @@ test('OjAccountPool handles concurrent release + abort during async lookup with 
 
   const ac1 = new AbortController();
   const w1 = pool.acquire('codeforces', { pool: 'race' }, ac1.signal);
+  // Ensure w1 enters the FIFO waiter queue ahead of w2/w3 regardless of filesystem read jitter.
+  for (let i = 0; i < 50; i++) {
+    if ((await pool.status('codeforces', 'race')).queued === 1) break;
+    await delay(5);
+  }
+  assert.equal((await pool.status('codeforces', 'race')).queued, 1);
+
   const w2 = pool.acquire('codeforces', { pool: 'race' });
   const w3 = pool.acquire('codeforces', { pool: 'race' });
   for (let i = 0; i < 50; i++) {
@@ -401,8 +408,18 @@ test('OjAccountPool handles concurrent release + abort during async lookup with 
 
   // If all remaining accounts are removed while a waiter is queued, releasing rejects the waiter promptly
   const held = await pool.acquire('codeforces', { accountIds: ['cf-r1'] });
+  let listCallsWhileBusy = 0;
+  const origList = wrappedStore.list;
+  wrappedStore.list = async () => {
+    listCallsWhileBusy += 1;
+    return origList();
+  };
   const doomed = pool.acquire('codeforces', { accountIds: ['cf-r1'] });
-  await delay(10);
+  await delay(15);
+  // Queueing a waiter when all candidates are busy performs only its own initial candidate lookup
+  // (no spurious background drainWaitersOnce scan until a lease is released).
+  assert.equal(listCallsWhileBusy, 1);
+  wrappedStore.list = origList;
   await store.remove('cf-r1');
   held.release();
   await assert.rejects(doomed, err => err instanceof OjAccountError && err.status === 503);

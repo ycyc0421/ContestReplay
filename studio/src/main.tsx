@@ -64,24 +64,35 @@ const configsRoute = createRoute({
   component: lazyRouteComponent(() => import('@/features/configs/configs-page'), 'ConfigsPage'),
 });
 
+const validateContestReturnSearch = (search: Record<string, unknown>) => {
+  const returnQ = stringParam(search.returnQ);
+  const returnHarness = stringParam(search.returnHarness);
+  const returnPlatform = stringParam(search.returnPlatform);
+  return {
+    ...(search.returnTab === 'agents' || search.returnTab === 'contests' ? { returnTab: search.returnTab } : {}),
+    ...(returnQ ? { returnQ } : {}),
+    ...(search.returnView === 'grouped' || search.returnView === 'flat' ? { returnView: search.returnView } : {}),
+    ...(search.returnSpeed === 'standard' || search.returnSpeed === 'fast' || search.returnSpeed === 'ultrafast'
+      ? { returnSpeed: search.returnSpeed }
+      : {}),
+    ...(returnHarness ? { returnHarness } : {}),
+    ...(returnPlatform ? { returnPlatform } : {}),
+    ...(search.returnScoring === 'icpc' || search.returnScoring === 'ioi' || search.returnScoring === 'cf' || search.returnScoring === 'last_ac'
+      ? { returnScoring: search.returnScoring }
+      : {}),
+    ...(search.returnStatus === 'ready' || search.returnStatus === 'attention' || search.returnStatus === 'invalid'
+      ? { returnStatus: search.returnStatus }
+      : {}),
+  };
+};
+
 const contestNewRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/configs/contests/new',
-  validateSearch: (search: Record<string, unknown>) => {
-    const returnQ = stringParam(search.returnQ);
-    const returnPlatform = stringParam(search.returnPlatform);
-    return {
-      ...(typeof search.cloneFrom === 'string' && search.cloneFrom ? { cloneFrom: search.cloneFrom } : {}),
-      ...(search.returnTab === 'agents' || search.returnTab === 'contests' ? { returnTab: search.returnTab } : {}),
-      ...(returnQ ? { returnQ } : {}),
-      ...(search.returnView === 'grouped' || search.returnView === 'flat' ? { returnView: search.returnView } : {}),
-      ...(returnPlatform ? { returnPlatform } : {}),
-      ...(search.returnScoring === 'icpc' || search.returnScoring === 'ioi' || search.returnScoring === 'cf' || search.returnScoring === 'last_ac'
-        ? { returnScoring: search.returnScoring }
-        : {}),
-      ...(search.returnStatus === 'ready' || search.returnStatus === 'invalid' ? { returnStatus: search.returnStatus } : {}),
-    };
-  },
+  validateSearch: (search: Record<string, unknown>) => ({
+    ...(typeof search.cloneFrom === 'string' && search.cloneFrom ? { cloneFrom: search.cloneFrom } : {}),
+    ...validateContestReturnSearch(search),
+  }),
   component: lazyRouteComponent(() => import('@/features/configs/contest-editor-page'), 'ContestNewPage'),
 });
 
@@ -90,19 +101,10 @@ const contestEditRoute = createRoute({
   path: '/configs/contests/edit',
   validateSearch: (search: Record<string, unknown>) => {
     const id = stringParam(search.id);
-    const returnQ = stringParam(search.returnQ);
-    const returnPlatform = stringParam(search.returnPlatform);
     return {
       ...(typeof search.path === 'string' && search.path ? { path: search.path } : {}),
       ...(id ? { id } : {}),
-      ...(search.returnTab === 'agents' || search.returnTab === 'contests' ? { returnTab: search.returnTab } : {}),
-      ...(returnQ ? { returnQ } : {}),
-      ...(search.returnView === 'grouped' || search.returnView === 'flat' ? { returnView: search.returnView } : {}),
-      ...(returnPlatform ? { returnPlatform } : {}),
-      ...(search.returnScoring === 'icpc' || search.returnScoring === 'ioi' || search.returnScoring === 'cf' || search.returnScoring === 'last_ac'
-        ? { returnScoring: search.returnScoring }
-        : {}),
-      ...(search.returnStatus === 'ready' || search.returnStatus === 'invalid' ? { returnStatus: search.returnStatus } : {}),
+      ...validateContestReturnSearch(search),
     };
   },
   component: lazyRouteComponent(() => import('@/features/configs/contest-editor-page'), 'ContestEditPage'),

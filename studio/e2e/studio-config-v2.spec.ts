@@ -735,3 +735,54 @@ test('Wave 4 grouped Config Library collapse/filter with return state preservati
 
   expect(errors).toEqual([]);
 });
+
+test('preserves Agents-tab Wave 4 filters and guards unsaved edits across Contest full-width editor round-trip', async ({ page }) => {
+  await mockShell(page);
+  const scaleAgents = [
+    { id: 'codex-high-fast', name: 'GPT-5.3 Codex · High Fast', path: 'agents/codex-high-fast.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'high', speed_tier: 'fast', provider: 'demo', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'codex-unready-fast', name: 'GPT-5.3 Codex · Unready Fast', path: 'agents/codex-unready-fast.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'medium', speed_tier: 'fast', provider: 'missing', provider_mode: 'provider', provider_available: false, valid: true, issues: [] },
+    { id: 'gemini-exp', name: 'Gemini 2.5 Pro Exp', path: 'agents/gemini-exp.toml', model: 'google/gemini-2.5-pro-exp-03-25', vendor: 'google', harness: 'codex', reasoning_effort: 'high', speed_tier: 'standard', provider: 'demo', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'gemini-preview', name: 'Gemini 2.5 Pro Preview', path: 'agents/gemini-preview.toml', model: 'google/gemini-2.5-pro-preview-06-05', vendor: 'google', harness: 'codex', reasoning_effort: 'medium', speed_tier: 'standard', provider: 'demo', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+  ];
+
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents: scaleAgents } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests: [] } }));
+  await page.route('**/api/batches', route => route.fulfill({ json: { batches: [], busy: false, error: null } }));
+
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  await page.goto('/configs');
+  // Unready badge is visible on the grouped header, and -exp-03-25 merges with -preview-06-05 under gemini-2.5-pro
+  await expect(page.getByTestId('agent-group-gpt-5.3-codex')).toContainText('1 未就绪');
+  await expect(page.getByTestId('agent-group-gemini-2.5-pro')).toContainText('2 个变体');
+
+  // Filter Agents by status=attention + speed=fast + flat view
+  const filterBar = page.getByTestId('agent-filter-bar');
+  await filterBar.getByRole('button', { name: /异常或旧版/ }).click();
+  await filterBar.getByRole('button', { name: 'fast', exact: true }).click();
+  await page.getByRole('button', { name: '平铺', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'GPT-5.3 Codex · Unready Fast' })).toBeVisible();
+
+  // Open Contest full-width editor from Agents tab, make a dirty edit, and test unsaved-changes dialog
+  await page.getByRole('button', { name: '新建 Contest', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/new\?.*returnTab=agents.*returnSpeed=fast.*returnStatus=attention/);
+
+  await page.getByLabel('Contest ID').fill('draft-contest');
+  await expect(page.getByText('未保存', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: '返回配置库' }).click();
+  await expect(page.getByText('放弃未保存的修改？')).toBeVisible();
+
+  // Cancel keeps user on editor
+  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/new/);
+
+  // Confirm discards and restores Agents tab + all Wave 4 filters
+  await page.getByRole('button', { name: '返回配置库' }).click();
+  await page.getByRole('button', { name: '放弃并返回', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\?.*tab=agents.*view=flat.*speed=fast.*status=attention/);
+  await expect(page.getByRole('button', { name: 'GPT-5.3 Codex · Unready Fast' })).toBeVisible();
+
+  expect(errors).toEqual([]);
+});

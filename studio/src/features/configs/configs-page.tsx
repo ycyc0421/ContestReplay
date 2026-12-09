@@ -87,19 +87,31 @@ export function ConfigsPage() {
     } as never);
   }, [navigate]);
 
-  const contestReturnSearch = useCallback(() => ({
-    returnTab: 'contests' as const,
-    ...(searchQuery ? { returnQ: searchQuery } : {}),
-    ...(viewMode ? { returnView: viewMode } : {}),
-    ...(platformFilter !== 'all' ? { returnPlatform: platformFilter } : {}),
-    ...(scoringFilter !== 'all' ? { returnScoring: scoringFilter } : {}),
-    ...(contestStatusFilter !== 'all' ? { returnStatus: contestStatusFilter } : {}),
-  }), [searchQuery, viewMode, platformFilter, scoringFilter, contestStatusFilter]);
+  const contestReturnSearch = useCallback((targetTab: 'agents' | 'contests') => {
+    if (targetTab === 'agents') {
+      return {
+        returnTab: 'agents' as const,
+        ...(searchQuery ? { returnQ: searchQuery } : {}),
+        ...(viewMode ? { returnView: viewMode } : {}),
+        ...(speedFilter !== 'all' ? { returnSpeed: speedFilter } : {}),
+        ...(harnessFilter !== 'all' ? { returnHarness: harnessFilter } : {}),
+        ...(agentStatusFilter !== 'all' ? { returnStatus: agentStatusFilter } : {}),
+      };
+    }
+    return {
+      returnTab: 'contests' as const,
+      ...(searchQuery ? { returnQ: searchQuery } : {}),
+      ...(viewMode ? { returnView: viewMode } : {}),
+      ...(platformFilter !== 'all' ? { returnPlatform: platformFilter } : {}),
+      ...(scoringFilter !== 'all' ? { returnScoring: scoringFilter } : {}),
+      ...(contestStatusFilter !== 'all' ? { returnStatus: contestStatusFilter } : {}),
+    };
+  }, [searchQuery, viewMode, speedFilter, harnessFilter, agentStatusFilter, platformFilter, scoringFilter, contestStatusFilter]);
 
-  const openNewContestPage = useCallback((replace = false) => {
+  const openNewContestPage = useCallback((replace = false, returnTab: 'agents' | 'contests' = 'contests') => {
     void navigate({
       to: '/configs/contests/new',
-      search: contestReturnSearch(),
+      search: contestReturnSearch(returnTab),
       replace,
     });
   }, [navigate, contestReturnSearch]);
@@ -109,7 +121,7 @@ export function ConfigsPage() {
       to: '/configs/contests/edit',
       search: {
         path: targetPath,
-        ...contestReturnSearch(),
+        ...contestReturnSearch('contests'),
       },
       replace,
     });
@@ -231,7 +243,7 @@ export function ConfigsPage() {
       actions={
         <div className="flex gap-2">
           <Button variant="secondary" onClick={openNewAgent}><Bot className="size-4" />新建 Agent</Button>
-          <Button onClick={() => openNewContestPage(false)}><FilePlus2 className="size-4" />新建 Contest</Button>
+          <Button onClick={() => openNewContestPage(false, activeTab)}><FilePlus2 className="size-4" />新建 Contest</Button>
         </div>
       }
     />

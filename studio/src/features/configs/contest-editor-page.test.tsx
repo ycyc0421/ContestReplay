@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router';
 import { vi } from 'vitest';
 import type { ContestItemResponse } from '@studio-api';
-import { studioApi } from '@/lib/api';
+import { ApiError, studioApi } from '@/lib/api';
 import { queryKeys } from '@/state/query-keys';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ConfigsPage } from './configs-page';
@@ -266,5 +266,123 @@ describe('ContestEditorPage full-width workspace & routing', () => {
     fireEvent.click(screen.getByRole('button', { name: '仅保存' }));
     expect(await screen.findByText(/项校验未通过/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Contest ID' })).toBeInTheDocument();
+  });
+
+  it('guards unsaved edits on 返回配置库 with ConfirmDialog and navigates to contests tab after saving from Agents tab', async () => {
+    const saveSpy = vi.spyOn(studioApi, 'saveContestDocument').mockResolvedValue({ path: 'contests/dirty-demo/contest.json' });
+
+    const { router } = renderContestRouter(
+      '/configs/contests/new?returnTab=agents&returnQ=gpt&returnView=flat&returnSpeed=fast&returnHarness=codex&returnStatus=attention',
+    );
+
+    const idInput = await screen.findByLabelText('Contest ID');
+    fireEvent.change(idInput, { target: { value: 'dirty-demo' } });
+
+    expect(await screen.findByText('未保存')).toBeInTheDocument();
+
+    // Attempting to leave opens the unsaved-changes confirmation dialog
+    fireEvent.click(screen.getByRole('button', { name: '返回配置库' }));
+    expect(await screen.findByText('放弃未保存的修改？')).toBeInTheDocument();
+
+    // Dismissing keeps the user on the editor page
+    fireEvent.click(screen.getByRole('button', { name: '返回' }));
+    await waitFor(() => {
+      expect(screen.queryByText('放弃未保存的修改？')).not.toBeInTheDocument();
+    });
+    expect(router.state.location.pathname).toBe('/configs/contests/new');
+
+    // Confirming discard restores the exact Agents-tab filters
+    fireEvent.click(screen.getByRole('button', { name: '返回配置库' }));
+    fireEvent.click(await screen.findByRole('button', { name: '放弃并返回' }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/configs');
+      expect(router.state.location.search).toMatchObject({
+        tab: 'agents',
+        q: 'gpt',
+        view: 'flat',
+        speed: 'fast',
+        harness: 'codex',
+        status: 'attention',
+      });
+    });
+
+    // When saving a new Contest initiated from Agents tab, bypasses discard prompt and lands on Contests tab preserving view
+    const saveRun = renderContestRouter('/configs/contests/new?returnTab=agents&returnView=flat&returnSpeed=fast');
+    fireEvent.change(await saveRun.findByLabelText('Contest ID'), { target: { value: 'dirty-demo' } });
+    fireEvent.change(saveRun.getByLabelText(/题面 PDF/), { target: { value: 'contests/dirty-demo/problems.pdf' } });
+    fireEvent.change(saveRun.getByLabelText('题目 1 可接受答案'), { target: { value: '42' } });
+    fireEvent.click(saveRun.getByRole('button', { name: '仅保存' }));
+
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(saveRun.router.state.location.pathname).toBe('/configs');
+      expect(saveRun.router.state.location.search).toMatchObject({ tab: 'contests', view: 'flat' });
+    });
+    saveRun.unmount();
+  });
+
+  it('expands collapsed advanced section and focuses baseUrl when a non-Hydro remote judge reports a base_url error', async () => {
+    vi.spyOn(studioApi, 'contestItem').mockResolvedValue(sampleCfContest);
+    vi.spyOn(studioApi, 'updateContest').mockRejectedValue(
+      new ApiError('Validation failed', 400, [
+        { path: ['document', 'judge', 'base_url'], message: '镜像地址协议无效' },
+      ]),
+    );
+
+    renderContestRouter('/configs/contests/edit?path=contests/cf-2050/contest.json');
+    expect(await screen.findByLabelText('Contest ID')).toHaveValue('cf-2050');
+
+    // Advanced section starts collapsed so Base URL input is not yet mounted
+    expect(screen.queryByLabelText(/Base URL/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+
+    // Error auto-expands the collapsed advanced section and surfaces the Base URL error jump pill
+    const baseUrlInput = await screen.findByLabelText(/Base URL/);
+    expect(baseUrlInput).toBeInTheDocument();
+    const jumpPill = await screen.findByRole('button', { name: 'Base URL' });
+
+    // Even if the user collapses the section again, clicking the Base URL error jump pill re-expands and focuses it
+    fireEvent.click(screen.getByRole('button', { name: /高级：自定义语言与题号映射 JSON/ }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText(/Base URL/)).not.toBeInTheDocument();
+    });
+    fireEvent.click(jumpPill);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Base URL/)).toHaveFocus();
+    });
+  });
+
+  it('resets PDF file input after selection so retrying the same file after filling Contest ID succeeds', async () => {
+    const uploadSpy = vi.spyOn(studioApi, 'uploadMaterial').mockResolvedValue({
+      path: '.materials/retry-pdf/entrypoint/problems.pdf',
+      name: 'problems.pdf',
+      size: 1024,
+      sha256: 'b'.repeat(64),
+      kind: 'entrypoint',
+    });
+
+    const { client } = renderContestRouter('/configs/contests/new');
+    client.setQueryData(queryKeys.capabilities, {
+      ...mockCapabilities,
+      features: { ...mockCapabilities.features, contest_upload: true },
+    });
+
+    const idInput = await screen.findByLabelText('Contest ID');
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="application/pdf,.pdf"]');
+    expect(fileInput).toBeTruthy();
+
+    const pdfFile = new File(['%PDF-1.4\n'], 'problems.pdf', { type: 'application/pdf' });
+
+    // Selecting file while Contest ID is empty is rejected and input value is cleared
+    fireEvent.change(fileInput!, { target: { files: [pdfFile] } });
+    expect(uploadSpy).not.toHaveBeenCalled();
+    expect(fileInput!.value).toBe('');
+
+    // Fill Contest ID and retry the same file -> upload fires cleanly
+    fireEvent.change(idInput, { target: { value: 'retry-pdf' } });
+    fireEvent.change(fileInput!, { target: { files: [pdfFile] } });
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+    expect(uploadSpy).toHaveBeenCalledWith(pdfFile, 'retry-pdf', 'entrypoint');
   });
 });
