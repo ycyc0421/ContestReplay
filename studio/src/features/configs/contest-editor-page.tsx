@@ -15,6 +15,10 @@ export type ContestEditorSearch = {
   cloneFrom?: string;
   returnTab?: 'agents' | 'contests';
   returnQ?: string;
+  returnView?: 'grouped' | 'flat';
+  returnPlatform?: string;
+  returnScoring?: 'icpc' | 'ioi' | 'cf' | 'last_ac';
+  returnStatus?: 'ready' | 'invalid';
 };
 
 export function ContestEditorPage({ mode }: { mode: 'new' | 'edit' }) {
@@ -26,6 +30,13 @@ export function ContestEditorPage({ mode }: { mode: 'new' | 'edit' }) {
 
   const searchId = search.id != null ? String(search.id) : undefined;
   const returnQ = search.returnQ != null ? String(search.returnQ) : undefined;
+  const returnView = search.returnView === 'grouped' || search.returnView === 'flat' ? search.returnView : undefined;
+  const returnPlatform = search.returnPlatform != null ? String(search.returnPlatform) : undefined;
+  const returnScoring =
+    search.returnScoring === 'icpc' || search.returnScoring === 'ioi' || search.returnScoring === 'cf' || search.returnScoring === 'last_ac'
+      ? search.returnScoring
+      : undefined;
+  const returnStatus = search.returnStatus === 'ready' || search.returnStatus === 'invalid' ? search.returnStatus : undefined;
 
   const catalogQuery = useQuery({
     queryKey: queryKeys.catalogContests,
@@ -57,9 +68,13 @@ export function ContestEditorPage({ mode }: { mode: 'new' | 'edit' }) {
       search: {
         tab: search.returnTab ?? 'contests',
         ...(returnQ ? { q: returnQ } : {}),
+        ...(returnView ? { view: returnView } : {}),
+        ...(returnPlatform ? { platform: returnPlatform } : {}),
+        ...(returnScoring ? { scoring: returnScoring } : {}),
+        ...(returnStatus ? { status: returnStatus } : {}),
       },
     });
-  }, [navigate, search.returnTab, returnQ]);
+  }, [navigate, search.returnTab, returnQ, returnView, returnPlatform, returnScoring, returnStatus]);
 
   const handleSaved = useCallback(
     async (intent: 'save' | 'batch' = 'save') => {

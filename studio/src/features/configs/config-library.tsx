@@ -1,11 +1,29 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { AlertTriangle, Bot, Copy, FileCheck2, MoreHorizontal, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
+  FileCheck2,
+  Layers,
+  List,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { toast } from 'sonner';
-import type { AgentVariantsResponse, CatalogAgent } from '@studio-api';
+import type { AgentVariantsResponse, CatalogAgent, CatalogContest } from '@studio-api';
 import { studioApi } from '@/lib/api';
-import { formatCatalogIssue, judgeKindLabels } from '@/lib/utils';
+import { cn, formatCatalogIssue, judgeKindLabels } from '@/lib/utils';
 import { invalidateConfigGraph, queryKeys } from '@/state/query-keys';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -16,14 +34,49 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Separator } from '@/components/ui/separator';
 import { Tooltip } from '@/components/ui/tooltip';
 import { EmptyState } from '@/components/empty-state';
-import { AnimatedPanel } from '@/design-system/motion';
+import { AnimatedPanel, PANEL_TRANSITION } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
+import {
+  CANONICAL_SCORING_MODES,
+  CANONICAL_SPEED_TIERS,
+  collectContestPlatforms,
+  filterCatalogAgents,
+  filterCatalogContests,
+  formatPlatformLabel,
+  formatScoringMode,
+  groupAgentsByModelFamily,
+  groupContestsByPlatform,
+  isAgentAttention,
+  isAgentReady,
+  shouldDefaultGrouped,
+  type AgentReadinessFilter,
+  type AgentSpeedFilter,
+  type CatalogViewMode,
+  type ContestReadinessFilter,
+  type ContestScoringFilter,
+} from './catalog-grouping';
 
 interface ConfigLibraryProps {
   activeTab: 'agents' | 'contests';
   onTabChange: (tab: 'agents' | 'contests') => void;
   search: string;
   onSearchChange: (value: string) => void;
+  viewMode?: CatalogViewMode;
+  onViewModeChange?: (mode: CatalogViewMode) => void;
+  agentSpeedFilter?: AgentSpeedFilter;
+  onAgentSpeedFilterChange?: (value: AgentSpeedFilter) => void;
+  agentHarnessFilter?: string;
+  onAgentHarnessFilterChange?: (value: string) => void;
+  agentStatusFilter?: AgentReadinessFilter;
+  onAgentStatusFilterChange?: (value: AgentReadinessFilter) => void;
+  contestPlatformFilter?: string;
+  onContestPlatformFilterChange?: (value: string) => void;
+  contestScoringFilter?: ContestScoringFilter;
+  onContestScoringFilterChange?: (value: ContestScoringFilter) => void;
+  contestStatusFilter?: ContestReadinessFilter;
+  onContestStatusFilterChange?: (value: ContestReadinessFilter) => void;
+  onResetAgentFilters?: () => void;
+  onResetContestFilters?: () => void;
   loadingPath?: string;
   onEditAgent: (path: string) => void;
   onEditContest: (path: string) => void;
@@ -31,6 +84,90 @@ interface ConfigLibraryProps {
   onDeletedContest?: (path: string) => void;
   onCreateAgent?: () => void;
   onCreateContest?: () => void;
+}
+
+function FilterChip({
+  label,
+  active,
+  count,
+  onClick,
+  ariaLabel,
+  mono,
+}: {
+  label: string;
+  active: boolean;
+  count?: number;
+  onClick: () => void;
+  ariaLabel?: string;
+  mono?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      aria-label={ariaLabel}
+      onClick={onClick}
+      className={cn(
+        'inline-flex h-7 items-center gap-1.5 rounded-[2px] border px-2.5 text-xs transition-colors duration-150 active:scale-[0.98]',
+        mono && 'font-mono text-[11px]',
+        active
+          ? 'border-primary bg-primary font-medium text-primary-foreground'
+          : 'border-border-subtle bg-surface-subtle/65 text-muted-foreground hover:border-border hover:text-foreground',
+      )}
+    >
+      <span>{label}</span>
+      {count !== undefined && (
+        <span className={cn('font-mono text-[10px] tabular-nums', active ? 'opacity-80' : 'opacity-65')}>
+          {count}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function ViewModeToggle({
+  value,
+  onChange,
+}: {
+  value: CatalogViewMode;
+  onChange: (next: CatalogViewMode) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="视图模式"
+      className="inline-flex h-9 shrink-0 items-center rounded-[3px] border border-border bg-muted/65 p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={value === 'grouped'}
+        onClick={() => onChange('grouped')}
+        className={cn(
+          'inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 text-xs font-medium transition-colors duration-150',
+          value === 'grouped'
+            ? 'border border-border/80 bg-surface text-foreground shadow-xs'
+            : 'border border-transparent text-muted-foreground hover:text-foreground',
+        )}
+      >
+        <Layers className="size-3.5" />
+        <span>分组</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={value === 'flat'}
+        onClick={() => onChange('flat')}
+        className={cn(
+          'inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 text-xs font-medium transition-colors duration-150',
+          value === 'flat'
+            ? 'border border-border/80 bg-surface text-foreground shadow-xs'
+            : 'border border-transparent text-muted-foreground hover:text-foreground',
+        )}
+      >
+        <List className="size-3.5" />
+        <span>平铺</span>
+      </button>
+    </div>
+  );
 }
 
 function CloneAgentDialog({ agent, onClose }: { agent: CatalogAgent; onClose: () => void }) {
@@ -295,6 +432,22 @@ export function ConfigLibrary({
   onTabChange,
   search,
   onSearchChange,
+  viewMode,
+  onViewModeChange,
+  agentSpeedFilter,
+  onAgentSpeedFilterChange,
+  agentHarnessFilter,
+  onAgentHarnessFilterChange,
+  agentStatusFilter,
+  onAgentStatusFilterChange,
+  contestPlatformFilter,
+  onContestPlatformFilterChange,
+  contestScoringFilter,
+  onContestScoringFilterChange,
+  contestStatusFilter,
+  onContestStatusFilterChange,
+  onResetAgentFilters,
+  onResetContestFilters,
   loadingPath,
   onEditAgent,
   onEditContest,
@@ -303,9 +456,21 @@ export function ConfigLibrary({
   onCreateAgent,
   onCreateContest,
 }: ConfigLibraryProps) {
+  const reducedMotion = useReducedMotion();
   const [cloning, setCloning] = useState<CatalogAgent>();
   const [variants, setVariants] = useState<CatalogAgent>();
   const [deleting, setDeleting] = useState<{ kind: 'agent' | 'contest'; path: string; label: string }>();
+
+  const [localViewMode, setLocalViewMode] = useState<CatalogViewMode | undefined>(undefined);
+  const [localAgentSpeed, setLocalAgentSpeed] = useState<AgentSpeedFilter>('all');
+  const [localAgentHarness, setLocalAgentHarness] = useState<string>('all');
+  const [localAgentStatus, setLocalAgentStatus] = useState<AgentReadinessFilter>('all');
+  const [localContestPlatform, setLocalContestPlatform] = useState<string>('all');
+  const [localContestScoring, setLocalContestScoring] = useState<ContestScoringFilter>('all');
+  const [localContestStatus, setLocalContestStatus] = useState<ContestReadinessFilter>('all');
+  const [collapsedAgentGroups, setCollapsedAgentGroups] = useState<Set<string>>(() => new Set());
+  const [collapsedContestGroups, setCollapsedContestGroups] = useState<Set<string>>(() => new Set());
+
   const navigate = useNavigate();
   const client = useQueryClient();
   const agents = useQuery({ queryKey: queryKeys.catalogAgents, queryFn: studioApi.catalogAgents, refetchOnMount: 'always' });
@@ -333,17 +498,301 @@ export function ConfigLibrary({
     });
   };
 
-  const normalizedQuery = search.trim().toLowerCase();
-  const filteredAgents = (agents.data?.agents ?? []).filter(agent =>
-    !normalizedQuery || `${agent.id} ${agent.name ?? ''} ${agent.model} ${agent.vendor ?? ''} ${agent.harness}`.toLowerCase().includes(normalizedQuery),
+  const allAgents = agents.data?.agents ?? [];
+  const allContests = contests.data?.contests ?? [];
+
+  const activeAgentSpeed = agentSpeedFilter ?? localAgentSpeed;
+  const activeAgentHarness = agentHarnessFilter ?? localAgentHarness;
+  const activeAgentStatus = agentStatusFilter ?? localAgentStatus;
+  const activeContestPlatform = contestPlatformFilter ?? localContestPlatform;
+  const activeContestScoring = contestScoringFilter ?? localContestScoring;
+  const activeContestStatus = contestStatusFilter ?? localContestStatus;
+
+  const setAgentSpeed = (next: AgentSpeedFilter) => {
+    if (onAgentSpeedFilterChange) onAgentSpeedFilterChange(next);
+    else setLocalAgentSpeed(next);
+  };
+  const setAgentHarness = (next: string) => {
+    if (onAgentHarnessFilterChange) onAgentHarnessFilterChange(next);
+    else setLocalAgentHarness(next);
+  };
+  const setAgentStatus = (next: AgentReadinessFilter) => {
+    if (onAgentStatusFilterChange) onAgentStatusFilterChange(next);
+    else setLocalAgentStatus(next);
+  };
+  const setContestPlatform = (next: string) => {
+    if (onContestPlatformFilterChange) onContestPlatformFilterChange(next);
+    else setLocalContestPlatform(next);
+  };
+  const setContestScoring = (next: ContestScoringFilter) => {
+    if (onContestScoringFilterChange) onContestScoringFilterChange(next);
+    else setLocalContestScoring(next);
+  };
+  const setContestStatus = (next: ContestReadinessFilter) => {
+    if (onContestStatusFilterChange) onContestStatusFilterChange(next);
+    else setLocalContestStatus(next);
+  };
+
+  const resetAgentFilters = () => {
+    if (onResetAgentFilters) {
+      onResetAgentFilters();
+    } else {
+      onSearchChange('');
+      setLocalAgentSpeed('all');
+      setLocalAgentHarness('all');
+      setLocalAgentStatus('all');
+    }
+  };
+  const resetContestFilters = () => {
+    if (onResetContestFilters) {
+      onResetContestFilters();
+    } else {
+      onSearchChange('');
+      setLocalContestPlatform('all');
+      setLocalContestScoring('all');
+      setLocalContestStatus('all');
+    }
+  };
+
+  const allAgentGroups = useMemo(() => groupAgentsByModelFamily(allAgents), [allAgents]);
+  const allContestGroups = useMemo(() => groupContestsByPlatform(allContests), [allContests]);
+
+  const defaultViewMode: CatalogViewMode = activeTab === 'agents'
+    ? (shouldDefaultGrouped(allAgentGroups) ? 'grouped' : 'flat')
+    : (shouldDefaultGrouped(allContestGroups) ? 'grouped' : 'flat');
+
+  const resolvedViewMode: CatalogViewMode = viewMode ?? localViewMode ?? defaultViewMode;
+  const handleViewModeChange = (next: CatalogViewMode) => {
+    if (onViewModeChange) onViewModeChange(next);
+    else setLocalViewMode(next);
+  };
+
+  const normalizedQuery = search.trim();
+  const filteredAgents = useMemo(
+    () =>
+      filterCatalogAgents(allAgents, {
+        query: normalizedQuery,
+        speedTier: activeAgentSpeed,
+        harness: activeAgentHarness,
+        status: activeAgentStatus,
+      }),
+    [allAgents, normalizedQuery, activeAgentSpeed, activeAgentHarness, activeAgentStatus],
   );
-  const filteredContests = (contests.data?.contests ?? []).filter(contest =>
-    !normalizedQuery || `${contest.id} ${contest.title} ${contest.judge_kind}`.toLowerCase().includes(normalizedQuery),
+  const filteredContests = useMemo(
+    () =>
+      filterCatalogContests(allContests, {
+        query: normalizedQuery,
+        platform: activeContestPlatform,
+        scoringMode: activeContestScoring,
+        status: activeContestStatus,
+      }),
+    [allContests, normalizedQuery, activeContestPlatform, activeContestScoring, activeContestStatus],
+  );
+
+  const agentGroups = useMemo(() => groupAgentsByModelFamily(filteredAgents), [filteredAgents]);
+  const contestGroups = useMemo(() => groupContestsByPlatform(filteredContests), [filteredContests]);
+
+  const agentHarnesses = useMemo(
+    () => [...new Set(allAgents.map(a => a.harness))].sort((a, b) => a.localeCompare(b, 'en')),
+    [allAgents],
+  );
+  const agentReadyCount = useMemo(() => allAgents.filter(isAgentReady).length, [allAgents]);
+  const agentAttentionCount = useMemo(() => allAgents.filter(isAgentAttention).length, [allAgents]);
+
+  const contestPlatforms = useMemo(() => collectContestPlatforms(allContests), [allContests]);
+  const contestPlatformCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const contest of allContests) {
+      counts.set(contest.judge_kind, (counts.get(contest.judge_kind) ?? 0) + 1);
+    }
+    return counts;
+  }, [allContests]);
+  const contestScoringOptions = useMemo(() => {
+    const modes: Array<'icpc' | 'ioi' | 'cf' | 'last_ac'> = [...CANONICAL_SCORING_MODES];
+    if (allContests.some(c => c.scoring_mode === 'last_ac')) modes.push('last_ac');
+    return modes;
+  }, [allContests]);
+  const contestReadyCount = useMemo(() => allContests.filter(c => c.valid).length, [allContests]);
+  const contestInvalidCount = useMemo(() => allContests.filter(c => !c.valid).length, [allContests]);
+
+  const hasActiveAgentFilters =
+    Boolean(normalizedQuery) ||
+    activeAgentSpeed !== 'all' ||
+    activeAgentHarness !== 'all' ||
+    activeAgentStatus !== 'all';
+  const hasActiveContestFilters =
+    Boolean(normalizedQuery) ||
+    activeContestPlatform !== 'all' ||
+    activeContestScoring !== 'all' ||
+    activeContestStatus !== 'all';
+
+  const visibleGroupKeys = activeTab === 'agents' ? agentGroups.map(g => g.key) : contestGroups.map(g => g.key);
+  const currentCollapsed = activeTab === 'agents' ? collapsedAgentGroups : collapsedContestGroups;
+  const allVisibleCollapsed = visibleGroupKeys.length > 0 && visibleGroupKeys.every(key => currentCollapsed.has(key));
+
+  const toggleAllGroups = () => {
+    if (activeTab === 'agents') {
+      setCollapsedAgentGroups(allVisibleCollapsed ? new Set() : new Set(visibleGroupKeys));
+    } else {
+      setCollapsedContestGroups(allVisibleCollapsed ? new Set() : new Set(visibleGroupKeys));
+    }
+  };
+
+  const toggleAgentGroup = (key: string) => {
+    setCollapsedAgentGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleContestGroup = (key: string) => {
+    setCollapsedContestGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const renderAgentRow = (agent: CatalogAgent, grouped: boolean) => {
+    const hasDistinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
+    const isLegacyEnv = agent.provider_mode === 'legacy_env';
+    const formattedIssues = agent.issues.map(formatCatalogIssue);
+    return (
+      <div
+        key={agent.path}
+        className={cn(
+          'grid gap-3 py-3.5 transition-colors hover:bg-surface-subtle/60 lg:grid-cols-[minmax(200px,1.2fr)_minmax(180px,1fr)_136px_228px] lg:items-center',
+          grouped ? 'px-5 lg:pl-11' : 'px-5',
+        )}
+      >
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onEditAgent(agent.path)}
+              className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
+            >
+              {hasDistinctName ? agent.name : agent.id}
+            </button>
+            {!agent.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
+          </div>
+          <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+            {hasDistinctName ? `${agent.id} · ${agent.model}` : agent.model}
+          </div>
+        </div>
+        <div className="min-w-0">
+          <div className="truncate text-xs text-foreground">
+            {agent.harness}{agent.reasoning_effort ? ` · ${agent.reasoning_effort}` : ''} · {agent.speed_tier ?? 'standard'}
+          </div>
+          <div className="mt-1 truncate text-[11px] text-muted-foreground">
+            {agent.vendor ?? '未标厂商'}{agent.provider ? ` · ${agent.provider}` : ''}
+          </div>
+        </div>
+        <div className="flex flex-col items-start gap-1">
+          {isLegacyEnv ? (
+            <>
+              <Badge>环境变量（旧版）</Badge>
+              {agent.credential_ready === false && <span className="text-[11px] text-warning">环境变量未就绪</span>}
+            </>
+          ) : agent.provider_available ? (
+            <Badge>Provider 就绪</Badge>
+          ) : (
+            <span className="text-xs text-warning">Provider 未就绪</span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1 lg:justify-end">
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label={`将 ${agent.id} 加入批次`}
+            disabled={!agent.valid}
+            onClick={() => addToBatch('agent', agent.path)}
+          >
+            <Plus className="size-3.5" />加入批次
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`编辑 ${agent.id}`}
+            loading={loadingPath === agent.path}
+            onClick={() => onEditAgent(agent.path)}
+          >
+            <Pencil className="size-3.5" />编辑
+          </Button>
+          <AgentMoreMenu
+            agent={agent}
+            onVariants={() => setVariants(agent)}
+            onClone={() => setCloning(agent)}
+            onDelete={() => setDeleting({ kind: 'agent', path: agent.path, label: agent.name ?? agent.id })}
+          />
+        </div>
+        {formattedIssues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{formattedIssues.join('；')}</p>}
+      </div>
+    );
+  };
+
+  const renderContestRow = (contest: CatalogContest, grouped: boolean) => (
+    <div
+      key={contest.path}
+      className={cn(
+        'grid gap-3 py-3.5 transition-colors hover:bg-surface-subtle/60 lg:grid-cols-[minmax(220px,1.3fr)_minmax(180px,1fr)_100px_228px] lg:items-center',
+        grouped ? 'px-5 lg:pl-11' : 'px-5',
+      )}
+    >
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onEditContest(contest.path)}
+            className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
+          >
+            {contest.title}
+          </button>
+          {!contest.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
+        </div>
+        <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+          {contest.id} · 数据 v{contest.data_version}{contest.protocol_preset ? ` · ${contest.protocol_preset}` : ''}
+        </div>
+      </div>
+      <div className="text-xs text-muted-foreground">
+        {judgeKindLabels[contest.judge_kind] ?? contest.judge_kind} · {contest.problem_count} 题 · {Math.round(contest.time_limit_ms / 60000)} 分钟
+      </div>
+      <div><Badge>{formatScoringMode(contest.scoring_mode)}</Badge></div>
+      <div className="flex flex-wrap items-center gap-1 lg:justify-end">
+        <Button
+          variant="secondary"
+          size="sm"
+          aria-label={`将 ${contest.id} 加入批次`}
+          disabled={!contest.valid}
+          onClick={() => addToBatch('contest', contest.path)}
+        >
+          <Plus className="size-3.5" />加入批次
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-label={`编辑 ${contest.id}`}
+          loading={loadingPath === contest.path}
+          onClick={() => onEditContest(contest.path)}
+        >
+          <Pencil className="size-3.5" />编辑
+        </Button>
+        <Tooltip content="删除">
+          <Button variant="ghost" size="icon" aria-label={`删除 ${contest.id}`} onClick={() => setDeleting({ kind: 'contest', path: contest.path, label: contest.title })}>
+            <Trash2 className="size-4" />
+          </Button>
+        </Tooltip>
+      </div>
+      {contest.issues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{contest.issues.map(formatCatalogIssue).join('；')}</p>}
+    </div>
   );
 
   return <>
     <Card className="overflow-hidden">
-      <div className="flex flex-col gap-3 border-b bg-muted/20 p-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 border-b bg-surface-subtle/60 px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between">
         <SegmentedTabs
           id="config-library"
           panelIdPrefix="config-library-panel"
@@ -355,17 +804,156 @@ export function ConfigLibrary({
             { value: 'contests', label: 'Contests', icon: FileCheck2, count: contests.data?.contests.length ?? '—' },
           ]}
         />
-        <label className="relative sm:w-80">
-          <Search className="pointer-events-none absolute left-3 top-3 size-4 text-muted-foreground" />
-          <Input
-            aria-label="搜索已有配置"
-            className="pl-9"
-            placeholder="搜索名称、模型或判题平台"
-            value={search}
-            onChange={event => onSearchChange(event.target.value)}
-          />
-        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="relative min-w-[200px] flex-1 sm:w-72 sm:flex-none">
+            <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" />
+            <Input
+              aria-label="搜索已有配置"
+              className="h-9 pl-9 pr-8 text-xs"
+              placeholder={activeTab === 'agents' ? '搜索名称、模型、厂商或档位' : '搜索赛事名称、ID 或判题平台'}
+              value={search}
+              onChange={event => onSearchChange(event.target.value)}
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => onSearchChange('')}
+                className="absolute right-2 top-2 inline-flex size-5 items-center justify-center rounded-[2px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </label>
+          <ViewModeToggle value={resolvedViewMode} onChange={handleViewModeChange} />
+          {resolvedViewMode === 'grouped' && visibleGroupKeys.length > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-9 px-2.5 text-xs"
+              onClick={toggleAllGroups}
+            >
+              {allVisibleCollapsed ? (
+                <>
+                  <ChevronsUpDown className="size-3.5" />
+                  <span>全部展开</span>
+                </>
+              ) : (
+                <>
+                  <ChevronsDownUp className="size-3.5" />
+                  <span>全部折叠</span>
+                </>
+              )}
+            </Button>
+          )}
+        </div>
       </div>
+
+      {/* Multi-dimensional filter chips bar */}
+      {activeTab === 'agents' && allAgents.length > 0 && (
+        <div
+          data-testid="agent-filter-bar"
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border-subtle bg-surface px-4 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">状态</span>
+            <FilterChip label="全部" active={activeAgentStatus === 'all'} count={allAgents.length} onClick={() => setAgentStatus('all')} />
+            <FilterChip label="可用" active={activeAgentStatus === 'ready'} count={agentReadyCount} onClick={() => setAgentStatus('ready')} />
+            <FilterChip label="异常或旧版" active={activeAgentStatus === 'attention'} count={agentAttentionCount} onClick={() => setAgentStatus('attention')} />
+
+            <span className="mx-1.5 hidden h-4 w-px bg-border-subtle sm:inline-block" aria-hidden="true" />
+            <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">速度</span>
+            {CANONICAL_SPEED_TIERS.map(tier => (
+              <FilterChip
+                key={tier}
+                label={tier}
+                mono
+                active={activeAgentSpeed === tier}
+                onClick={() => setAgentSpeed(activeAgentSpeed === tier ? 'all' : tier)}
+              />
+            ))}
+
+            {agentHarnesses.length > 0 && (
+              <>
+                <span className="mx-1.5 hidden h-4 w-px bg-border-subtle sm:inline-block" aria-hidden="true" />
+                <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Harness</span>
+                {agentHarnesses.map(h => (
+                  <FilterChip
+                    key={h}
+                    label={h}
+                    mono
+                    active={activeAgentHarness === h}
+                    onClick={() => setAgentHarness(activeAgentHarness === h ? 'all' : h)}
+                  />
+                ))}
+              </>
+            )}
+          </div>
+          {hasActiveAgentFilters && (
+            <div className="flex items-center gap-2.5 text-xs">
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {filteredAgents.length} / {allAgents.length}
+              </span>
+              <button type="button" onClick={resetAgentFilters} className="text-xs font-medium text-primary hover:underline">
+                清空筛选
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'contests' && allContests.length > 0 && (
+        <div
+          data-testid="contest-filter-bar"
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border-subtle bg-surface px-4 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">平台</span>
+            <FilterChip label="全部" active={activeContestPlatform === 'all'} count={allContests.length} onClick={() => setContestPlatform('all')} />
+            {contestPlatforms.map(platformKey => {
+              const count = contestPlatformCounts.get(platformKey) ?? 0;
+              return (
+                <FilterChip
+                  key={platformKey}
+                  label={formatPlatformLabel(platformKey)}
+                  active={activeContestPlatform === platformKey}
+                  count={count > 0 ? count : undefined}
+                  onClick={() => setContestPlatform(activeContestPlatform === platformKey ? 'all' : platformKey)}
+                />
+              );
+            })}
+
+            <span className="mx-1.5 hidden h-4 w-px bg-border-subtle sm:inline-block" aria-hidden="true" />
+            <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">计分</span>
+            {contestScoringOptions.map(mode => (
+              <FilterChip
+                key={mode}
+                label={formatScoringMode(mode)}
+                mono
+                active={activeContestScoring === mode}
+                onClick={() => setContestScoring(activeContestScoring === mode ? 'all' : mode)}
+              />
+            ))}
+
+            <span className="mx-1.5 hidden h-4 w-px bg-border-subtle sm:inline-block" aria-hidden="true" />
+            <span className="mr-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">状态</span>
+            <FilterChip label="全部" ariaLabel="状态全部" active={activeContestStatus === 'all'} onClick={() => setContestStatus('all')} />
+            <FilterChip label="可用" active={activeContestStatus === 'ready'} count={contestReadyCount} onClick={() => setContestStatus('ready')} />
+            <FilterChip label="异常" active={activeContestStatus === 'invalid'} count={contestInvalidCount} onClick={() => setContestStatus('invalid')} />
+          </div>
+          {hasActiveContestFilters && (
+            <div className="flex items-center gap-2.5 text-xs">
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {filteredContests.length} / {allContests.length}
+              </span>
+              <button type="button" onClick={resetContestFilters} className="text-xs font-medium text-primary hover:underline">
+                清空筛选
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <AnimatedPanel panelKey={activeTab} role="tabpanel" id={`config-library-panel-${activeTab}`} ariaLabelledBy={`config-library-tab-${activeTab}`}>
         {activeTab === 'agents' ? (
@@ -381,81 +969,99 @@ export function ConfigLibrary({
           ) : filteredAgents.length === 0 ? (
             <EmptyState
               icon={Bot}
-              title={normalizedQuery ? '没有匹配的 Agent 配置' : '尚未创建 Agent 配置'}
-              description={normalizedQuery ? '试试清空搜索词或切换其他模型关键字。' : '点击「新建 Agent」创建第一份评测配置。'}
-              action={!normalizedQuery && onCreateAgent ? <Button variant="secondary" onClick={onCreateAgent}><Plus className="size-4" />新建 Agent</Button> : undefined}
+              title={hasActiveAgentFilters ? '没有匹配的 Agent 配置' : '尚未创建 Agent 配置'}
+              description={hasActiveAgentFilters ? '试试清空搜索词或调整速度、Harness 与状态筛选条件。' : '点击「新建 Agent」创建第一份评测配置。'}
+              action={
+                hasActiveAgentFilters ? (
+                  <Button variant="secondary" onClick={resetAgentFilters}>清空筛选条件</Button>
+                ) : onCreateAgent ? (
+                  <Button variant="secondary" onClick={onCreateAgent}><Plus className="size-4" />新建 Agent</Button>
+                ) : undefined
+              }
             />
+          ) : resolvedViewMode === 'flat' ? (
+            <div className="divide-y divide-border-subtle">
+              {filteredAgents.map(agent => renderAgentRow(agent, false))}
+            </div>
           ) : (
-            <div className="divide-y">
-              {filteredAgents.map(agent => {
-                const hasDistinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
-                const isLegacyEnv = agent.provider_mode === 'legacy_env';
-                const formattedIssues = agent.issues.map(formatCatalogIssue);
+            <div className="divide-y divide-border" data-testid="agents-grouped-list">
+              {agentGroups.map(group => {
+                const collapsed = collapsedAgentGroups.has(group.key);
                 return (
-                  <div key={agent.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(200px,1.2fr)_minmax(180px,1fr)_136px_228px] lg:items-center">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onEditAgent(agent.path)}
-                          className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
-                        >
-                          {hasDistinctName ? agent.name : agent.id}
-                        </button>
-                        {!agent.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
+                  <section key={group.key} data-testid={`agent-group-${group.key}`}>
+                    <button
+                      type="button"
+                      aria-expanded={!collapsed}
+                      onClick={() => toggleAgentGroup(group.key)}
+                      className="flex w-full flex-wrap items-center justify-between gap-2 bg-surface-subtle/85 px-5 py-2.5 text-left transition-colors hover:bg-surface-selected/55"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <ChevronDown
+                          className={cn(
+                            'size-4 shrink-0 text-muted-foreground transition-transform duration-150',
+                            collapsed && '-rotate-90',
+                          )}
+                        />
+                        <span className="truncate font-mono text-xs font-semibold tracking-[-0.01em] text-foreground">
+                          {group.label}
+                        </span>
+                        {group.vendors.length === 1 && (
+                          <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+                            {group.vendors[0]}
+                          </span>
+                        )}
+                        <Badge className="bg-surface px-1.5 py-0.5 text-[10px] tabular-nums">
+                          {group.items.length} 个变体
+                        </Badge>
+                        {group.invalidCount > 0 && (
+                          <Badge className="border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[10px] text-danger tabular-nums">
+                            {group.invalidCount} 无效
+                          </Badge>
+                        )}
+                        {group.legacyCount > 0 && (
+                          <Badge className="bg-surface px-1.5 py-0.5 text-[10px] tabular-nums">
+                            {group.legacyCount} 旧版
+                          </Badge>
+                        )}
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                        {hasDistinctName ? `${agent.id} · ${agent.model}` : agent.model}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {group.efforts.length > 0 && (
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            {group.efforts.join(' · ')}
+                          </span>
+                        )}
+                        {group.speedTiers.map(tier => (
+                          <Badge key={tier} className="bg-surface px-1.5 py-0.5 text-[10px]">
+                            {tier}
+                          </Badge>
+                        ))}
                       </div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-xs text-foreground">
-                        {agent.harness}{agent.reasoning_effort ? ` · ${agent.reasoning_effort}` : ''} · {agent.speed_tier ?? 'standard'}
-                      </div>
-                      <div className="mt-1 truncate text-[11px] text-muted-foreground">
-                        {agent.vendor ?? '未标厂商'}{agent.provider ? ` · ${agent.provider}` : ''}
-                      </div>
-                    </div>
-                    <div className="flex flex-col items-start gap-1">
-                      {isLegacyEnv ? (
-                        <>
-                          <Badge>环境变量（旧版）</Badge>
-                          {agent.credential_ready === false && <span className="text-[11px] text-warning">环境变量未就绪</span>}
-                        </>
-                      ) : agent.provider_available ? (
-                        <Badge>Provider 就绪</Badge>
-                      ) : (
-                        <span className="text-xs text-warning">Provider 未就绪</span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1 lg:justify-end">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        aria-label={`将 ${agent.id} 加入批次`}
-                        disabled={!agent.valid}
-                        onClick={() => addToBatch('agent', agent.path)}
-                      >
-                        <Plus className="size-3.5" />加入批次
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`编辑 ${agent.id}`}
-                        loading={loadingPath === agent.path}
-                        onClick={() => onEditAgent(agent.path)}
-                      >
-                        <Pencil className="size-3.5" />编辑
-                      </Button>
-                      <AgentMoreMenu
-                        agent={agent}
-                        onVariants={() => setVariants(agent)}
-                        onClone={() => setCloning(agent)}
-                        onDelete={() => setDeleting({ kind: 'agent', path: agent.path, label: agent.name ?? agent.id })}
-                      />
-                    </div>
-                    {formattedIssues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{formattedIssues.join('；')}</p>}
-                  </div>
+                    </button>
+
+                    {reducedMotion ? (
+                      !collapsed && (
+                        <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                          {group.items.map(agent => renderAgentRow(agent, true))}
+                        </div>
+                      )
+                    ) : (
+                      <AnimatePresence initial={false}>
+                        {!collapsed && (
+                          <motion.div
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            transition={PANEL_TRANSITION}
+                            className="overflow-hidden border-t border-border-subtle bg-surface"
+                          >
+                            <div className="divide-y divide-border-subtle">
+                              {group.items.map(agent => renderAgentRow(agent, true))}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    )}
+                  </section>
                 );
               })}
             </div>
@@ -473,61 +1079,89 @@ export function ConfigLibrary({
           ) : filteredContests.length === 0 ? (
             <EmptyState
               icon={FileCheck2}
-              title={normalizedQuery ? '没有匹配的 Contest 配置' : '尚未创建 Contest 配置'}
-              description={normalizedQuery ? '试试清空搜索词或换个赛事关键字。' : '点击「新建 Contest」录入题面与判题方式。'}
-              action={!normalizedQuery && onCreateContest ? <Button variant="secondary" onClick={onCreateContest}><Plus className="size-4" />新建 Contest</Button> : undefined}
+              title={hasActiveContestFilters ? '没有匹配的 Contest 配置' : '尚未创建 Contest 配置'}
+              description={hasActiveContestFilters ? '试试清空搜索词或切换判题平台、计分与状态筛选。' : '点击「新建 Contest」录入题面与判题方式。'}
+              action={
+                hasActiveContestFilters ? (
+                  <Button variant="secondary" onClick={resetContestFilters}>清空筛选条件</Button>
+                ) : onCreateContest ? (
+                  <Button variant="secondary" onClick={onCreateContest}><Plus className="size-4" />新建 Contest</Button>
+                ) : undefined
+              }
             />
+          ) : resolvedViewMode === 'flat' ? (
+            <div className="divide-y divide-border-subtle">
+              {filteredContests.map(contest => renderContestRow(contest, false))}
+            </div>
           ) : (
-            <div className="divide-y">
-              {filteredContests.map(contest => (
-                <div key={contest.path} className="grid gap-3 px-5 py-4 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(220px,1.3fr)_minmax(180px,1fr)_100px_228px] lg:items-center">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onEditContest(contest.path)}
-                        className="truncate text-left text-sm font-semibold hover:text-primary hover:underline"
-                      >
-                        {contest.title}
-                      </button>
-                      {!contest.valid && <Badge className="border-danger/30 bg-danger/10 text-danger">配置无效</Badge>}
-                    </div>
-                    <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                      {contest.id} · 数据 v{contest.data_version}{contest.protocol_preset ? ` · ${contest.protocol_preset}` : ''}
-                    </div>
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    {judgeKindLabels[contest.judge_kind] ?? contest.judge_kind} · {contest.problem_count} 题 · {Math.round(contest.time_limit_ms / 60000)} 分钟
-                  </div>
-                  <div><Badge>{contest.scoring_mode ?? '默认计分'}</Badge></div>
-                  <div className="flex flex-wrap items-center gap-1 lg:justify-end">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      aria-label={`将 ${contest.id} 加入批次`}
-                      disabled={!contest.valid}
-                      onClick={() => addToBatch('contest', contest.path)}
+            <div className="divide-y divide-border" data-testid="contests-grouped-list">
+              {contestGroups.map(group => {
+                const collapsed = collapsedContestGroups.has(group.key);
+                return (
+                  <section key={group.key} data-testid={`contest-group-${group.key}`}>
+                    <button
+                      type="button"
+                      aria-expanded={!collapsed}
+                      onClick={() => toggleContestGroup(group.key)}
+                      className="flex w-full flex-wrap items-center justify-between gap-2 bg-surface-subtle/85 px-5 py-2.5 text-left transition-colors hover:bg-surface-selected/55"
                     >
-                      <Plus className="size-3.5" />加入批次
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`编辑 ${contest.id}`}
-                      loading={loadingPath === contest.path}
-                      onClick={() => onEditContest(contest.path)}
-                    >
-                      <Pencil className="size-3.5" />编辑
-                    </Button>
-                    <Tooltip content="删除">
-                      <Button variant="ghost" size="icon" aria-label={`删除 ${contest.id}`} onClick={() => setDeleting({ kind: 'contest', path: contest.path, label: contest.title })}>
-                        <Trash2 className="size-4" />
-                      </Button>
-                    </Tooltip>
-                  </div>
-                  {contest.issues.length > 0 && <p className="text-xs text-warning lg:col-span-4">{contest.issues.map(formatCatalogIssue).join('；')}</p>}
-                </div>
-              ))}
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <ChevronDown
+                          className={cn(
+                            'size-4 shrink-0 text-muted-foreground transition-transform duration-150',
+                            collapsed && '-rotate-90',
+                          )}
+                        />
+                        <span className="truncate text-xs font-semibold tracking-[-0.01em] text-foreground">
+                          {group.label}
+                        </span>
+                        <Badge className="bg-surface px-1.5 py-0.5 text-[10px] tabular-nums">
+                          {group.items.length} 场赛事
+                        </Badge>
+                        {group.invalidCount > 0 && (
+                          <Badge className="border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[10px] text-danger tabular-nums">
+                            {group.invalidCount} 无效
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {group.scoringBreakdown.map(item => (
+                          <Badge key={item.mode} className="bg-surface px-1.5 py-0.5 text-[10px] tabular-nums">
+                            {item.count} {item.label}
+                          </Badge>
+                        ))}
+                        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                          共 {group.totalProblems} 题
+                        </span>
+                      </div>
+                    </button>
+
+                    {reducedMotion ? (
+                      !collapsed && (
+                        <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                          {group.items.map(contest => renderContestRow(contest, true))}
+                        </div>
+                      )
+                    ) : (
+                      <AnimatePresence initial={false}>
+                        {!collapsed && (
+                          <motion.div
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            transition={PANEL_TRANSITION}
+                            className="overflow-hidden border-t border-border-subtle bg-surface"
+                          >
+                            <div className="divide-y divide-border-subtle">
+                              {group.items.map(contest => renderContestRow(contest, true))}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )
         )}
