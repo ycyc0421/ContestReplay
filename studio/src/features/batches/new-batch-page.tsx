@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, Info, List, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, List, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import type { CatalogAgent, CatalogContest } from '@studio-api';
@@ -23,9 +23,9 @@ import { Select, SelectItem } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Tooltip } from '@/components/ui/tooltip';
 import { AnimatedPanel, SPRING_INDICATOR } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
+import { ExecutionMatrix } from './execution-matrix';
 
 const stages = [['catalog', '选择配置'], ['matrix', '调整矩阵'], ['review', '核对启动']] as const;
 const draftKey = 'cr.batch.draft';
@@ -273,6 +273,16 @@ export function NewBatchPage() {
     queryFn: () => studioApi.matrix(agentPaths, contestPaths),
     enabled: composer.stage !== 'catalog' && agentPaths.length > 0 && contestPaths.length > 0,
   });
+  const coverage = useQuery({
+    queryKey: queryKeys.coverage,
+    queryFn: studioApi.coverage,
+    enabled: composer.stage === 'matrix',
+  });
+  const coverageStatus: 'loading' | 'ready' | 'error' = coverage.isError
+    ? 'error'
+    : coverage.isSuccess
+      ? 'ready'
+      : 'loading';
   const compatibility = useMemo(() => new Map(matrix.data?.cells.map(cell => [cellKey(cell.agent, cell.contest), cell])), [matrix.data]);
   const agents = agentsQuery.data?.agents ?? [];
   const contests = contestsQuery.data?.contests ?? [];
@@ -449,20 +459,6 @@ export function NewBatchPage() {
   };
   const ready = selectedCells.size > 0 && [...selectedCells].every(key => compatibility.get(key)?.compatible);
   const compatibleKeys = [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key);
-  const incompatibleReasons = useMemo(() => {
-    const reasons = new Set<string>();
-    for (const cell of compatibility.values()) {
-      if (!cell.compatible && cell.reason) {
-        const stripped = cell.reason.replace(/^Incompatible cell [^:]+:\s*/i, '').trim();
-        const localized = /built-in Responses supports PDF and local answers only/i.test(stripped)
-          ? 'builtin-responses 仅支持本地答案（local）赛题，不支持远端 OJ 提交'
-          : formatCatalogIssue(stripped);
-        reasons.add(localized);
-      }
-    }
-    return [...reasons];
-  }, [compatibility]);
-  const allSelected = compatibleKeys.length > 0 && compatibleKeys.every(key => selectedCells.has(key));
   const estimatedMs = composer.selectedCells.reduce((total, key) => total + (contests.find(contest => contest.path === parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats;
   const totalJobs = selectedCells.size * composer.repeats;
   const stageIndex = stages.findIndex(([id]) => id === composer.stage);
@@ -563,7 +559,7 @@ export function NewBatchPage() {
             <div>
               <div className="text-[11px] font-medium text-primary">执行矩阵</div>
               <h2 className="mt-0.5 text-sm font-semibold">{selectedAgents.size} 个 Agent × {selectedContests.size} 场 Contest</h2>
-              <p className="mt-1 text-[11px] text-muted-foreground">点击单元格精修；点击行/列标题批量切换。</p>
+              <p className="mt-1 text-[11px] text-muted-foreground">点按或按住拖动涂抹，点击行/列标题整批切换，支持方向键与空格导航。</p>
             </div>
             <div className="flex flex-wrap items-end gap-3">
               <Field label="全局重复次数" hint="Pass@k" className="w-40">
@@ -585,130 +581,51 @@ export function NewBatchPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/20 px-4 py-2.5 text-[11px] text-muted-foreground">
-            <div className="flex flex-wrap items-center gap-4">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border border-primary bg-primary text-primary-foreground"><Check className="size-2.5" /></span>
-                已选组合
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border bg-card"><Plus className="size-2.5" /></span>
-                可选组合
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-4 items-center justify-center rounded-[2px] border border-dashed text-muted-foreground/60"><X className="size-2.5" /></span>
-                不兼容组合（悬停或聚焦查看原因）
-              </span>
-            </div>
-            {incompatibleReasons.length > 0 && (
-              <div className="flex items-center gap-1.5 text-warning">
-                <Info className="size-3.5 shrink-0" />
-                <span>{incompatibleReasons.join('；')}</span>
-              </div>
-            )}
-          </div>
-
           <AnimatedPanel panelKey={composer.view} role="tabpanel" id={`batch-matrix-panel-${composer.view}`} ariaLabelledBy={`batch-matrix-view-tab-${composer.view}`}>
             {!selectedCells.size && !compatibleKeys.length && matrix.isLoading ? (
               <div className="p-12 text-center text-xs text-muted-foreground">正在校验矩阵兼容性…</div>
             ) : composer.view === 'matrix' ? (
-                  <div className="scrollbar-thin overflow-auto p-4 sm:p-6">
-                    <table className="mx-auto w-auto min-w-[560px] border-collapse text-left">
-                      <thead>
-                        <tr>
-                          <th className="sticky left-0 z-10 w-64 border-b bg-card px-3 py-3">
-                            <button className="text-xs font-medium text-muted-foreground hover:text-primary" onClick={() => dispatch({ type: 'SET_CELLS', keys: allSelected ? [] : compatibleKeys })}>
-                              {allSelected ? '清空全部' : '全选兼容组合'}
-                            </button>
-                          </th>
-                          {selectedContestEntries.map(contest => (
-                            <th key={contest.path} className="min-w-44 border-b px-3 py-3 text-center align-top">
-                              <button onClick={() => toggleColumn(contest.path)} title="切换整列" className="mx-auto block max-w-48 text-center hover:text-primary">
-                                <span className="block truncate text-xs font-medium">{contest.title}</span>
-                                <span className="mt-1.5 flex flex-wrap items-center justify-center gap-1">
-                                  <Badge className="px-1.5 py-0.5 text-[9px]">{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</Badge>
-                                  <span className="font-mono text-[10px] font-normal text-muted-foreground">{Math.round(contest.time_limit_ms / 60_000)}m · v{contest.data_version}</span>
-                                </span>
-                              </button>
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedAgentEntries.map(agent => (
-                          <tr key={agent.path}>
-                            <th className="sticky left-0 z-10 border-b bg-card px-3 py-3 align-middle">
-                              <button onClick={() => toggleRow(agent.path)} className="w-full text-left hover:text-primary" title="切换整行">
-                                <span className="block truncate text-xs font-medium">{agent.name ?? agent.id}</span>
-                                <span className="mt-1 block truncate font-mono text-[10px] font-normal text-muted-foreground">{agent.model}</span>
-                                <span className="mt-1.5 flex flex-wrap items-center gap-1">
-                                  <Badge className="px-1.5 py-0.5 text-[9px]">{agent.harness}</Badge>
-                                  {agent.reasoning_effort && <Badge className="px-1.5 py-0.5 text-[9px]">{agent.reasoning_effort}</Badge>}
-                                  <Badge className="px-1.5 py-0.5 text-[9px]">{agent.speed_tier ?? 'standard'}</Badge>
-                                </span>
-                              </button>
-                            </th>
-                            {selectedContestEntries.map(contest => {
-                              const key = cellKey(agent.path, contest.path);
-                              const state = compatibility.get(key);
-                              const selected = selectedCells.has(key);
-                              const incompatible = state?.compatible === false;
-                              const disabled = matrix.isLoading || incompatible;
-                              const cellButton = (
-                                <button
-                                  type="button"
-                                  disabled={disabled}
-                                  onClick={() => { if (!disabled) dispatch({ type: 'TOGGLE_CELL', agent: agent.path, contest: contest.path }); }}
-                                  title={state?.reason ?? (selected ? '取消任务' : '选择任务')}
-                                  aria-label={`${agent.id} × ${contest.title}`}
-                                  aria-pressed={selected}
-                                  className={cn(
-                                    'inline-flex size-9 items-center justify-center rounded-[2px] border transition-[background-color,border-color,transform] active:scale-95',
-                                    selected ? 'border-primary bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:border-primary/50 hover:bg-muted',
-                                    disabled && 'cursor-not-allowed border-dashed opacity-40',
-                                  )}
-                                >
-                                  {incompatible ? <X className="size-4" /> : selected ? <Check className="size-4" /> : <Plus className="size-3.5" />}
-                                </button>
-                              );
-                              return (
-                                <td key={contest.path} className="border-b p-3 text-center">
-                                  {incompatible && state?.reason ? (
-                                    <Tooltip content={state.reason}>
-                                      <span tabIndex={0} className="inline-flex rounded-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-                                        {cellButton}
-                                      </span>
-                                    </Tooltip>
-                                  ) : cellButton}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="divide-y">
-                    {composer.selectedCells.map((key, index) => {
-                      const [agentPath, contestPath] = parseCell(key);
-                      const agent = agents.find(item => item.path === agentPath);
-                      const contest = contests.find(item => item.path === contestPath);
-                      return (
-                        <div key={key} className="flex items-center gap-3 px-4 py-3">
-                          <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
-                            <div className="mt-1 font-mono text-[10px] text-muted-foreground">
-                              {agent?.model} · {agent?.harness} · {judgeKindLabels[contest?.judge_kind ?? ''] ?? contest?.judge_kind} · v{contest?.data_version}
-                            </div>
-                          </div>
-                          <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
+              <ExecutionMatrix
+                agents={selectedAgentEntries}
+                contests={selectedContestEntries}
+                selectedCells={selectedCells}
+                compatibility={compatibility}
+                coverageCells={coverage.data?.cells}
+                coverageStatus={coverageStatus}
+                repeats={composer.repeats}
+                isLoading={matrix.isLoading}
+                onToggleCell={(agent, contest) => dispatch({ type: 'TOGGLE_CELL', agent, contest })}
+                onSetCellValue={(agent, contest, selected) => dispatch({ type: 'SET_CELL_VALUE', agent, contest, selected })}
+                onToggleRow={toggleRow}
+                onToggleColumn={toggleColumn}
+                onSelectAllCompatible={keys => dispatch({ type: 'SET_CELLS', keys })}
+                onSelectUncovered={uncoveredKeys => dispatch({ type: 'SELECT_UNCOVERED', uncoveredKeys })}
+                onInvertCompatible={keys => dispatch({ type: 'INVERT_COMPATIBLE', compatibleKeys: keys })}
+                onClearAll={() => dispatch({ type: 'SET_CELLS', keys: [] })}
+              />
+            ) : composer.selectedCells.length === 0 ? (
+              <div className="p-12 text-center text-xs text-muted-foreground">尚未选择任何任务组合，可切回矩阵视图勾选。</div>
+            ) : (
+              <div className="divide-y">
+                {composer.selectedCells.map((key, index) => {
+                  const [agentPath, contestPath] = parseCell(key);
+                  const agent = agents.find(item => item.path === agentPath);
+                  const contest = contests.find(item => item.path === contestPath);
+                  return (
+                    <div key={key} className="flex items-center gap-3 px-4 py-3">
+                      <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
+                        <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                          {agent?.model} · {agent?.harness} · {judgeKindLabels[contest?.judge_kind ?? ''] ?? contest?.judge_kind} · v{contest?.data_version}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      </div>
+                      <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </AnimatedPanel>
           {matrix.isError && <p className="border-t p-4 text-xs text-danger">{(matrix.error as Error).message}</p>}
         </Card>

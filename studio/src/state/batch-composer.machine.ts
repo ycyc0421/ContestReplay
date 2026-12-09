@@ -80,7 +80,10 @@ export type BatchComposerEvent =
   | { type: 'SELECT_AGENTS'; paths: string[] }
   | { type: 'SELECT_CONTESTS'; paths: string[] }
   | { type: 'TOGGLE_CELL'; agent: string; contest: string }
+  | { type: 'SET_CELL_VALUE'; agent: string; contest: string; selected: boolean }
   | { type: 'TOGGLE_CELL_GROUP'; keys: string[] }
+  | { type: 'INVERT_COMPATIBLE'; compatibleKeys: string[] }
+  | { type: 'SELECT_UNCOVERED'; uncoveredKeys: string[] }
   | { type: 'SET_CELLS'; keys: string[] }
   | { type: 'RECONCILE_AGENTS'; validPaths: Set<string> }
   | { type: 'RECONCILE_CONTESTS'; validPaths: Set<string> }
@@ -218,10 +221,22 @@ export function batchComposerReducer(
       };
     }
 
+    case 'SET_CELL_VALUE': {
+      const key = cellKey(event.agent, event.contest);
+      const exists = state.selectedCells.includes(key);
+      if (exists === event.selected) return state;
+      const base = invalidateSelection(state);
+      return {
+        ...base,
+        selectedCells: event.selected ? [...base.selectedCells, key] : base.selectedCells.filter(k => k !== key),
+      };
+    }
+
     case 'TOGGLE_CELL_GROUP': {
+      if (event.keys.length === 0) return state;
       const base = invalidateSelection(state);
       const current = new Set(base.selectedCells);
-      const allSelected = event.keys.length > 0 && event.keys.every(k => current.has(k));
+      const allSelected = event.keys.every(k => current.has(k));
       for (const k of event.keys) {
         if (allSelected) current.delete(k);
         else current.add(k);
@@ -229,9 +244,30 @@ export function batchComposerReducer(
       return { ...base, selectedCells: [...current] };
     }
 
-    case 'SET_CELLS': {
+    case 'INVERT_COMPATIBLE': {
+      if (event.compatibleKeys.length === 0) return state;
+      const current = new Set(state.selectedCells);
+      const next = [...new Set(event.compatibleKeys)].filter(k => !current.has(k));
       const base = invalidateSelection(state);
-      return { ...base, selectedCells: [...new Set(event.keys)] };
+      return { ...base, selectedCells: next };
+    }
+
+    case 'SELECT_UNCOVERED': {
+      const next = [...new Set(event.uncoveredKeys)];
+      if (next.length === state.selectedCells.length && next.every(k => state.selectedCells.includes(k))) {
+        return state;
+      }
+      const base = invalidateSelection(state);
+      return { ...base, selectedCells: next };
+    }
+
+    case 'SET_CELLS': {
+      const next = [...new Set(event.keys)];
+      if (next.length === state.selectedCells.length && next.every(k => state.selectedCells.includes(k))) {
+        return state;
+      }
+      const base = invalidateSelection(state);
+      return { ...base, selectedCells: next };
     }
 
     case 'RECONCILE_AGENTS': {
