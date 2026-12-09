@@ -82,4 +82,109 @@ describe('GhostRace', () => {
     expect(screen.queryByText('Agent A solved A at 12s')).not.toBeInTheDocument();
     expect(screen.getByText('0 / 1')).toBeInTheDocument();
   });
+
+  it('assigns distinct 6-color palette tokens and dash patterns to concurrent agents with hover dimming', () => {
+    const ids = [
+      { run: '11111111-1111-4111-8111-111111111111', id: 'gpt-53', name: 'GPT-5.3' },
+      { run: '22222222-2222-4222-8222-222222222222', id: 'claude-4', name: 'Claude 4' },
+      { run: '33333333-3333-4333-8333-333333333333', id: 'gemini-3', name: 'Gemini 3' },
+      { run: '44444444-4444-4444-8444-444444444444', id: 'deepseek-r', name: 'DeepSeek R' },
+    ];
+    const multiRace: GhostRaceContract = {
+      ...race,
+      participants: ids.map((item, idx) => ({
+        run_id: item.run,
+        agent_id: item.id,
+        agent_name: item.name,
+        status: 'completed',
+        time_limit_ms: 120_000,
+        duration_ms: 120_000,
+        final_score: 4 - idx,
+        final_solved_count: 4 - idx,
+        final_penalty: idx * 15,
+        submissions: [],
+      })),
+      samples: [
+        {
+          at_elapsed_ms: 0,
+          scoring_mode: 'icpc',
+          standings: ids.map((item, idx) => ({
+            rank: idx + 1,
+            status: 'completed',
+            provisional: false,
+            unranked: false,
+            run_id: item.run,
+            agent_id: item.id,
+            agent_name: item.name,
+            score: 0,
+            max_score: 4,
+            solved_count: 0,
+            penalty: 0,
+            penalty_ms: 0,
+            last_ac_ms: 0,
+            submissions_used: 0,
+            finished: false,
+            problems: [{ id: 'A', status: 'unattempted', attempts: 0, wrong_attempts: 0, score: 0, max_points: 1 }],
+          })),
+        },
+        {
+          at_elapsed_ms: 120_000,
+          scoring_mode: 'icpc',
+          standings: ids.map((item, idx) => ({
+            rank: idx + 1,
+            status: 'completed',
+            provisional: false,
+            unranked: false,
+            run_id: item.run,
+            agent_id: item.id,
+            agent_name: item.name,
+            score: 4 - idx,
+            max_score: 4,
+            solved_count: 4 - idx,
+            penalty: idx * 15,
+            penalty_ms: 60_000,
+            last_ac_ms: 60_000,
+            submissions_used: 4,
+            finished: true,
+            problems: [{ id: 'A', status: 'accepted', attempts: 1, wrong_attempts: 0, score: 1, max_points: 1, first_ac_ms: 12_000 }],
+          })),
+        },
+      ],
+    };
+
+    render(<GhostRace race={multiRace} />);
+
+    // Verify each of the 4 concurrent agents gets its distinct semantic series token and secondary dash cue.
+    const expectedTokens = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
+    const dashes = new Set<string>();
+    ids.forEach((item, idx) => {
+      const curve = screen.getByTestId(`ghost-curve-${item.id}`);
+      const legend = screen.getByTestId(`ghost-legend-${item.id}`);
+      const standing = screen.getByTestId(`ghost-standing-${item.id}`);
+      expect(curve).toHaveAttribute('stroke', expectedTokens[idx]);
+      expect(legend).toHaveAttribute('data-series-token', expectedTokens[idx]);
+      expect(standing).toHaveAttribute('data-series-token', expectedTokens[idx]);
+      dashes.add(curve.getAttribute('stroke-dasharray') ?? 'solid');
+    });
+    expect(dashes.size).toBe(4);
+
+    // Hovering a legend item highlights its curve and gently dims non-hovered curves.
+    const claudeLegend = screen.getByTestId('ghost-legend-claude-4');
+    fireEvent.mouseEnter(claudeLegend);
+    expect(screen.getByTestId('ghost-curve-claude-4')).toHaveAttribute('data-highlighted', 'true');
+    expect(screen.getByTestId('ghost-curve-claude-4')).toHaveAttribute('data-dimmed', 'false');
+    expect(screen.getByTestId('ghost-curve-gpt-53')).toHaveAttribute('data-dimmed', 'true');
+    expect(screen.getByTestId('ghost-curve-gemini-3')).toHaveAttribute('data-dimmed', 'true');
+
+    fireEvent.mouseLeave(claudeLegend);
+    expect(screen.getByTestId('ghost-curve-gpt-53')).toHaveAttribute('data-dimmed', 'false');
+
+    // Clicking pins highlight; clicking again unpins.
+    fireEvent.click(claudeLegend);
+    expect(claudeLegend).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('ghost-curve-deepseek-r')).toHaveAttribute('data-dimmed', 'true');
+    fireEvent.click(claudeLegend);
+    expect(claudeLegend).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByTestId('ghost-curve-deepseek-r')).toHaveAttribute('data-dimmed', 'false');
+  });
 });
