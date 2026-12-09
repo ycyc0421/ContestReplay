@@ -1,0 +1,216 @@
+import { useCallback, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate, useSearch } from '@tanstack/react-router';
+import { AlertTriangle, ArrowLeft, Copy } from 'lucide-react';
+import { studioApi } from '@/lib/api';
+import { invalidateConfigGraph, queryKeys } from '@/state/query-keys';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { EmptyState } from '@/components/empty-state';
+import { ContestForm, type ContestSummary } from './contest-form';
+
+export type ContestEditorSearch = {
+  path?: string;
+  id?: string;
+  cloneFrom?: string;
+  returnTab?: 'agents' | 'contests';
+  returnQ?: string;
+};
+
+export function ContestEditorPage({ mode }: { mode: 'new' | 'edit' }) {
+  const search = useSearch({ strict: false }) as ContestEditorSearch;
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const [headerActionsEl, setHeaderActionsEl] = useState<HTMLDivElement | null>(null);
+  const [summary, setSummary] = useState<ContestSummary>();
+
+  const searchId = search.id != null ? String(search.id) : undefined;
+  const returnQ = search.returnQ != null ? String(search.returnQ) : undefined;
+
+  const catalogQuery = useQuery({
+    queryKey: queryKeys.catalogContests,
+    queryFn: studioApi.catalogContests,
+    enabled: mode === 'edit' && !search.path && Boolean(searchId),
+  });
+
+  const resolvedEditPath = mode === 'edit'
+    ? search.path || catalogQuery.data?.contests.find(item => item.id === searchId)?.path
+    : undefined;
+
+  const editItemQuery = useQuery({
+    queryKey: queryKeys.contestItem(resolvedEditPath ?? ''),
+    queryFn: () => studioApi.contestItem(resolvedEditPath!),
+    enabled: mode === 'edit' && Boolean(resolvedEditPath),
+    refetchOnMount: 'always',
+  });
+
+  const cloneItemQuery = useQuery({
+    queryKey: queryKeys.contestItem(search.cloneFrom ?? ''),
+    queryFn: () => studioApi.contestItem(search.cloneFrom!),
+    enabled: mode === 'new' && Boolean(search.cloneFrom),
+    refetchOnMount: 'always',
+  });
+
+  const backToLibrary = useCallback(() => {
+    void navigate({
+      to: '/configs',
+      search: {
+        tab: search.returnTab ?? 'contests',
+        ...(returnQ ? { q: returnQ } : {}),
+      },
+    });
+  }, [navigate, search.returnTab, returnQ]);
+
+  const handleSaved = useCallback(
+    async (intent: 'save' | 'batch' = 'save') => {
+      await invalidateConfigGraph(client);
+      if (intent === 'save') {
+        backToLibrary();
+      }
+    },
+    [client, backToLibrary],
+  );
+
+  const isLoading =
+    (mode === 'edit' && ((!search.path && Boolean(searchId) && catalogQuery.isPending) || (Boolean(resolvedEditPath) && editItemQuery.isPending))) ||
+    (mode === 'new' && Boolean(search.cloneFrom) && cloneItemQuery.isPending);
+
+  const missingEditTarget =
+    mode === 'edit' &&
+    !search.path &&
+    (!searchId || (!catalogQuery.isPending && !resolvedEditPath));
+
+  const loadError =
+    mode === 'edit'
+      ? (editItemQuery.error as Error | null) ?? (catalogQuery.error as Error | null)
+      : (cloneItemQuery.error as Error | null);
+
+  const headerEyebrow = mode === 'edit'
+    ? '04 · 配置库 / 编辑 CONTEST'
+    : search.cloneFrom
+      ? '04 · 配置库 / 克隆 CONTEST'
+      : '04 · 配置库 / 新建 CONTEST';
+
+  const fallbackTitle = mode === 'edit'
+    ? ((editItemQuery.data?.document as { title?: string } | undefined)?.title ??
+      editItemQuery.data?.contest_id ??
+      resolvedEditPath ??
+      search.id ??
+      '编辑 Contest')
+    : search.cloneFrom
+      ? '克隆 Contest'
+      : '新建 Contest';
+
+  const displayTitle = summary?.title || fallbackTitle;
+  const displayId = summary?.id || editItemQuery.data?.contest_id || '';
+
+  return (
+    <div className="space-y-6">
+      {/* Sticky full-width editor header bar */}
+      <header className="sticky top-15 z-10 -mx-4 -mt-7 border-b bg-background/95 px-4 py-3.5 backdrop-blur-sm sm:-mx-7 sm:-mt-9 sm:px-7 lg:-mx-9 lg:px-9">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-center gap-3">
+            <Button type="button" variant="ghost" size="sm" onClick={backToLibrary} className="shrink-0">
+              <ArrowLeft className="size-4" />返回配置库
+            </Button>
+            <span className="hidden h-6 w-px bg-border sm:block" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+                {headerEyebrow}
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                <h1 className="truncate text-lg font-semibold tracking-[-0.025em] text-foreground sm:text-xl">
+                  {displayTitle}
+                </h1>
+                {displayId && (
+                  <Badge className="font-mono text-[10px]">{displayId}</Badge>
+                )}
+                {summary?.judgeLabel && (
+                  <Badge>{summary.judgeLabel}</Badge>
+                )}
+                {summary && summary.scoringMode !== 'auto' && (
+                  <Badge className="font-mono uppercase">{summary.scoringMode}</Badge>
+                )}
+                {mode === 'new' && search.cloneFrom && (
+                  <Badge className="inline-flex items-center gap-1">
+                    <Copy className="size-3" />克隆副本
+                  </Badge>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div ref={setHeaderActionsEl} className="flex shrink-0 flex-wrap items-center gap-2" />
+        </div>
+      </header>
+
+      {isLoading ? (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <div className="space-y-6 lg:col-span-6">
+            <div className="skeleton h-72 rounded-card border bg-muted/30" />
+            <div className="skeleton h-80 rounded-card border bg-muted/30" />
+          </div>
+          <div className="space-y-6 lg:col-span-6">
+            <div className="skeleton h-64 rounded-card border bg-muted/30" />
+            <div className="skeleton h-80 rounded-card border bg-muted/30" />
+          </div>
+        </div>
+      ) : missingEditTarget ? (
+        <EmptyState
+          icon={AlertTriangle}
+          title="未找到目标 Contest"
+          description={search.id ? `工作区中不存在 ID 为「${search.id}」的 Contest 配置。` : '缺少 Contest 路径或 ID 参数，无法加载编辑器。'}
+          action={<Button variant="secondary" onClick={backToLibrary}>返回配置库</Button>}
+        />
+      ) : loadError ? (
+        <EmptyState
+          icon={AlertTriangle}
+          title="无法读取 Contest 配置"
+          description={loadError.message}
+          action={
+            <div className="flex gap-2">
+              <Button variant="ghost" onClick={backToLibrary}>返回配置库</Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  if (mode === 'edit') void editItemQuery.refetch();
+                  else void cloneItemQuery.refetch();
+                }}
+              >
+                重试
+              </Button>
+            </div>
+          }
+        />
+      ) : mode === 'edit' ? (
+        editItemQuery.data ? (
+          <ContestForm
+            key={`edit-${editItemQuery.data.path}`}
+            initial={editItemQuery.data}
+            headerActionsContainer={headerActionsEl}
+            onCancel={backToLibrary}
+            onSaved={handleSaved}
+            onSummaryChange={setSummary}
+          />
+        ) : null
+      ) : (
+        <ContestForm
+          key={search.cloneFrom ? `clone-${search.cloneFrom}` : 'new-contest'}
+          cloneSource={search.cloneFrom ? cloneItemQuery.data : undefined}
+          headerActionsContainer={headerActionsEl}
+          onCancel={backToLibrary}
+          onSaved={handleSaved}
+          onSummaryChange={setSummary}
+        />
+      )}
+    </div>
+  );
+}
+
+export function ContestNewPage() {
+  return <ContestEditorPage mode="new" />;
+}
+
+export function ContestEditPage() {
+  return <ContestEditorPage mode="edit" />;
+}

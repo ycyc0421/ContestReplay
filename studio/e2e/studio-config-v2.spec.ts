@@ -251,8 +251,8 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await page.goto('/configs');
   await page.getByRole('tab', { name: /Contests/ }).click();
   await page.getByRole('button', { name: '编辑 cf-partial', exact: true }).click();
-  // Edit mode unlocks all 4 steps: jump directly to 判题配置 in 1 click
-  await page.getByRole('button', { name: /判题配置/ }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
+  // Full-width two-column workspace: judge settings and problem table are immediately visible without step pagination
   await page.getByRole('button', { name: '拉取赛事信息' }).click();
   await expect(page.getByText(/未自动映射的本地题号/)).toBeVisible();
   // Saved weight A=1 does NOT match upstream C=500 -> 待核对满分 notice shown (points_known=false)
@@ -265,6 +265,7 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await expect(page.getByLabel('远程题目 1 远端题号')).toHaveValue('C');
   await expect(page.getByLabel('远程题目 2 题号')).toHaveValue('B');
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs(\?|$)/);
   expect(savedCf.document.problems).toEqual([{ id: 'A', max_points: 1, remote_id: 'C' }, { id: 'B', max_points: 1000 }]);
   expect(savedCf.document.judge.handle).toBe('cf_bot');
   expect(savedCf.document.judge.auth).toBeUndefined();
@@ -279,11 +280,10 @@ test('merges partial remote preview mappings, carries points_known=false for inc
     language_presets: [{ id: 'cpp17', label: 'C++17', remote_id: '54' }],
   } }));
   await page.getByRole('button', { name: '新建 Contest', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/new/);
   await page.getByLabel('Contest ID').fill('cf-new');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('tab', { name: '引用本机路径' }).click();
   await page.getByLabel('题面 PDF').fill('contests/cf-new/problems.pdf');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('combobox', { name: '判题后端' }).click();
   await page.getByRole('option', { name: 'Codeforces', exact: true }).click();
   await page.getByLabel('Codeforces 赛事 ID').fill('2000');
@@ -307,8 +307,8 @@ test('merges partial remote preview mappings, carries points_known=false for inc
   await page.getByLabel('Base URL').fill('https://mirror.codeforces.com');
   await page.getByLabel(/我已手工核对并确认全部题目满分/).check();
   await expect(page.getByText('题目满分已核对', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '仅保存', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs(\?|$)/);
   expect(createdCf.file).toBeUndefined();
   expect(createdCf.document.problems).toEqual([{ id: 'A', max_points: 1 }]);
   expect(createdCf.document.judge.auth).toEqual({ mode: 'env', handle: 'cf_bot' });
@@ -353,11 +353,10 @@ test('preserves sub-minute time limit, PDF digest and local judge binding on met
   await page.goto('/configs');
   await page.getByRole('tab', { name: /Contests/ }).click();
   await page.getByRole('button', { name: '编辑 contest-demo', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
   await page.getByLabel('赛事标题').fill('Contest Demo Renamed');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
-  await page.getByRole('button', { name: '继续', exact: true }).click();
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs(\?|$)/);
   expect(updated.document.title).toBe('Contest Demo Renamed');
   expect(updated.document.rules.time_limit_ms).toBe(90_000);
   expect(updated.document.materials.entrypoint.sha256).toBe(digest);
@@ -365,18 +364,17 @@ test('preserves sub-minute time limit, PDF digest and local judge binding on met
 
   // Create QOJ Contest with explicit problems and string language IDs
   await page.getByRole('button', { name: '新建 Contest', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/new/);
   await page.getByLabel('Contest ID').fill('qoj-1');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('tab', { name: '引用本机路径' }).click();
   await page.getByLabel('题面 PDF').fill('contests/qoj-1/problems.pdf');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('combobox', { name: '判题后端' }).click();
   await page.getByRole('option', { name: 'QOJ', exact: true }).click();
   await page.getByLabel('远程题目 1 题号').fill('A');
   await page.getByLabel('远程题目 1 远端题号').fill('1001');
   await page.getByLabel('远程题目 1 分值').fill('100');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '仅保存', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs(\?|$)/);
   expect(createdQoj.document.problems).toEqual([{ id: 'A', max_points: 100, remote_id: '1001' }]);
   expect(createdQoj.document.judge.kind).toBe('qoj');
   expect(createdQoj.document.judge.languages).toEqual({ cpp17: 'C++17' });
@@ -397,14 +395,13 @@ test('updates Contest data and local judge atomically', async ({ page }) => {
   await page.goto('/configs');
   await page.getByRole('tab', { name: /Contests/ }).click();
   await page.getByRole('button', { name: '编辑 contest-demo', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
   await expect(page.getByLabel('Contest ID')).toBeDisabled();
   await page.getByLabel('数据版本').fill('2');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await expect(page.getByLabel('题面 PDF')).toHaveValue('contests/contest-demo/problems.pdf');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByLabel('题目 1 可接受答案').fill('99');
-  await page.getByRole('button', { name: '继续', exact: true }).click();
   await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs(\?|$)/);
   expect(updated.path).toBe(baseContest.path);
   expect(updated.document.data_version).toBe(2);
   expect(updated.document.judge.problems[0].accepted_answers).toEqual(['99']);
@@ -581,5 +578,66 @@ test('Studio V3 layout invariants: all 5 routes render cleanly without overflow 
   await ojTab.focus();
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('tab', { name: '事件推送', selected: true })).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('Wave 3 full-width Contest editor preserves sidebar active state, filter-aware back nav, deep-link redirects, clone flow, and responsive balance', async ({ page }) => {
+  await mockShell(page);
+  const cfContest = { id: 'cf-2050', path: 'contests/cf-2050/contest.json', title: 'Codeforces 2050', data_version: 1, judge_kind: 'codeforces', problem_count: 2, time_limit_ms: 7_200_000, valid: true, issues: [] };
+  const cfDoc = {
+    kind: 'contestreplay.dev/contest', schema_version: 2, contest_id: 'cf-2050', data_version: 1, title: 'Codeforces 2050', source: { name: 'Codeforces' },
+    materials: { entrypoint: { kind: 'pdf', path: 'contests/cf-2050/problems.pdf', redistribution: 'restricted' }, attachments: [{ name: 'samples.zip', path: 'contests/cf-2050/samples.zip', redistribution: 'restricted' }] },
+    problems: [{ id: 'A', max_points: 500, remote_id: 'A' }, { id: 'B', max_points: 1000, remote_id: 'B' }],
+    rules: { time_limit_ms: 7_200_000, max_submissions: 100, scoring_mode: 'cf' },
+    judge: { kind: 'codeforces', contest_id: 2050, auth: { mode: 'env', handle: 'cf_bot' }, languages: { cpp17: '54' }, points_known: true },
+  };
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents: [baseAgent] } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests: [cfContest] } }));
+  await page.route('**/api/contests/item?*', route => route.fulfill({ json: { path: cfContest.path, document: cfDoc, valid: true, issues: [], contest_id: 'cf-2050', contest_revision: digest, judge_kind: 'codeforces', auth: { mode: 'env', handle: 'cf_bot' }, points_known: true } }));
+
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  // Filter on /configs?tab=contests, open full-width edit page, verify sidebar 04 配置库 stays active, then return with filter intact
+  await page.goto('/configs?tab=contests&q=2050');
+  await expect(page.getByLabel('搜索已有配置')).toHaveValue('2050');
+  await page.getByRole('button', { name: '编辑 cf-2050', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
+  await expect(page.getByRole('link', { name: /配置库/ })).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByLabel('Contest ID')).toHaveValue('cf-2050');
+  await expect(page.getByText('samples.zip', { exact: true })).toBeVisible();
+
+  // Verify two columns render side-by-side at 1440px and without overflow at 1100px
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const leftBox = await page.locator('section').first().boundingBox();
+  const rightBox = await page.locator('#contest-section-problems').boundingBox();
+  expect(leftBox && rightBox && rightBox.x > leftBox.x + 200).toBe(true);
+  const overflow1440 = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow1440).toBeLessThanOrEqual(1);
+
+  await page.setViewportSize({ width: 1100, height: 800 });
+  const overflow1100 = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow1100).toBeLessThanOrEqual(1);
+
+  // Return to config library preserves tab=contests and q=2050
+  await page.getByRole('button', { name: '返回配置库' }).click();
+  await expect(page).toHaveURL(/\/configs\?.*tab=contests/);
+  await expect(page.getByLabel('搜索已有配置')).toHaveValue('2050');
+
+  // Deep-link backward-compatibility redirects
+  await page.goto('/configs?tab=contests&action=new');
+  await expect(page).toHaveURL(/\/configs\/contests\/new/);
+  await expect(page.getByRole('link', { name: /配置库/ })).toHaveAttribute('aria-current', 'page');
+
+  await page.goto(`/configs?tab=contests&edit=${encodeURIComponent(cfContest.path)}`);
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
+  await expect(page.getByLabel('Contest ID')).toHaveValue('cf-2050');
+
+  // Clone route pre-populates editable copy
+  await page.goto(`/configs/contests/new?cloneFrom=${encodeURIComponent(cfContest.path)}`);
+  await expect(page.getByLabel('Contest ID')).toHaveValue('cf-2050-copy');
+  await expect(page.getByLabel('Contest ID')).toBeEnabled();
+  await expect(page.getByText('克隆副本')).toBeVisible();
+
   expect(errors).toEqual([]);
 });
