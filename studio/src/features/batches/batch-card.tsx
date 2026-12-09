@@ -80,22 +80,22 @@ export function BatchCard({ batch, busy, defaultOpen = false }: { batch: BatchSu
   const overall = computeBatchOverallStatus(batch.jobs);
 
   const jobRows = (
-    <div className="border-t">
-      <div className="hidden grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] gap-4 bg-muted/40 px-5 py-2.5 text-xs font-medium text-muted-foreground md:grid">
+    <div className="border-t border-border-subtle">
+      <div className="hidden grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] gap-4 bg-surface-subtle px-5 py-2.5 text-xs font-medium text-muted-foreground md:grid">
         <span>Agent / 修订</span><span>Contest</span><span>状态</span><span>详情</span><span />
       </div>
-      <div className="divide-y">
+      <div className="divide-y divide-border-subtle bg-surface">
         {batch.jobs.map((job, index) => {
           const title = job.contest_title?.trim() || job.contest_id;
           const showContestIdSub = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
           return (
-            <div key={job.run_id ?? `${job.agent_revision}-${job.contest_id}-${index}`} className="grid gap-3 px-4 py-4 sm:px-5 md:grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] md:items-center md:gap-4">
+            <div key={job.run_id ?? `${job.agent_revision}-${job.contest_id}-${index}`} className="grid gap-3 px-4 py-4 transition-colors hover:bg-surface-subtle/60 sm:px-5 md:grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] md:items-center md:gap-4">
               <div className="min-w-0">
                 <div className="truncate text-sm font-medium">{job.agent_name ?? job.agent_id}</div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <Badge>{job.agent_revision.slice(0, 8)}</Badge>
-                  {job.speed_tier && <Badge>{job.speed_tier}</Badge>}
-                  {job.repeat_total && job.repeat_total > 1 && <Badge>{job.repeat_index}/{job.repeat_total}</Badge>}
+                  <Badge className="border-transparent bg-surface-subtle">{job.agent_revision.slice(0, 8)}</Badge>
+                  {job.speed_tier && <Badge className="border-transparent bg-surface-subtle">{job.speed_tier}</Badge>}
+                  {job.repeat_total && job.repeat_total > 1 && <Badge className="border-transparent bg-surface-subtle">{job.repeat_index}/{job.repeat_total}</Badge>}
                   <span className="truncate text-[11px] text-muted-foreground">{job.harness}</span>
                 </div>
               </div>
@@ -126,15 +126,15 @@ export function BatchCard({ batch, busy, defaultOpen = false }: { batch: BatchSu
     </div>
   );
 
-  return <Card className={cn('overflow-hidden transition-[border-color,box-shadow] hover:border-muted-foreground/25', active && 'border-l-2 border-l-primary')}>
+  return <Card className={cn('overflow-hidden bg-surface transition-[border-color,box-shadow] hover:border-muted-foreground/30', active && 'border-l-2 border-l-live')}>
     <div className="flex items-stretch">
-      <button className="flex min-w-0 flex-1 items-center gap-3 px-4 py-4 text-left sm:gap-5 sm:px-5" onClick={() => setOpen(v => !v)} aria-expanded={open}>
+      <button className="flex min-w-0 flex-1 items-center gap-3 px-4 py-4 text-left transition-colors hover:bg-surface-subtle/50 sm:gap-5 sm:px-5" onClick={() => setOpen(v => !v)} aria-expanded={open}>
         <ChevronDown className={cn('size-4 text-muted-foreground transition-transform duration-150', open && 'rotate-180')} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-mono text-sm font-semibold tracking-tight">{shortId(batch.id)}</span>
             <StatusBadge status={overall} />
-            {batch.concurrency && batch.concurrency > 1 && <Badge>{batch.concurrency} 路并行</Badge>}
+            {batch.concurrency && batch.concurrency > 1 && <Badge className="border-transparent bg-surface-subtle">{batch.concurrency} 路并行</Badge>}
           </div>
           <div className="mt-2 flex items-center gap-3">
             <div className="hidden w-28 sm:block">
@@ -150,7 +150,7 @@ export function BatchCard({ batch, busy, defaultOpen = false }: { batch: BatchSu
           <div className="mt-1 text-[10px] text-muted-foreground">已完赛</div>
         </div>
       </button>
-      <div className="flex shrink-0 items-center gap-0.5 border-l px-2 sm:px-3">
+      <div className="flex shrink-0 items-center gap-0.5 border-l border-border-subtle px-2 sm:px-3">
         {queued && !busy && <Tooltip content="继续未启动任务"><Button size="icon" variant="ghost" aria-label="继续未启动任务" loading={resume.isPending} onClick={() => resume.mutate()}><Play className="size-4" /></Button></Tooltip>}
         {(queued || active) && <Tooltip content="停止整个批次"><Button size="icon" variant="ghost" aria-label="停止整个批次" onClick={() => setConfirmStop(true)}><CircleStop className="size-4" /></Button></Tooltip>}
         {completed > 0 && <Tooltip content="导出已完赛结果"><a className="rounded-[2px] p-2.5 text-muted-foreground transition hover:bg-muted hover:text-primary" href={`/api/batches/${encodeURIComponent(batch.id)}/results`} download aria-label="导出已完赛结果"><Download className="size-4" /></a></Tooltip>}

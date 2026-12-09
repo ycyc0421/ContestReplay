@@ -5,6 +5,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Toaster } from 'sonner';
 import { cn } from '@/lib/utils';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { LiveRunCapsule } from '@/components/live-run-capsule';
 import { PANEL_TRANSITION, SPRING_INDICATOR } from '@/design-system/motion';
 
 const navGroups = [
@@ -74,24 +75,31 @@ export function AppShell() {
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[236px] flex-col border-r bg-sidebar px-4 py-5 lg:flex">
       <div className="px-2"><Brand /></div>
       <div className="mt-9"><NavItems id="desktop" /></div>
-      <div className="mt-auto overflow-hidden rounded-[3px] border bg-card p-3.5">
+      <div className="mt-auto overflow-hidden rounded-[3px] border border-border-subtle bg-surface-subtle p-3.5">
         <div className="flex items-center gap-2 text-xs font-medium"><ShieldCheck className="size-4 text-primary" />仅在本机运行</div>
         <p className="mt-2 text-[11px] leading-5 text-muted-foreground">配置、日志与凭据仅存储在本地工作区，不上传公共服务。</p>
       </div>
       <div className="mt-4 flex items-center justify-between px-2 font-mono text-[10px] text-muted-foreground"><span>CR · v0.3</span><span className="flex items-center gap-1.5"><i className="size-1.5 rounded-full bg-primary" />LOCAL</span></div>
     </aside>
     <div className="lg:pl-[236px]">
-      <header className="sticky top-0 z-20 flex h-15 items-center justify-between border-b bg-background/90 px-4 backdrop-blur-md sm:px-7 lg:px-9">
+      <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b bg-background/92 px-4 backdrop-blur-md sm:px-7 lg:px-9">
         <div className="lg:hidden"><Brand /></div>
         <div className="hidden items-center gap-2 text-xs text-muted-foreground lg:flex"><span className="size-1.5 rounded-full bg-primary" /><span>本机工作区在线</span><span className="text-border">/</span><span className="font-mono text-[11px]">127.0.0.1</span></div>
-        <div className="flex items-center gap-1"><ThemeToggle /><button className="rounded-[3px] p-2 text-muted-foreground transition hover:bg-muted lg:hidden" onClick={() => setMobileOpen(v => !v)} aria-label={mobileOpen ? '关闭导航' : '打开导航'}>{mobileOpen ? <X className="size-5" /> : <Menu className="size-5" />}</button></div>
+        <div className="flex min-w-0 items-center gap-2">
+          <LiveRunCapsule />
+          <span className="hidden h-4 w-px bg-border-subtle sm:block" aria-hidden="true" />
+          <div className="flex items-center gap-1">
+            <ThemeToggle />
+            <button className="rounded-[3px] p-2 text-muted-foreground transition hover:bg-muted lg:hidden" onClick={() => setMobileOpen(v => !v)} aria-label={mobileOpen ? '关闭导航' : '打开导航'}>{mobileOpen ? <X className="size-5" /> : <Menu className="size-5" />}</button>
+          </div>
+        </div>
       </header>
       {reduced ? (
         mobileOpen ? <div className="border-b bg-sidebar lg:hidden"><div className="p-3"><NavItems id="mobile" onNavigate={() => setMobileOpen(false)} /></div></div> : null
       ) : (
         <AnimatePresence initial={false}>{mobileOpen && <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={PANEL_TRANSITION} className="overflow-hidden border-b bg-sidebar lg:hidden"><div className="p-3"><NavItems id="mobile" onNavigate={() => setMobileOpen(false)} /></div></motion.div>}</AnimatePresence>
       )}
-      <main className="workspace-grid mx-auto min-h-[calc(100vh-3.75rem)] w-full max-w-[1500px] px-4 py-7 sm:px-7 sm:py-9 lg:px-9">
+      <main className="workspace-grid mx-auto min-h-[calc(100vh-3rem)] w-full max-w-[1500px] px-4 py-7 sm:px-7 sm:py-9 lg:px-9">
         <motion.div key={pathname} initial={reduced ? { opacity: 1 } : { opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={reduced ? { duration: 0 } : PANEL_TRANSITION}><Outlet /></motion.div>
       </main>
     </div>

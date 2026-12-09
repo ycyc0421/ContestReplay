@@ -10,13 +10,26 @@
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-accent: var(--accent);
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-danger: var(--danger);
+  --color-live: var(--live);
   --color-sidebar: var(--sidebar);
+  --color-surface-canvas: var(--surface-canvas);
+  --color-surface: var(--surface);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-surface-selected: var(--surface-selected);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
+  --color-series-4: var(--series-4);
+  --color-series-5: var(--series-5);
+  --color-series-6: var(--series-6);
   --font-sans: "Inter Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: "JetBrains Mono Variable", "SFMono-Regular", Consolas, monospace;
   --radius-card: 0.25rem;
@@ -43,13 +56,30 @@
   --muted: #e9e9e6;
   --muted-foreground: #70716f;
   --border: #d9dad6;
+  --border-subtle: #e7e7e3;
   --primary: #292b2f;
   --primary-foreground: #f8f8f6;
   --accent: #e8e8e5;
   --success: #292b2f;
   --warning: #a46d1b;
   --danger: #bd4545;
+  --live: #1d7a4c;
   --sidebar: #f8f8f6;
+
+  /* 4-level Charcoal Archive surface hierarchy */
+  --surface-canvas: #f3f3f1;
+  --surface: #fdfdfc;
+  --surface-subtle: #f5f5f2;
+  --surface-selected: #ebeae6;
+  --ink-secondary: #525457;
+
+  /* 6-color restrained low-saturation Data Visualization Palette (WCAG AA on #fdfdfc) */
+  --series-1: #26292e; /* slate-ink */
+  --series-2: #1e6b6b; /* deep-teal */
+  --series-3: #a86a1f; /* warm-ochre */
+  --series-4: #3c5b8c; /* muted-cobalt */
+  --series-5: #a44b3f; /* terracotta-clay */
+  --series-6: #556b3c; /* sage-olive */
 }
 
 .dark {
@@ -61,13 +91,30 @@
   --muted: #27282a;
   --muted-foreground: #9c9d99;
   --border: #343537;
+  --border-subtle: #27282b;
   --primary: #e5e5e0;
   --primary-foreground: #202123;
   --accent: #2a2b2d;
   --success: #e5e5e0;
   --warning: #d5a85f;
   --danger: #df8080;
+  --live: #3ea874;
   --sidebar: #161718;
+
+  /* 4-level Charcoal Archive surface hierarchy (dark terminal) */
+  --surface-canvas: #121314;
+  --surface: #1a1b1d;
+  --surface-subtle: #212225;
+  --surface-selected: #2a2c30;
+  --ink-secondary: #b8b9b5;
+
+  /* 6-color restrained low-saturation Data Visualization Palette (WCAG AA on #1a1b1d) */
+  --series-1: #e2e3df; /* slate-chalk */
+  --series-2: #5fb3b0; /* deep-teal */
+  --series-3: #d8a354; /* warm-ochre */
+  --series-4: #7fa4db; /* muted-cobalt */
+  --series-5: #d47f72; /* terracotta-clay */
+  --series-6: #94b072; /* sage-olive */
 }
 
 * { border-color: var(--border); }
@@ -79,7 +126,7 @@ button { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 ::selection { background: color-mix(in srgb, var(--primary) 22%, transparent); }
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-body, .bg-card, .bg-sidebar, .bg-background { transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease; }
+body, .bg-card, .bg-sidebar, .bg-background, .bg-surface, .bg-surface-subtle, .bg-surface-selected { transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease; }
 
 .workspace-grid {
   background-image: radial-gradient(color-mix(in srgb, var(--foreground) 5%, transparent) .65px, transparent .65px);
@@ -118,8 +165,10 @@ body, .bg-card, .bg-sidebar, .bg-background { transition: background-color 180ms
 @keyframes select-out { from { opacity: 1; transform: translateY(0) scale(1); } to { opacity: 0; transform: translateY(-3px) scale(.98); } }
 @keyframes tooltip-out { from { opacity: 1; } to { opacity: 0; } }
 @keyframes pulse-soft { 50% { opacity: .35; transform: scale(.85); } }
+@keyframes live-ring { 0% { opacity: .55; transform: scale(1); } 75%, 100% { opacity: 0; transform: scale(2.1); } }
 @keyframes shimmer { 100% { transform: translateX(100%); } }
 .animate-pulse-soft { animation: pulse-soft 1.8s ease-in-out infinite; }
+.animate-live-ring { animation: live-ring 2s cubic-bezier(0, 0, 0.2, 1) infinite; }
 .skeleton { position: relative; overflow: hidden; }
 .skeleton::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--foreground) 5%, transparent), transparent); animation: shimmer 1.8s infinite; }
 
