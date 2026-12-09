@@ -249,8 +249,9 @@ export function ExecutionMatrix({
 
   const totalJobs = selectedCells.size * repeats;
   const overallRatio = compatibleKeys.length > 0 ? Math.round((selectedCompatibleCount / compatibleKeys.length) * 100) : 0;
-  // Equal-width patchbay columns: keep 2–4 contests crisp & unclipped even at 1100px while scrolling smoothly for 5+ contests
-  const tableMinWidthPx = 208 + contests.length * 142;
+  // Bounded equal-width columns: prevents oversized stretched slabs on 2–4 contests while fitting 4 contests cleanly at 1100px and scrolling smoothly on 5+
+  const tableMaxWidthPx = 256 + contests.length * 180;
+  const tableMinWidthPx = 212 + contests.length * 146;
 
   const focusCell = useCallback((row: number, col: number) => {
     const clampedRow = Math.max(0, Math.min(agents.length - 1, row));
@@ -355,7 +356,7 @@ export function ExecutionMatrix({
   return (
     <div className="flex flex-col">
       {/* Quick-Select Presets Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b bg-muted/20 px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b bg-muted/20 px-4 py-2">
         <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="矩阵快捷选择">
           <button
             type="button"
@@ -426,7 +427,7 @@ export function ExecutionMatrix({
       {/* Patchbay Grid */}
       <div
         className={cn(
-          'scrollbar-thin relative max-h-[580px] overflow-auto bg-card',
+          'scrollbar-thin relative max-h-[540px] overflow-auto bg-background/35',
           isDragging && 'select-none cursor-crosshair',
         )}
         onPointerLeave={() => setHoveredCoord(null)}
@@ -434,11 +435,11 @@ export function ExecutionMatrix({
         <table
           role="grid"
           aria-label="批次执行矩阵"
-          className="w-full table-fixed border-collapse text-left"
-          style={{ minWidth: `${tableMinWidthPx}px` }}
+          className="table-fixed border-collapse bg-card text-left"
+          style={{ width: `min(100%, ${tableMaxWidthPx}px)`, minWidth: `${tableMinWidthPx}px` }}
         >
           <colgroup>
-            <col className="w-[208px] xl:w-[236px]" />
+            <col className="w-[212px] xl:w-[256px]" />
             {contests.map(contest => (
               <col key={contest.path} />
             ))}
@@ -453,12 +454,12 @@ export function ExecutionMatrix({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">矩阵覆盖</span>
                   {repeats > 1 && (
-                    <span className="rounded-[2px] border border-border/80 bg-muted px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-foreground">
+                    <span className="rounded-[2px] border border-border/80 bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums text-foreground">
                       ×{repeats}
                     </span>
                   )}
                 </div>
-                <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                <div className="mt-1 flex items-baseline justify-between gap-2">
                   <span className="font-mono text-xs font-semibold tabular-nums text-foreground">
                     已选 {selectedCompatibleCount} / {compatibleKeys.length} 兼容
                   </span>
@@ -466,9 +467,9 @@ export function ExecutionMatrix({
                     {overallRatio}%
                   </span>
                 </div>
-                <div className="mt-2 h-1 w-full overflow-hidden bg-border/75">
+                <div className="mt-1.5 h-[2px] w-full overflow-hidden bg-border/65">
                   <div
-                    className={cn('h-full bg-primary', !reducedMotion && 'transition-[width] duration-200 ease-out')}
+                    className={cn('h-full bg-primary/70', !reducedMotion && 'transition-[width] duration-200 ease-out')}
                     style={{ width: `${overallRatio}%` }}
                   />
                 </div>
@@ -491,9 +492,9 @@ export function ExecutionMatrix({
                     data-col-header={colIndex}
                     data-crosshair={isActiveCol ? 'true' : undefined}
                     className={cn(
-                      'sticky top-0 z-20 border-b border-r border-border/75 bg-card p-0 align-top last:border-r-0',
+                      'sticky top-0 z-20 border-b border-r border-border/75 bg-card p-0 align-top',
                       !reducedMotion && 'transition-colors duration-150',
-                      isActiveCol && 'bg-accent/80',
+                      isActiveCol && 'bg-primary/[0.04] dark:bg-white/[0.045]',
                     )}
                   >
                     <button
@@ -502,16 +503,16 @@ export function ExecutionMatrix({
                       onClick={() => onToggleColumn(contest.path)}
                       onPointerEnter={() => setHoveredCoord(prev => (prev ? { ...prev, col: colIndex } : null))}
                       title={`切换整列：${contest.title}（已选 ${colSelected}/${colKeys.length}）`}
-                      className="relative flex h-full w-full flex-col justify-between gap-2 px-2.5 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-60 xl:px-3"
+                      className="relative flex h-full w-full flex-col justify-between gap-1.5 px-2.5 py-2.5 text-left transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-60 xl:px-3"
                     >
                       {isActiveCol && (
-                        <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-primary" />
+                        <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-primary/80" />
                       )}
                       <div className="min-w-0">
-                        <span className="block truncate text-xs font-semibold text-foreground" title={contest.title}>
+                        <span className="block truncate text-xs font-medium text-foreground" title={contest.title}>
                           {contest.title}
                         </span>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        <div className="mt-1 flex items-center gap-1.5">
                           <Badge className="px-1.5 py-0 text-[9.5px] leading-4">
                             {judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}
                           </Badge>
@@ -521,9 +522,9 @@ export function ExecutionMatrix({
                         </div>
                       </div>
                       <div className="flex items-center gap-2 pt-0.5">
-                        <div className="h-1 flex-1 overflow-hidden bg-border/75">
+                        <div className="h-[2px] flex-1 overflow-hidden bg-border/65">
                           <div
-                            className={cn('h-full bg-primary', !reducedMotion && 'transition-[width] duration-200 ease-out')}
+                            className={cn('h-full bg-primary/70', !reducedMotion && 'transition-[width] duration-200 ease-out')}
                             style={{ width: `${colRatio}%` }}
                           />
                         </div>
@@ -556,6 +557,14 @@ export function ExecutionMatrix({
               ) * repeats;
               const isActiveRow = activeCoord?.row === rowIndex;
               const agentDisplay = agent.name?.trim() || agent.id;
+              const agentMeta = [
+                agent.model,
+                agent.harness,
+                agent.reasoning_effort,
+                agent.speed_tier && agent.speed_tier !== 'standard' ? agent.speed_tier : undefined,
+              ]
+                .filter(Boolean)
+                .join(' · ');
 
               return (
                 <tr key={agent.path}>
@@ -567,7 +576,7 @@ export function ExecutionMatrix({
                     className={cn(
                       'sticky left-0 z-20 border-b border-r border-border bg-card p-0 align-middle shadow-[1px_0_0_0_var(--border)]',
                       !reducedMotion && 'transition-colors duration-150',
-                      isActiveRow && 'bg-accent/80',
+                      isActiveRow && 'bg-primary/[0.04] dark:bg-white/[0.045]',
                     )}
                   >
                     <button
@@ -575,44 +584,30 @@ export function ExecutionMatrix({
                       disabled={isLoading || rowKeys.length === 0}
                       onClick={() => onToggleRow(agent.path)}
                       title={`切换整行：${agentDisplay}（已选 ${rowSelected}/${rowKeys.length}）`}
-                      className="relative flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-60"
+                      className="relative flex w-full flex-col gap-1 px-3.5 py-2 text-left transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       {isActiveRow && (
-                        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 w-[2px] bg-primary" />
+                        <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 w-[2px] bg-primary/80" />
                       )}
                       <div className="flex items-baseline justify-between gap-2">
-                        <span className="truncate text-xs font-semibold text-foreground" title={agentDisplay}>
+                        <span className="truncate text-xs font-medium text-foreground" title={agentDisplay}>
                           {agentDisplay}
                         </span>
-                        <span
-                          className={cn(
-                            'shrink-0 font-mono text-[10px] tabular-nums',
-                            rowSelected > 0 ? 'font-medium text-foreground' : 'text-muted-foreground',
-                          )}
-                        >
-                          {rowSelected}/{rowKeys.length}
-                        </span>
-                      </div>
-                      <span className="block truncate font-mono text-[10px] font-normal text-muted-foreground" title={agent.model}>
-                        {agent.model}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Badge className="px-1.5 py-0 text-[9px] leading-4">{agent.harness}</Badge>
-                        {agent.reasoning_effort && (
-                          <Badge className="px-1.5 py-0 text-[9px] leading-4">{agent.reasoning_effort}</Badge>
-                        )}
-                        <Badge className="px-1.5 py-0 text-[9px] leading-4">{agent.speed_tier ?? 'standard'}</Badge>
-                      </div>
-                      <div className="flex items-center gap-2 pt-0.5">
-                        <div className="h-1 flex-1 overflow-hidden bg-border/75">
-                          <div
-                            className={cn('h-full bg-primary', !reducedMotion && 'transition-[width] duration-200 ease-out')}
-                            style={{ width: `${rowRatio}%` }}
-                          />
-                        </div>
                         <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
-                          {rowEstimatedMs > 0 ? formatHoursSummary(rowEstimatedMs) : '0m'}
+                          <span className={cn(rowSelected > 0 && 'font-medium text-foreground')}>
+                            {rowSelected}/{rowKeys.length}
+                          </span>
+                          {rowEstimatedMs > 0 && ` · ${formatHoursSummary(rowEstimatedMs)}`}
                         </span>
+                      </div>
+                      <span className="block truncate font-mono text-[10px] font-normal text-muted-foreground" title={agentMeta}>
+                        {agentMeta}
+                      </span>
+                      <div className="mt-0.5 h-[2px] w-full overflow-hidden bg-border/60">
+                        <div
+                          className={cn('h-full bg-primary/70', !reducedMotion && 'transition-[width] duration-200 ease-out')}
+                          style={{ width: `${rowRatio}%` }}
+                        />
                       </div>
                     </button>
                   </th>
@@ -647,10 +642,10 @@ export function ExecutionMatrix({
                         key={contest.path}
                         data-crosshair-rail={isCrosshairRow || isCrosshairCol ? 'true' : undefined}
                         className={cn(
-                          'border-b border-r border-border/65 p-1.5 align-middle last:border-r-0',
+                          'border-b border-r border-border/65 p-1.5 align-middle',
                           !reducedMotion && 'transition-colors duration-150',
-                          (isCrosshairRow || isCrosshairCol) && !isIntersection && 'bg-primary/[0.06] dark:bg-primary/[0.085]',
-                          isIntersection && 'bg-primary/[0.11] dark:bg-primary/[0.15]',
+                          (isCrosshairRow || isCrosshairCol) && !isIntersection && 'bg-primary/[0.03] dark:bg-white/[0.035]',
+                          isIntersection && 'bg-primary/[0.055] dark:bg-white/[0.06]',
                         )}
                       >
                         <button
@@ -675,74 +670,81 @@ export function ExecutionMatrix({
                           onBlur={() => setFocusedCoord(prev => (prev?.row === rowIndex && prev?.col === colIndex ? null : prev))}
                           onKeyDown={event => handleCellKeyDown(event, rowIndex, colIndex)}
                           className={cn(
-                            'group/tile relative flex min-h-[62px] w-full flex-col justify-between rounded-[3px] border px-2.5 py-2 text-left outline-none',
+                            'group/tile relative flex h-9 w-full items-center gap-1.5 rounded-[3px] px-2 text-left outline-none',
                             'focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card',
                             !reducedMotion && 'transition-[transform,background-color,border-color,color,box-shadow] duration-150 ease-out',
-                            !disabled && !reducedMotion && 'active:scale-[0.96]',
-                            isIntersection && !disabled && 'ring-2 ring-primary/60 ring-offset-1 ring-offset-card',
-                            isIntersection && !disabled && !reducedMotion && '-translate-y-[0.5px]',
+                            !disabled && !reducedMotion && 'active:scale-[0.97]',
                             incompatible
-                              ? 'matrix-hatch cursor-not-allowed border-border/55 text-muted-foreground/60'
+                              ? 'matrix-hatch cursor-not-allowed border-0 text-muted-foreground/50'
                               : selected
-                                ? 'border-primary bg-primary text-primary-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:shadow-none'
-                                : 'border-border/80 bg-muted/35 text-muted-foreground hover:border-foreground/35 hover:bg-muted/70 hover:text-foreground',
+                                ? cn(
+                                    'border border-primary/55 bg-primary/[0.065] text-foreground shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--primary)_24%,transparent)]',
+                                    'dark:border-white/30 dark:bg-white/[0.08] dark:shadow-none',
+                                    isIntersection && 'border-primary/85 dark:border-white/55',
+                                  )
+                                : cn(
+                                    'border border-dashed border-border/75 bg-transparent text-muted-foreground/70 hover:border-solid hover:border-foreground/30 hover:bg-muted/45 hover:text-foreground',
+                                    isIntersection && 'border-solid border-foreground/40 bg-muted/40 text-foreground',
+                                  ),
                           )}
                         >
-                          <div className="flex items-center justify-between gap-1.5">
-                            {incompatible ? (
-                              <Ban className="size-3.5 opacity-55" aria-hidden="true" />
-                            ) : selected ? (
-                              <Check className="size-4" strokeWidth={2.5} aria-hidden="true" />
-                            ) : (
-                              <Plus className="size-3.5 opacity-45 transition-opacity group-hover/tile:opacity-100" aria-hidden="true" />
-                            )}
-
-                            {!incompatible && hasCompleted && (
-                              <span
-                                aria-hidden="true"
-                                className={cn(
-                                  'size-[7px] shrink-0 rounded-[1px]',
-                                  selected
-                                    ? 'bg-[#e5a93b] ring-1 ring-primary-foreground/30 dark:bg-[#a46d1b]'
-                                    : 'bg-warning ring-1 ring-warning/25',
-                                )}
-                              />
-                            )}
-                          </div>
-
-                          <div className="flex items-end justify-between gap-1.5 pt-2">
-                            {incompatible ? (
-                              <span className="font-mono text-[10px] leading-none opacity-70">不兼容</span>
-                            ) : (
-                              <>
+                          {incompatible ? (
+                            <>
+                              <Ban className="size-3 shrink-0 opacity-40" aria-hidden="true" />
+                              <span className="font-mono text-[10px] leading-none opacity-55">不兼容</span>
+                            </>
+                          ) : (
+                            <>
+                              {selected ? (
                                 <span
-                                  className={cn(
-                                    'font-mono text-[11px] leading-none tabular-nums',
-                                    selected ? 'text-primary-foreground/85' : 'text-muted-foreground/80 group-hover/tile:text-foreground/85',
-                                  )}
+                                  aria-hidden="true"
+                                  className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-[2px] bg-primary text-primary-foreground"
                                 >
-                                  {durationLabel}
+                                  <Check className="size-3" strokeWidth={2.75} />
                                 </span>
-                                <div className="flex items-center gap-1">
-                                  {hasCompleted && (
+                              ) : (
+                                <span
+                                  aria-hidden="true"
+                                  className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-[2px] text-muted-foreground/45 transition-colors group-hover/tile:text-foreground/75"
+                                >
+                                  <Plus className="size-3" />
+                                </span>
+                              )}
+
+                              <span
+                                className={cn(
+                                  'font-mono text-[11px] leading-none tabular-nums',
+                                  selected ? 'font-medium text-foreground/85' : 'text-muted-foreground/70 group-hover/tile:text-foreground/85',
+                                )}
+                              >
+                                {durationLabel}
+                              </span>
+
+                              <div className="ml-auto flex shrink-0 items-center gap-1">
+                                {hasCompleted && (
+                                  <span className="inline-flex items-center gap-1">
+                                    <span
+                                      aria-hidden="true"
+                                      className="size-[6px] shrink-0 rounded-[1px] bg-warning"
+                                    />
                                     <span
                                       className={cn(
                                         'font-mono text-[10px] leading-none whitespace-nowrap',
-                                        selected ? 'text-primary-foreground/75' : 'text-muted-foreground/75',
+                                        selected ? 'text-foreground/70' : 'text-muted-foreground/75',
                                       )}
                                     >
                                       {selected ? '重跑' : '已跑'}
                                     </span>
-                                  )}
-                                  {selected && repeats > 1 && (
-                                    <span className="rounded-[2px] bg-primary-foreground/18 px-1 py-0.5 font-mono text-[10px] leading-none font-medium tabular-nums text-primary-foreground">
-                                      ×{repeats}
-                                    </span>
-                                  )}
-                                </div>
-                              </>
-                            )}
-                          </div>
+                                  </span>
+                                )}
+                                {selected && repeats > 1 && (
+                                  <span className="rounded-[2px] border border-primary/20 bg-primary/[0.08] px-1 py-0.5 font-mono text-[10px] leading-none font-medium tabular-nums text-foreground/85 dark:border-white/15 dark:bg-white/[0.09] dark:text-foreground/90">
+                                    ×{repeats}
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          )}
                         </button>
                       </td>
                     );
@@ -758,7 +760,7 @@ export function ExecutionMatrix({
       <div
         data-testid="matrix-inspection-strip"
         aria-live="polite"
-        className="flex min-h-[42px] flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t bg-muted/20 px-4 py-2.5 text-xs"
+        className="flex min-h-[40px] flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t bg-muted/20 px-4 py-2 text-xs"
       >
         {activeAgent && activeContest ? (
           <>
@@ -794,25 +796,25 @@ export function ExecutionMatrix({
           <>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-primary bg-primary text-primary-foreground">
-                  <Check className="size-2.5" strokeWidth={2.5} />
+                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-primary/55 bg-primary/[0.08] text-foreground dark:border-white/35 dark:bg-white/[0.09]">
+                  <Check className="size-2.5" strokeWidth={2.75} />
                 </span>
                 已选组合
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-border/90 bg-muted/50 text-muted-foreground">
+                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-dashed border-border/80 bg-transparent text-muted-foreground/70">
                   <Plus className="size-2.5" />
                 </span>
                 可选空槽
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-border/80 bg-card">
+                <span className="inline-flex size-3.5 items-center justify-center rounded-[2px] border border-border/75 bg-card">
                   <span className="size-[6px] rounded-[1px] bg-warning" />
                 </span>
                 已有历史成绩
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="matrix-hatch inline-flex size-3.5 rounded-[2px] border border-border/70" />
+                <span className="matrix-hatch inline-flex size-3.5 rounded-[2px] border border-border/50" />
                 不兼容
               </span>
             </div>
