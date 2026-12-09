@@ -297,3 +297,119 @@ test('creates, edits, rotates and deletes Providers without echoing secrets', as
   await page.getByRole('button', { name: '删除 Provider', exact: true }).click();
   await expect(page.getByText('尚未登记模型 API 接入')).toBeVisible();
 });
+
+test('hands off sparse coverage gaps to Step 2 Matrix and supports in-place Agent/Contest pickers', async ({ page }) => {
+  const agents = [
+    { id: 'codex-high', name: 'Codex High', path: 'agents/codex-high.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'high', speed_tier: 'fast', provider: 'demo', provider_available: true, valid: true, issues: [] },
+    { id: 'claude-sonnet', name: 'Claude Sonnet 4.5', path: 'agents/claude-sonnet.toml', model: 'claude-sonnet-4-5', vendor: 'anthropic', harness: 'codex', speed_tier: 'standard', provider: 'demo', provider_available: true, valid: true, issues: [] },
+    { id: 'gemini-pro', name: 'Gemini 2.5 Pro', path: 'agents/gemini-pro.toml', model: 'gemini-2.5-pro', vendor: 'google', harness: 'codex', speed_tier: 'standard', provider: 'demo', provider_available: true, valid: true, issues: [] },
+  ];
+  const contests = [
+    { id: 'local-sim', path: 'contests/local-sim.json', title: 'Local Sim', data_version: 1, judge_kind: 'local', problem_count: 3, time_limit_ms: 1_800_000, protocol_preset: 'short', valid: true, issues: [] },
+    { id: 'cf-2050', path: 'contests/cf-2050.json', title: 'CF 2050', data_version: 1, judge_kind: 'codeforces', problem_count: 6, time_limit_ms: 7_200_000, protocol_preset: 'cf-2h', valid: true, issues: [] },
+    { id: 'qoj-final', path: 'contests/qoj-final.json', title: 'QOJ Final', data_version: 1, judge_kind: 'qoj', problem_count: 10, time_limit_ms: 18_000_000, protocol_preset: 'icpc-5h', valid: true, issues: [] },
+  ];
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests } }));
+  await page.route('**/api/results/ranked**', route => route.fulfill({ json: { groups: [], omitted_runs: [] } }));
+  await page.route('**/api/coverage', route => route.fulfill({
+    json: {
+      cells: [
+        {
+          agent_id: 'codex-high', agent_name: 'Codex High', agent_revision: 'a'.repeat(64),
+          contest_id: 'local-sim', contest_title: 'Local Sim', data_version: 1, protocol_preset: 'short',
+          completed_count: 1, void_count: 0, latest_status: 'completed',
+          latest_run_id: '11111111-1111-4111-8111-111111111111', solved_count: 3, total_problems: 3,
+        },
+        {
+          agent_id: 'codex-high', agent_name: 'Codex High', agent_revision: 'a'.repeat(64),
+          contest_id: 'cf-2050', contest_title: 'CF 2050', data_version: 1, protocol_preset: 'cf-2h',
+          completed_count: 0, void_count: 1, latest_status: 'void',
+          latest_run_id: '22222222-2222-4222-8222-222222222222',
+        },
+        {
+          agent_id: 'claude-sonnet', agent_name: 'Claude Sonnet 4.5', agent_revision: 'b'.repeat(64),
+          contest_id: 'cf-2050', contest_title: 'CF 2050', data_version: 1, protocol_preset: 'cf-2h',
+          completed_count: 1, void_count: 0, latest_status: 'completed',
+          latest_run_id: '33333333-3333-4333-8333-333333333333', solved_count: 4, total_problems: 6,
+        },
+      ],
+    },
+  }));
+  await page.route('**/api/matrix', route => {
+    const body = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        cells: body.agents.flatMap((agent: string) =>
+          body.contests.map((contest: string) => ({ agent, contest, compatible: true })),
+        ),
+      },
+    });
+  });
+  let planned: any;
+  await page.route('**/api/plan', route => {
+    planned = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        token,
+        jobs: planned.cells.map((cell: any) => ({
+          agent_id: cell.agent.split('/').at(-1).replace('.toml', ''),
+          agent_revision: 'a'.repeat(64),
+          contest_id: cell.contest.split('/').at(-1).replace('.json', ''),
+          data_version: 1,
+        })),
+      },
+    });
+  });
+
+  await page.goto('/results?tab=coverage');
+  await expect(page.getByText('执行覆盖档案')).toBeVisible();
+
+  // Select 1 void row (codex-high × CF 2050) + 1 uncovered gap row (claude-sonnet × Local Sim)
+  await page.getByRole('button', { name: /含作废/ }).click();
+  await page.getByRole('checkbox', { name: '选择补跑 Codex High × CF 2050' }).click();
+  await page.getByRole('button', { name: /未跑缺口/ }).click();
+  await page.getByRole('checkbox', { name: '选择补跑 Claude Sonnet 4.5 × Local Sim' }).click();
+
+  const rerunCta = page.getByRole('button', { name: /带入新建批次补跑/ });
+  await expect(rerunCta).toContainText('(2)');
+  await rerunCta.click();
+
+  // Lands directly in Step 2 Matrix with dismissible banner and ONLY 2 exact sparse cells selected
+  await expect(page).toHaveURL(/\/batches\/new$/);
+  await expect(page.getByTestId('rerun-handoff-banner')).toContainText('已从覆盖率带入 2 个补跑组合');
+  await expect(page.getByRole('button', { name: 'codex-high × CF 2050' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'claude-sonnet × Local Sim' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'codex-high × Local Sim' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: 'claude-sonnet × CF 2050' })).toHaveAttribute('aria-pressed', 'false');
+
+  // Dismiss rerun banner
+  await page.getByRole('button', { name: '关闭补跑提示' }).click();
+  await expect(page.getByTestId('rerun-handoff-banner')).toHaveCount(0);
+
+  // In-place Step 2 add Agent via popover picker (keeps existing sparse cells untouched!)
+  await page.getByRole('button', { name: /调整 Agent/ }).click();
+  await page.getByLabel('在矩阵中搜索 Agent').fill('Gemini');
+  await page.getByRole('checkbox', { name: /Gemini 2\.5 Pro/ }).click();
+  await page.keyboard.press('Escape');
+
+  await expect(page.getByRole('button', { name: 'gemini-pro × Local Sim' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'gemini-pro × CF 2050' })).toHaveAttribute('aria-pressed', 'true');
+  // Existing sparse selections stay untouched
+  await expect(page.getByRole('button', { name: 'codex-high × Local Sim' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: 'claude-sonnet × CF 2050' })).toHaveAttribute('aria-pressed', 'false');
+
+  // In-place Step 2 remove Contest via popover picker
+  await page.getByRole('button', { name: /调整 Contest/ }).click();
+  await page.getByRole('checkbox', { name: /Local Sim/ }).click();
+  await page.keyboard.press('Escape');
+
+  await expect(page.getByRole('button', { name: 'codex-high × Local Sim' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'codex-high × CF 2050' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'gemini-pro × CF 2050' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'claude-sonnet × CF 2050' })).toHaveAttribute('aria-pressed', 'false');
+
+  await page.getByRole('button', { name: '核对执行计划' }).click();
+  await expect(page.getByText('执行计划 · 2 个任务')).toBeVisible();
+  expect(planned.cells).toHaveLength(2);
+});

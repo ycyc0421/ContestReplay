@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, List, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
+import { Link, useLocation, useNavigate, useSearch } from '@tanstack/react-router';
+import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, List, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import type { CatalogAgent, CatalogContest } from '@studio-api';
@@ -12,7 +12,10 @@ import {
   batchComposerReducer,
   cellKey,
   createInitialBatchComposerState,
+  extractRerunToken,
   parseCell,
+  readRerunHandoff,
+  resolveRerunHandoff,
   sanitizeBatchDraft,
   type BatchDraft,
 } from '@/state/batch-composer.machine';
@@ -25,7 +28,13 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { AnimatedPanel, SPRING_INDICATOR } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
-import { ExecutionMatrix } from './execution-matrix';
+import { ExecutionMatrix, formatContestDuration } from './execution-matrix';
+
+interface RerunBannerState {
+  matchedCount: number;
+  skippedCount: number;
+  warnings: string[];
+}
 
 const stages = [['catalog', '选择配置'], ['matrix', '调整矩阵'], ['review', '核对启动']] as const;
 const draftKey = 'cr.batch.draft';
@@ -244,9 +253,239 @@ function ContestList({
   );
 }
 
+function MatrixAgentPicker({
+  agents,
+  selectedAgents,
+  selectedContests,
+  onToggle,
+}: {
+  agents: CatalogAgent[];
+  selectedAgents: Set<string>;
+  selectedContests: CatalogContest[];
+  onToggle: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const validCount = agents.filter(agent => agent.valid).length;
+  const allSelectedContestsRemote =
+    selectedContests.length > 0 && selectedContests.every(contest => contest.judge_kind !== 'local');
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return agents;
+    return agents.filter(agent =>
+      `${agent.id} ${agent.name ?? ''} ${agent.model} ${agent.vendor ?? ''} ${agent.harness}`.toLowerCase().includes(q),
+    );
+  }, [agents, query]);
+
+  return (
+    <Popover open={open} onOpenChange={next => { setOpen(next); if (!next) setQuery(''); }}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            'inline-flex h-7 items-center gap-1.5 rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/30 hover:bg-muted active:scale-[0.98]',
+            open && 'border-primary/60 bg-muted',
+          )}
+        >
+          <Plus className="size-3.5" />
+          <span>调整 Agent</span>
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {selectedAgents.size}/{validCount}
+          </span>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 p-0">
+        <div className="border-b px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold">原地调整 Agent</span>
+            <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+              已选 {selectedAgents.size} / {validCount} 可用
+            </span>
+          </div>
+          <label className="relative mt-2 block">
+            <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+            <Input
+              className="h-8 pl-8 text-xs"
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+              placeholder="搜索 Agent、模型或 Harness"
+              aria-label="在矩阵中搜索 Agent"
+            />
+          </label>
+        </div>
+        <div className="scrollbar-thin max-h-[260px] divide-y overflow-y-auto">
+          {filtered.length === 0 ? (
+            <div className="px-3 py-8 text-center text-xs text-muted-foreground">没有匹配的 Agent</div>
+          ) : (
+            filtered.map(agent => {
+              const checked = selectedAgents.has(agent.path);
+              const display = agent.name?.trim() || agent.id;
+              const isLegacyEnv = agent.provider_mode === 'legacy_env';
+              const notReady = isLegacyEnv ? agent.credential_ready === false : !agent.provider_available;
+              const localOnlyWarn = agent.harness === 'builtin-responses' && allSelectedContestsRemote;
+              return (
+                <button
+                  key={agent.path}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  disabled={!agent.valid}
+                  onClick={() => onToggle(agent.path)}
+                  className={cn(
+                    'flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55',
+                    checked && 'bg-primary/[0.04] dark:bg-white/[0.04]',
+                  )}
+                >
+                  <span className="mt-0.5"><Mark selected={checked} /></span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-medium text-foreground">{display}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{agent.model}</div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {agent.speed_tier && agent.speed_tier !== 'standard' && (
+                        <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
+                      )}
+                      {!agent.valid && <span className="text-danger">配置无效</span>}
+                      {agent.valid && notReady && (
+                        <span className="text-warning">{isLegacyEnv ? '环境变量未就绪' : 'Provider 未就绪'}</span>
+                      )}
+                      {agent.valid && localOnlyWarn && (
+                        <span className="text-warning">仅支持本地赛</span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+        <div className="flex items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
+          <span>增删即时生效，保留其余行勾选</span>
+          <Link to="/configs" search={{ tab: 'agents' }} className="text-primary hover:underline">配置库</Link>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function MatrixContestPicker({
+  contests,
+  selectedContests,
+  selectedAgents,
+  onToggle,
+}: {
+  contests: CatalogContest[];
+  selectedContests: Set<string>;
+  selectedAgents: CatalogAgent[];
+  onToggle: (path: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const validCount = contests.filter(contest => contest.valid).length;
+  const allSelectedAgentsBuiltin =
+    selectedAgents.length > 0 && selectedAgents.every(agent => agent.harness === 'builtin-responses');
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return contests;
+    return contests.filter(contest =>
+      `${contest.id} ${contest.title} ${judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}`.toLowerCase().includes(q),
+    );
+  }, [contests, query]);
+
+  return (
+    <Popover open={open} onOpenChange={next => { setOpen(next); if (!next) setQuery(''); }}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            'inline-flex h-7 items-center gap-1.5 rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/30 hover:bg-muted active:scale-[0.98]',
+            open && 'border-primary/60 bg-muted',
+          )}
+        >
+          <Plus className="size-3.5" />
+          <span>调整 Contest</span>
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {selectedContests.size}/{validCount}
+          </span>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 p-0">
+        <div className="border-b px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold">原地调整 Contest</span>
+            <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+              已选 {selectedContests.size} / {validCount} 可用
+            </span>
+          </div>
+          <label className="relative mt-2 block">
+            <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted-foreground" />
+            <Input
+              className="h-8 pl-8 text-xs"
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+              placeholder="搜索赛事名称、ID 或判题平台"
+              aria-label="在矩阵中搜索 Contest"
+            />
+          </label>
+        </div>
+        <div className="scrollbar-thin max-h-[260px] divide-y overflow-y-auto">
+          {filtered.length === 0 ? (
+            <div className="px-3 py-8 text-center text-xs text-muted-foreground">没有匹配的 Contest</div>
+          ) : (
+            filtered.map(contest => {
+              const checked = selectedContests.has(contest.path);
+              const incompatibleWarn = allSelectedAgentsBuiltin && contest.judge_kind !== 'local';
+              return (
+                <button
+                  key={contest.path}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  disabled={!contest.valid}
+                  onClick={() => onToggle(contest.path)}
+                  className={cn(
+                    'flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55',
+                    checked && 'bg-primary/[0.04] dark:bg-white/[0.04]',
+                  )}
+                >
+                  <span className="mt-0.5"><Mark selected={checked} /></span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-medium text-foreground">{contest.title}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        {formatContestDuration(contest.time_limit_ms)} · v{contest.data_version}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <Badge className="px-1.5 py-0 text-[9px]">{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</Badge>
+                      <span className="font-mono text-muted-foreground">{contest.problem_count} 题</span>
+                      {!contest.valid && <span className="text-danger">配置无效</span>}
+                      {contest.valid && incompatibleWarn && <span className="text-warning">与当前 Agent 不兼容</span>}
+                    </div>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+        <div className="flex items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
+          <span>增删即时生效，保留其余列勾选</span>
+          <Link to="/configs" search={{ tab: 'contests' }} className="text-primary hover:underline">配置库</Link>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function NewBatchPage() {
   const search = useSearch({ strict: false }) as { addAgent?: string; addContest?: string };
+  const location = useLocation();
   const [composer, dispatch] = useReducer(batchComposerReducer, undefined, () => createInitialBatchComposerState(readDraft()));
+  const [rerunBanner, setRerunBanner] = useState<RerunBannerState | null>(null);
   const [agentSearch, setAgentSearch] = useState('');
   const [contestSearch, setContestSearch] = useState('');
   const [vendor, setVendor] = useState('all');
@@ -255,6 +494,7 @@ export function NewBatchPage() {
   const [agentsOnlySelected, setAgentsOnlySelected] = useState(false);
   const [contestsOnlySelected, setContestsOnlySelected] = useState(false);
   const autoPreflightGenRef = useRef<number | null>(null);
+  const consumedRerunTokenRef = useRef<string | null>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -272,6 +512,7 @@ export function NewBatchPage() {
     queryKey: queryKeys.matrix(agentPaths, contestPaths),
     queryFn: () => studioApi.matrix(agentPaths, contestPaths),
     enabled: composer.stage !== 'catalog' && agentPaths.length > 0 && contestPaths.length > 0,
+    placeholderData: previousData => previousData,
   });
   const coverage = useQuery({
     queryKey: queryKeys.coverage,
@@ -305,9 +546,65 @@ export function NewBatchPage() {
     }));
   }, [composer.selectedAgents, composer.selectedContests, composer.selectedCells]);
   useEffect(() => {
-    if (!matrix.data) return;
+    if (!matrix.data || matrix.isPlaceholderData) return;
     dispatch({ type: 'FILTER_INCOMPATIBLE', compatibleMap: new Map(matrix.data.cells.map(cell => [cellKey(cell.agent, cell.contest), cell.compatible])) });
-  }, [matrix.data]);
+  }, [matrix.data, matrix.isPlaceholderData]);
+
+  useEffect(() => {
+    const token = extractRerunToken(location.hash || location.searchStr || '');
+    if (!token || consumedRerunTokenRef.current === token) return;
+
+    const agentsReady = agentsQuery.isFetchedAfterMount && !agentsQuery.isFetching && agentsQuery.isSuccess;
+    const contestsReady = contestsQuery.isFetchedAfterMount && !contestsQuery.isFetching && contestsQuery.isSuccess;
+    if (!agentsReady || !contestsReady) return;
+
+    consumedRerunTokenRef.current = token;
+    const handoff = readRerunHandoff(token);
+
+    void navigate({
+      to: '/batches/new',
+      search: (prev: Record<string, unknown>) => prev,
+      hash: '',
+      replace: true,
+    } as never);
+
+    if (!handoff || handoff.pairs.length === 0) {
+      toast.warning('未找到有效的补跑组合', { description: '请返回覆盖率页面重新勾选需要补跑的条目。' });
+      return;
+    }
+
+    const resolved = resolveRerunHandoff(handoff, agents, contests);
+    if (resolved.cellKeys.length > 0) {
+      dispatch({
+        type: 'HYDRATE_RERUN',
+        agents: resolved.agentPaths,
+        contests: resolved.contestPaths,
+        cells: resolved.cellKeys,
+      });
+    }
+    setRerunBanner({
+      matchedCount: resolved.matchedCount,
+      skippedCount: resolved.skippedCount,
+      warnings: resolved.warnings,
+    });
+    if (resolved.cellKeys.length === 0 && resolved.warnings.length > 0) {
+      toast.warning('所选补跑组合在目录中不可用', { description: resolved.warnings.slice(0, 2).join('；') });
+    }
+  }, [
+    location.hash,
+    location.searchStr,
+    agentsQuery.data,
+    contestsQuery.data,
+    agentsQuery.isFetchedAfterMount,
+    contestsQuery.isFetchedAfterMount,
+    agentsQuery.isFetching,
+    contestsQuery.isFetching,
+    agentsQuery.isSuccess,
+    contestsQuery.isSuccess,
+    agents,
+    contests,
+    navigate,
+  ]);
 
   useEffect(() => {
     const legacyRaw = sessionStorage.getItem('cr.batch.pending');
@@ -457,7 +754,11 @@ export function NewBatchPage() {
     if (planValid) dispatch({ type: 'SET_STAGE', stage: 'review' });
     else preview.mutate(composer.selectionGen);
   };
-  const ready = selectedCells.size > 0 && [...selectedCells].every(key => compatibility.get(key)?.compatible);
+  const ready =
+    selectedCells.size > 0 &&
+    !matrix.isPlaceholderData &&
+    !matrix.isFetching &&
+    [...selectedCells].every(key => compatibility.get(key)?.compatible);
   const compatibleKeys = [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key);
   const estimatedMs = composer.selectedCells.reduce((total, key) => total + (contests.find(contest => contest.path === parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats;
   const totalJobs = selectedCells.size * composer.repeats;
@@ -480,6 +781,51 @@ export function NewBatchPage() {
         </li>
       ))}
     </ol>
+
+    {rerunBanner && (
+      <div
+        role="status"
+        data-testid="rerun-handoff-banner"
+        className={cn(
+          'mb-5 flex items-start justify-between gap-3 rounded-[3px] border border-l-2 bg-card px-4 py-3 text-xs',
+          rerunBanner.warnings.length > 0 ? 'border-l-warning' : 'border-l-primary',
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-2.5">
+          {rerunBanner.warnings.length > 0 ? (
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+          ) : (
+            <RotateCcw className="mt-0.5 size-4 shrink-0 text-primary" />
+          )}
+          <div className="min-w-0">
+            <div className="font-medium text-foreground">
+              {rerunBanner.matchedCount > 0
+                ? `已从覆盖率带入 ${rerunBanner.matchedCount} 个补跑组合`
+                : '覆盖率带入的补跑组合均不可用'}
+            </div>
+            {rerunBanner.matchedCount > 0 && (
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                仅勾选了指定的稀疏组合，未展开完整笛卡尔积；可直接在矩阵中增删配置或调整勾选。
+              </p>
+            )}
+            {rerunBanner.warnings.length > 0 && (
+              <p className="mt-1 text-[11px] text-warning">
+                已跳过 {rerunBanner.skippedCount} 项不可用组合：{rerunBanner.warnings.slice(0, 3).join('；')}
+                {rerunBanner.warnings.length > 3 ? ` 等 ${rerunBanner.warnings.length} 项` : ''}
+              </p>
+            )}
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭补跑提示"
+          onClick={() => setRerunBanner(null)}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
+    )}
 
     <AnimatedPanel panelKey={composer.stage}>
       {composer.stage === 'catalog' && <>
@@ -582,7 +928,7 @@ export function NewBatchPage() {
           </div>
 
           <AnimatedPanel panelKey={composer.view} role="tabpanel" id={`batch-matrix-panel-${composer.view}`} ariaLabelledBy={`batch-matrix-view-tab-${composer.view}`}>
-            {!selectedCells.size && !compatibleKeys.length && matrix.isLoading ? (
+            {!selectedCells.size && !compatibleKeys.length && matrix.isLoading && selectedAgentEntries.length > 0 && selectedContestEntries.length > 0 ? (
               <div className="p-12 text-center text-xs text-muted-foreground">正在校验矩阵兼容性…</div>
             ) : composer.view === 'matrix' ? (
               <ExecutionMatrix
@@ -593,7 +939,7 @@ export function NewBatchPage() {
                 coverageCells={coverage.data?.cells}
                 coverageStatus={coverageStatus}
                 repeats={composer.repeats}
-                isLoading={matrix.isLoading}
+                isLoading={matrix.isLoading && !matrix.data}
                 onToggleCell={(agent, contest) => dispatch({ type: 'TOGGLE_CELL', agent, contest })}
                 onSetCellValue={(agent, contest, selected) => dispatch({ type: 'SET_CELL_VALUE', agent, contest, selected })}
                 onToggleRow={toggleRow}
@@ -602,28 +948,64 @@ export function NewBatchPage() {
                 onSelectUncovered={uncoveredKeys => dispatch({ type: 'SELECT_UNCOVERED', uncoveredKeys })}
                 onInvertCompatible={keys => dispatch({ type: 'INVERT_COMPATIBLE', compatibleKeys: keys })}
                 onClearAll={() => dispatch({ type: 'SET_CELLS', keys: [] })}
+                onRemoveAgent={path => dispatch({ type: 'REMOVE_AGENT', path })}
+                onRemoveContest={path => dispatch({ type: 'REMOVE_CONTEST', path })}
+                toolbarActions={
+                  <>
+                    <MatrixAgentPicker
+                      agents={agents}
+                      selectedAgents={selectedAgents}
+                      selectedContests={selectedContestEntries}
+                      onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                    />
+                    <MatrixContestPicker
+                      contests={contests}
+                      selectedContests={selectedContests}
+                      selectedAgents={selectedAgentEntries}
+                      onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                    />
+                  </>
+                }
               />
-            ) : composer.selectedCells.length === 0 ? (
-              <div className="p-12 text-center text-xs text-muted-foreground">尚未选择任何任务组合，可切回矩阵视图勾选。</div>
             ) : (
-              <div className="divide-y">
-                {composer.selectedCells.map((key, index) => {
-                  const [agentPath, contestPath] = parseCell(key);
-                  const agent = agents.find(item => item.path === agentPath);
-                  const contest = contests.find(item => item.path === contestPath);
-                  return (
-                    <div key={key} className="flex items-center gap-3 px-4 py-3">
-                      <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
-                        <div className="mt-1 font-mono text-[10px] text-muted-foreground">
-                          {agent?.model} · {agent?.harness} · {judgeKindLabels[contest?.judge_kind ?? ''] ?? contest?.judge_kind} · v{contest?.data_version}
+              <div>
+                <div className="flex flex-wrap items-center gap-1.5 border-b bg-muted/20 px-4 py-2">
+                  <MatrixAgentPicker
+                    agents={agents}
+                    selectedAgents={selectedAgents}
+                    selectedContests={selectedContestEntries}
+                    onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                  />
+                  <MatrixContestPicker
+                    contests={contests}
+                    selectedContests={selectedContests}
+                    selectedAgents={selectedAgentEntries}
+                    onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                  />
+                </div>
+                {composer.selectedCells.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-muted-foreground">尚未选择任何任务组合，可切回矩阵视图勾选。</div>
+                ) : (
+                  <div className="divide-y">
+                    {composer.selectedCells.map((key, index) => {
+                      const [agentPath, contestPath] = parseCell(key);
+                      const agent = agents.find(item => item.path === agentPath);
+                      const contest = contests.find(item => item.path === contestPath);
+                      return (
+                        <div key={key} className="flex items-center gap-3 px-4 py-3">
+                          <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
+                            <div className="mt-1 font-mono text-[10px] text-muted-foreground">
+                              {agent?.model} · {agent?.harness} · {judgeKindLabels[contest?.judge_kind ?? ''] ?? contest?.judge_kind} · v{contest?.data_version}
+                            </div>
+                          </div>
+                          <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
                         </div>
-                      </div>
-                      <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </AnimatedPanel>

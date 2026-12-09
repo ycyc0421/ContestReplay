@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { Ban, Check, Info, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { Ban, Check, Info, Plus, X } from 'lucide-react';
 import { useReducedMotion } from 'motion/react';
 import type { CatalogAgent, CatalogContest, CoverageCell } from '@studio-api';
 import { cn, formatCatalogIssue, formatNumber, judgeKindLabels } from '@/lib/utils';
@@ -41,6 +41,9 @@ export interface ExecutionMatrixProps {
   onSelectUncovered: (uncoveredKeys: string[]) => void;
   onInvertCompatible: (compatibleKeys: string[]) => void;
   onClearAll: () => void;
+  onRemoveAgent?: (agentPath: string) => void;
+  onRemoveContest?: (contestPath: string) => void;
+  toolbarActions?: ReactNode;
 }
 
 export function formatContestDuration(ms: number): string {
@@ -145,6 +148,9 @@ export function ExecutionMatrix({
   onSelectUncovered,
   onInvertCompatible,
   onClearAll,
+  onRemoveAgent,
+  onRemoveContest,
+  toolbarActions,
 }: ExecutionMatrixProps) {
   const reducedMotion = useReducedMotion();
   const [hoveredCoord, setHoveredCoord] = useState<{ row: number; col: number } | null>(null);
@@ -402,6 +408,12 @@ export function ExecutionMatrix({
           >
             清空
           </button>
+          {toolbarActions && (
+            <>
+              <span aria-hidden="true" className="mx-1 h-4 w-px bg-border" />
+              {toolbarActions}
+            </>
+          )}
         </div>
 
         <div className="flex min-w-0 items-center gap-3 text-[11px]">
@@ -425,6 +437,15 @@ export function ExecutionMatrix({
       </div>
 
       {/* Patchbay Grid */}
+      {agents.length === 0 || contests.length === 0 ? (
+        <div className="px-6 py-12 text-center text-xs text-muted-foreground">
+          {agents.length === 0 && contests.length === 0
+            ? '当前矩阵尚未包含 Agent 与 Contest，可使用上方「+ 调整 Agent」和「+ 调整 Contest」直接添加。'
+            : agents.length === 0
+              ? '当前矩阵缺少 Agent，可使用上方「+ 调整 Agent」原地补回。'
+              : '当前矩阵缺少 Contest，可使用上方「+ 调整 Contest」原地补回。'}
+        </div>
+      ) : (
       <div
         className={cn(
           'scrollbar-thin relative max-h-[540px] overflow-auto bg-background/35',
@@ -492,7 +513,7 @@ export function ExecutionMatrix({
                     data-col-header={colIndex}
                     data-crosshair={isActiveCol ? 'true' : undefined}
                     className={cn(
-                      'sticky top-0 z-20 border-b border-r border-border/75 bg-card p-0 align-top',
+                      'group/col-header sticky top-0 z-20 border-b border-r border-border/75 bg-card p-0 align-top',
                       !reducedMotion && 'transition-colors duration-150',
                       isActiveCol && 'bg-primary/[0.04] dark:bg-white/[0.045]',
                     )}
@@ -538,6 +559,20 @@ export function ExecutionMatrix({
                         </span>
                       </div>
                     </button>
+                    {onRemoveContest && (
+                      <button
+                        type="button"
+                        aria-label={`移除 Contest ${contest.title}`}
+                        title={`从矩阵移除列：${contest.title}`}
+                        onClick={event => {
+                          event.stopPropagation();
+                          onRemoveContest(contest.path);
+                        }}
+                        className="absolute right-1.5 top-1.5 z-10 inline-flex size-5 items-center justify-center rounded-[2px] border border-border/80 bg-card/95 text-muted-foreground opacity-0 transition-[opacity,background-color,color,border-color] duration-150 hover:border-danger/50 hover:bg-danger/10 hover:text-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary group-hover/col-header:opacity-100 group-focus-within/col-header:opacity-100"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
                   </th>
                 );
               })}
@@ -574,7 +609,7 @@ export function ExecutionMatrix({
                     data-row-header={rowIndex}
                     data-crosshair={isActiveRow ? 'true' : undefined}
                     className={cn(
-                      'sticky left-0 z-20 border-b border-r border-border bg-card p-0 align-middle shadow-[1px_0_0_0_var(--border)]',
+                      'group/row-header sticky left-0 z-20 border-b border-r border-border bg-card p-0 align-middle shadow-[1px_0_0_0_var(--border)]',
                       !reducedMotion && 'transition-colors duration-150',
                       isActiveRow && 'bg-primary/[0.04] dark:bg-white/[0.045]',
                     )}
@@ -610,6 +645,20 @@ export function ExecutionMatrix({
                         />
                       </div>
                     </button>
+                    {onRemoveAgent && (
+                      <button
+                        type="button"
+                        aria-label={`移除 Agent ${agentDisplay}`}
+                        title={`从矩阵移除行：${agentDisplay}`}
+                        onClick={event => {
+                          event.stopPropagation();
+                          onRemoveAgent(agent.path);
+                        }}
+                        className="absolute right-1.5 top-1.5 z-10 inline-flex size-5 items-center justify-center rounded-[2px] border border-border/80 bg-card/95 text-muted-foreground opacity-0 transition-[opacity,background-color,color,border-color] duration-150 hover:border-danger/50 hover:bg-danger/10 hover:text-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary group-hover/row-header:opacity-100 group-focus-within/row-header:opacity-100"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
                   </th>
 
                   {/* Patchbay Tiles */}
@@ -755,6 +804,7 @@ export function ExecutionMatrix({
           </tbody>
         </table>
       </div>
+      )}
 
       {/* Live Inspection Strip */}
       <div

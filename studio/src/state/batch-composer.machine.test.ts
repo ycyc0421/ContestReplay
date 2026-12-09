@@ -1,8 +1,12 @@
-import type { PlanResponse } from '@studio-api';
+import type { CatalogAgent, CatalogContest, PlanResponse } from '@studio-api';
 import {
   batchComposerReducer,
   cellKey,
   createInitialBatchComposerState,
+  createRerunHandoff,
+  extractRerunToken,
+  readRerunHandoff,
+  resolveRerunHandoff,
   sanitizeBatchDraft,
 } from './batch-composer.machine';
 
@@ -134,5 +138,127 @@ describe('batchComposerReducer', () => {
     expect(s.selectedCells).toEqual([k1, k3]);
     const unchangedUncovered = batchComposerReducer(s, { type: 'SELECT_UNCOVERED', uncoveredKeys: [k3, k1] });
     expect(unchangedUncovered).toBe(s);
+  });
+
+  it('hydrates exact sparse rerun pairs into Step 2 matrix without expanding full Cartesian product', () => {
+    const kA1 = cellKey('agents/a.toml', 'contests/c1.json');
+    const kB2 = cellKey('agents/b.toml', 'contests/c2.json');
+    let s = createInitialBatchComposerState({
+      agents: ['agents/old.toml'],
+      contests: ['contests/old.json'],
+      cells: [cellKey('agents/old.toml', 'contests/old.json')],
+    });
+    s = batchComposerReducer(s, { type: 'PLAN_READY', plan: fakePlan, gen: s.selectionGen });
+    expect(s.stage).toBe('review');
+
+    s = batchComposerReducer(s, {
+      type: 'HYDRATE_RERUN',
+      agents: ['agents/a.toml', 'agents/b.toml'],
+      contests: ['contests/c1.json', 'contests/c2.json'],
+      cells: [kA1, kB2],
+    });
+    expect(s.stage).toBe('matrix');
+    expect(s.view).toBe('matrix');
+    expect(s.plan).toBeNull();
+    expect(s.selectedAgents).toEqual(['agents/a.toml', 'agents/b.toml']);
+    expect(s.selectedContests).toEqual(['contests/c1.json', 'contests/c2.json']);
+    // Only the 2 sparse diagonal pairs, NOT all 4 Cartesian cells
+    expect(s.selectedCells).toEqual([kA1, kB2]);
+    expect(s.selectedCells).not.toContain(cellKey('agents/a.toml', 'contests/c2.json'));
+    expect(s.selectedCells).not.toContain(cellKey('agents/b.toml', 'contests/c1.json'));
+  });
+
+  it('supports in-place Step 2 add/remove of agents and contests while preserving existing sparse edits', () => {
+    const kA1 = cellKey('agents/a.toml', 'contests/c1.json');
+    const kB2 = cellKey('agents/b.toml', 'contests/c2.json');
+    let s = createInitialBatchComposerState({
+      agents: ['agents/a.toml', 'agents/b.toml'],
+      contests: ['contests/c1.json', 'contests/c2.json'],
+      cells: [kA1, kB2],
+    });
+    s = batchComposerReducer(s, { type: 'SET_STAGE', stage: 'matrix' });
+
+    // Adding a third agent appends its cells without modifying existing sparse cells for a & b
+    s = batchComposerReducer(s, { type: 'TOGGLE_AGENT', path: 'agents/c.toml' });
+    expect(s.stage).toBe('matrix');
+    expect(s.selectedAgents).toEqual(['agents/a.toml', 'agents/b.toml', 'agents/c.toml']);
+    expect(s.selectedCells).toEqual([
+      kA1,
+      kB2,
+      cellKey('agents/c.toml', 'contests/c1.json'),
+      cellKey('agents/c.toml', 'contests/c2.json'),
+    ]);
+
+    // Removing agent b cleanly strips only b's cells and is idempotent
+    s = batchComposerReducer(s, { type: 'REMOVE_AGENT', path: 'agents/b.toml' });
+    expect(s.selectedAgents).toEqual(['agents/a.toml', 'agents/c.toml']);
+    expect(s.selectedCells).toEqual([
+      kA1,
+      cellKey('agents/c.toml', 'contests/c1.json'),
+      cellKey('agents/c.toml', 'contests/c2.json'),
+    ]);
+    const sameAfterDuplicateRemove = batchComposerReducer(s, { type: 'REMOVE_AGENT', path: 'agents/b.toml' });
+    expect(sameAfterDuplicateRemove).toBe(s);
+
+    // Removing contest c2 strips only c2's cells while keeping c1 cells intact
+    s = batchComposerReducer(s, { type: 'REMOVE_CONTEST', path: 'contests/c2.json' });
+    expect(s.selectedContests).toEqual(['contests/c1.json']);
+    expect(s.selectedCells).toEqual([kA1, cellKey('agents/c.toml', 'contests/c1.json')]);
+  });
+
+  it('persists, parses and resolves rerun handoffs including missing/invalid warnings', () => {
+    const store = new Map<string, string>();
+    const mockStorage = {
+      get length() { return store.size; },
+      key: (i: number) => [...store.keys()][i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+
+    const token = createRerunHandoff(
+      [
+        { agent_id: 'a1', contest_id: 'c1', data_version: 2 },
+        { agent_id: 'a1', contest_id: 'c1', data_version: 2 }, // duplicate
+        { agent_id: 'a2', contest_id: 'c2' },
+        { agent_id: 'missing-agent', contest_id: 'c1' },
+        { agent_id: 'broken-agent', contest_id: 'c1' },
+      ],
+      mockStorage,
+    );
+
+    expect(extractRerunToken(`#rerun=${token}`)).toBe(token);
+    expect(extractRerunToken(`rerun=${token}`)).toBe(token);
+    expect(extractRerunToken(`?foo=1&rerun=${token}`)).toBe(token);
+    expect(extractRerunToken('')).toBeNull();
+
+    const handoff = readRerunHandoff(token, mockStorage);
+    expect(handoff).not.toBeNull();
+    expect(handoff!.pairs).toHaveLength(4);
+
+    const catalogAgents: CatalogAgent[] = [
+      { id: 'a1', name: 'Agent One', path: 'agents/a1.toml', model: 'm1', harness: 'codex', provider_available: true, valid: true, issues: [] },
+      { id: 'a2', name: 'Agent Two', path: 'agents/a2.toml', model: 'm2', harness: 'codex', provider_available: true, valid: true, issues: [] },
+      { id: 'broken-agent', name: 'Broken Agent', path: 'agents/broken.toml', model: 'm3', harness: 'codex', provider_available: false, valid: false, issues: ['invalid'] },
+    ];
+    const catalogContests: CatalogContest[] = [
+      { id: 'c1', path: 'contests/c1-v1.json', title: 'Contest 1 v1', data_version: 1, judge_kind: 'local', problem_count: 3, time_limit_ms: 1_800_000, valid: true, issues: [] },
+      { id: 'c1', path: 'contests/c1-v2.json', title: 'Contest 1 v2', data_version: 2, judge_kind: 'local', problem_count: 3, time_limit_ms: 1_800_000, valid: true, issues: [] },
+      { id: 'c2', path: 'contests/c2.json', title: 'Contest 2', data_version: 1, judge_kind: 'codeforces', problem_count: 6, time_limit_ms: 7_200_000, valid: true, issues: [] },
+    ];
+
+    const resolved = resolveRerunHandoff(handoff!, catalogAgents, catalogContests);
+    expect(resolved.agentPaths).toEqual(['agents/a1.toml', 'agents/a2.toml']);
+    expect(resolved.contestPaths).toEqual(['contests/c1-v2.json', 'contests/c2.json']);
+    expect(resolved.cellKeys).toEqual([
+      cellKey('agents/a1.toml', 'contests/c1-v2.json'),
+      cellKey('agents/a2.toml', 'contests/c2.json'),
+    ]);
+    expect(resolved.matchedCount).toBe(2);
+    expect(resolved.skippedCount).toBe(2);
+    expect(resolved.warnings).toEqual([
+      '未找到 Agent「missing-agent」',
+      'Agent「Broken Agent」配置无效',
+    ]);
   });
 });
