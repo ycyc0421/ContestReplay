@@ -82,6 +82,88 @@ test('selects sparse cells and restores the matrix draft', async ({ page }) => {
   expect(planned.cells).toHaveLength(3);
 });
 
+test('supports patchbay drag-to-paint, coverage-aware quick select and crosshair inspection', async ({ page }) => {
+  const agents = [
+    { id: 'builtin-base', name: 'Builtin GPT-4.1', path: 'agents/builtin-base.toml', model: 'gpt-4.1', vendor: 'openai', harness: 'builtin-responses', speed_tier: 'standard', provider: 'demo', provider_available: true, valid: true, issues: [] },
+    { id: 'codex-high', name: 'Codex High', path: 'agents/codex-high.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'high', speed_tier: 'fast', provider: 'demo', provider_available: true, valid: true, issues: [] },
+  ];
+  const contests = [
+    { id: 'local-sim', path: 'contests/local-sim.json', title: 'Local Sim', data_version: 1, judge_kind: 'local', problem_count: 3, time_limit_ms: 1_800_000, protocol_preset: 'short', valid: true, issues: [] },
+    { id: 'cf-2050', path: 'contests/cf-2050.json', title: 'CF 2050', data_version: 1, judge_kind: 'codeforces', problem_count: 6, time_limit_ms: 7_200_000, protocol_preset: 'cf-2h', valid: true, issues: [] },
+    { id: 'qoj-final', path: 'contests/qoj-final.json', title: 'QOJ Final', data_version: 1, judge_kind: 'qoj', problem_count: 10, time_limit_ms: 18_000_000, protocol_preset: 'icpc-5h', valid: true, issues: [] },
+  ];
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests } }));
+  await page.route('**/api/matrix', route => route.fulfill({
+    json: {
+      cells: [
+        { agent: agents[0]!.path, contest: contests[0]!.path, compatible: true },
+        { agent: agents[0]!.path, contest: contests[1]!.path, compatible: false, reason: 'Incompatible cell builtin-base × cf-2050: built-in Responses supports PDF and local answers only' },
+        { agent: agents[0]!.path, contest: contests[2]!.path, compatible: false, reason: 'Incompatible cell builtin-base × qoj-final: built-in Responses supports PDF and local answers only' },
+        { agent: agents[1]!.path, contest: contests[0]!.path, compatible: true },
+        { agent: agents[1]!.path, contest: contests[1]!.path, compatible: true },
+        { agent: agents[1]!.path, contest: contests[2]!.path, compatible: true },
+      ],
+    },
+  }));
+  await page.route('**/api/coverage', route => route.fulfill({
+    json: {
+      cells: [{
+        agent_id: 'codex-high',
+        agent_name: 'Codex High',
+        agent_revision: 'a'.repeat(64),
+        contest_id: 'local-sim',
+        contest_title: 'Local Sim',
+        data_version: 1,
+        protocol_preset: 'short',
+        completed_count: 1,
+        void_count: 0,
+        latest_status: 'completed',
+        solved_count: 3,
+        total_problems: 3,
+      }],
+    },
+  }));
+
+  await page.goto('/batches/new');
+  await page.getByRole('checkbox', { name: /Builtin GPT-4\.1/ }).click();
+  await page.getByRole('checkbox', { name: /Codex High/ }).click();
+  await page.getByRole('checkbox', { name: /Local Sim/ }).click();
+  await page.getByRole('checkbox', { name: /CF 2050/ }).click();
+  await page.getByRole('checkbox', { name: /QOJ Final/ }).click();
+  await page.getByRole('button', { name: '调整矩阵', exact: true }).click();
+
+  // Coverage-aware quick select selects only the 3 uncovered compatible pairs
+  const uncoveredBtn = page.getByRole('button', { name: /仅选未跑/ });
+  await expect(uncoveredBtn).toContainText('(3)');
+  await uncoveredBtn.click();
+  await expect(page.getByText('已选 3 / 4 兼容')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'codex-high × Local Sim' })).toHaveAttribute('aria-pressed', 'false');
+
+  // Clear all then drag-to-paint across the codex-high row (Local Sim -> CF 2050 -> QOJ Final)
+  await page.getByRole('button', { name: '清空', exact: true }).click();
+  await expect(page.getByText('已选 0 / 4 兼容')).toBeVisible();
+
+  const startCell = page.getByRole('button', { name: 'codex-high × Local Sim' });
+  const endCell = page.getByRole('button', { name: 'codex-high × QOJ Final' });
+  const startBox = (await startCell.boundingBox())!;
+  const endBox = (await endCell.boundingBox())!;
+
+  await page.mouse.move(startBox.x + startBox.width / 2, startBox.y + startBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(endBox.x + endBox.width / 2, endBox.y + endBox.height / 2, { steps: 12 });
+  await page.mouse.up();
+
+  await expect(page.getByText('已选 3 / 4 兼容')).toBeVisible();
+  await expect(startCell).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'codex-high × CF 2050' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(endCell).toHaveAttribute('aria-pressed', 'true');
+
+  // Hovering covered selected cell illuminates crosshair and shows live inspection readout
+  await startCell.hover();
+  await expect(page.getByTestId('matrix-inspection-strip')).toContainText('重跑（历史最佳 3/3 题）');
+});
+
 test('keeps queue controls usable with reduced motion', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.route('**/api/batches', route => route.fulfill({ json: { busy: false, error: null, batches: [{
