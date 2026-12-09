@@ -14,7 +14,6 @@ import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/empty-state';
 import { SlideDrawer } from '@/design-system/motion';
 import { AgentForm } from './agent-form';
-import { ContestForm } from './contest-form';
 import { ConfigLibrary } from './config-library';
 
 type ConfigsSearch = {
@@ -22,6 +21,8 @@ type ConfigsSearch = {
   q?: string;
   drawer?: 'new-agent' | 'new-contest' | 'edit-agent' | 'edit-contest';
   path?: string;
+  action?: 'new';
+  edit?: string;
 };
 
 export function ConfigsPage() {
@@ -35,6 +36,7 @@ export function ConfigsPage() {
   const lastUrlKey = useRef('');
 
   const activeTab: 'agents' | 'contests' = search.tab === 'contests' ? 'contests' : 'agents';
+  const searchQuery = search.q != null ? String(search.q) : '';
 
   const patchSearch = useCallback((patch: Partial<ConfigsSearch>, opts?: { clearDrawer?: boolean; replace?: boolean }) => {
     void navigate({
@@ -43,6 +45,8 @@ export function ConfigsPage() {
         if (opts?.clearDrawer) {
           delete next.drawer;
           delete next.path;
+          delete next.action;
+          delete next.edit;
         }
         if (!next.q) delete next.q;
         return next;
@@ -50,6 +54,29 @@ export function ConfigsPage() {
       replace: opts?.replace ?? false,
     } as never);
   }, [navigate]);
+
+  const openNewContestPage = useCallback((replace = false) => {
+    void navigate({
+      to: '/configs/contests/new',
+      search: {
+        returnTab: 'contests',
+        ...(searchQuery ? { returnQ: searchQuery } : {}),
+      },
+      replace,
+    });
+  }, [navigate, searchQuery]);
+
+  const openEditContestPage = useCallback((targetPath: string, replace = false) => {
+    void navigate({
+      to: '/configs/contests/edit',
+      search: {
+        path: targetPath,
+        returnTab: 'contests',
+        ...(searchQuery ? { returnQ: searchQuery } : {}),
+      },
+      replace,
+    });
+  }, [navigate, searchQuery]);
 
   const loadForEdit = useCallback((kind: ConfigKind, path: string) => {
     const requestId = ++requestSeq.current;
@@ -63,6 +90,20 @@ export function ConfigsPage() {
   }, []);
 
   useEffect(() => {
+    // Backward-compatible redirects for deep links pointing to the legacy Contest drawer or action/edit query params.
+    if (search.drawer === 'new-contest' || (search.tab === 'contests' && search.action === 'new')) {
+      openNewContestPage(true);
+      return;
+    }
+    if (search.drawer === 'edit-contest' && search.path) {
+      openEditContestPage(search.path, true);
+      return;
+    }
+    if (search.tab === 'contests' && search.edit) {
+      openEditContestPage(search.edit, true);
+      return;
+    }
+
     const key = `${search.drawer ?? ''}:${search.path ?? ''}`;
     if (key === lastUrlKey.current) return;
     lastUrlKey.current = key;
@@ -71,33 +112,27 @@ export function ConfigsPage() {
       dispatch({ type: 'CLOSE' });
     } else if (search.drawer === 'new-agent') {
       dispatch({ type: 'OPEN_NEW', kind: 'agent' });
-    } else if (search.drawer === 'new-contest') {
-      dispatch({ type: 'OPEN_NEW', kind: 'contest' });
     } else if (search.drawer === 'edit-agent' && search.path) {
       loadForEdit('agent', search.path);
-    } else if (search.drawer === 'edit-contest' && search.path) {
-      loadForEdit('contest', search.path);
     } else {
       lastUrlKey.current = ':';
       dispatch({ type: 'CLOSE' });
       patchSearch({}, { clearDrawer: true, replace: true });
     }
-  }, [search.drawer, search.path, loadForEdit, patchSearch]);
+  }, [search.drawer, search.path, search.tab, search.action, search.edit, loadForEdit, patchSearch, openNewContestPage, openEditContestPage]);
 
-  const openNew = (kind: ConfigKind) => {
-    const drawer = kind === 'agent' ? 'new-agent' : 'new-contest';
+  const openNewAgent = () => {
     drawerGenRef.current += 1;
-    lastUrlKey.current = `${drawer}:`;
-    dispatch({ type: 'OPEN_NEW', kind });
-    patchSearch({ drawer, path: undefined }, { replace: false });
+    lastUrlKey.current = 'new-agent:';
+    dispatch({ type: 'OPEN_NEW', kind: 'agent' });
+    patchSearch({ drawer: 'new-agent', path: undefined }, { replace: false });
   };
 
-  const openEdit = (kind: ConfigKind, path: string) => {
-    const drawer = kind === 'agent' ? 'edit-agent' : 'edit-contest';
+  const openEditAgent = (path: string) => {
     drawerGenRef.current += 1;
-    lastUrlKey.current = `${drawer}:${path}`;
-    loadForEdit(kind, path);
-    patchSearch({ drawer, path }, { replace: false });
+    lastUrlKey.current = `edit-agent:${path}`;
+    loadForEdit('agent', path);
+    patchSearch({ drawer: 'edit-agent', path }, { replace: false });
   };
 
   const closeDrawer = () => {
@@ -121,8 +156,7 @@ export function ConfigsPage() {
     const matchingOpen =
       (editor.phase === 'loading' && editor.kind === kind && editor.path === path) ||
       (editor.phase === 'load_error' && editor.kind === kind && editor.path === path) ||
-      (kind === 'agent' && editor.phase === 'editing_agent' && editor.item.path === path) ||
-      (kind === 'contest' && editor.phase === 'editing_contest' && editor.item.path === path);
+      (kind === 'agent' && editor.phase === 'editing_agent' && editor.item.path === path);
     dispatch({ type: 'ITEM_DELETED', kind, path });
     if (matchingOpen) {
       drawerGenRef.current += 1;
@@ -136,9 +170,7 @@ export function ConfigsPage() {
   const drawerMeta = (() => {
     switch (editor.phase) {
       case 'creating':
-        return editor.kind === 'agent'
-          ? { eyebrow: '新建 Agent', title: '新建 Agent', description: '选择模型、Provider 与执行参数。' }
-          : { eyebrow: '新建 Contest', title: '新建 Contest', description: '上传题面、配置判题与赛时规则。' };
+        return { eyebrow: '新建 Agent', title: '新建 Agent', description: '选择模型、Provider 与执行参数。' };
       case 'loading':
         return { eyebrow: '正在读取配置', title: editor.path, description: '正在从本机工作区加载配置…' };
       case 'editing_agent':
@@ -146,12 +178,6 @@ export function ConfigsPage() {
           eyebrow: '编辑 Agent',
           title: editor.item.name ?? editor.item.id ?? editor.item.path,
           description: `${editor.item.id ?? ''} · ${editor.item.format.toUpperCase()} 清单`,
-        };
-      case 'editing_contest':
-        return {
-          eyebrow: '编辑 Contest',
-          title: (editor.item.document as { title?: string })?.title ?? editor.item.contest_id ?? editor.item.path,
-          description: editor.item.contest_id ? `Contest ID：${editor.item.contest_id}` : '编辑本地比赛清单',
         };
       case 'load_error':
         return { eyebrow: '无法加载配置', title: editor.path, description: '读取目标清单失败。' };
@@ -164,11 +190,11 @@ export function ConfigsPage() {
     <PageHeader
       eyebrow="04 · 配置库"
       title="配置库"
-      description="集中管理 Agent 与 Contest 配置，点击条目即可在右侧抽屉中编辑。"
+      description="集中管理 Agent 与 Contest 配置：Agent 在右侧抽屉快速编辑，Contest 在全宽工作台精细配置。"
       actions={
         <div className="flex gap-2">
-          <Button variant="secondary" onClick={() => openNew('agent')}><Bot className="size-4" />新建 Agent</Button>
-          <Button onClick={() => openNew('contest')}><FilePlus2 className="size-4" />新建 Contest</Button>
+          <Button variant="secondary" onClick={openNewAgent}><Bot className="size-4" />新建 Agent</Button>
+          <Button onClick={() => openNewContestPage(false)}><FilePlus2 className="size-4" />新建 Contest</Button>
         </div>
       }
     />
@@ -176,15 +202,15 @@ export function ConfigsPage() {
     <ConfigLibrary
       activeTab={activeTab}
       onTabChange={tab => patchSearch({ tab }, { replace: false })}
-      search={search.q ?? ''}
+      search={searchQuery}
       onSearchChange={q => patchSearch({ q }, { replace: true })}
       loadingPath={editor.phase === 'loading' ? editor.path : ''}
-      onEditAgent={path => openEdit('agent', path)}
-      onEditContest={path => openEdit('contest', path)}
+      onEditAgent={path => openEditAgent(path)}
+      onEditContest={path => openEditContestPage(path, false)}
       onDeletedAgent={path => handleDeleted('agent', path)}
       onDeletedContest={path => handleDeleted('contest', path)}
-      onCreateAgent={() => openNew('agent')}
-      onCreateContest={() => openNew('contest')}
+      onCreateAgent={openNewAgent}
+      onCreateContest={() => openNewContestPage(false)}
     />
 
     <SlideDrawer
@@ -214,17 +240,9 @@ export function ConfigsPage() {
         const ownerGen = drawerGenRef.current;
         return <AgentForm key={`new-agent-${ownerGen}`} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
       })()}
-      {editor.phase === 'creating' && editor.kind === 'contest' && (() => {
-        const ownerGen = drawerGenRef.current;
-        return <ContestForm key={`new-contest-${ownerGen}`} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
-      })()}
       {editor.phase === 'editing_agent' && (() => {
         const ownerGen = drawerGenRef.current;
         return <AgentForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
-      })()}
-      {editor.phase === 'editing_contest' && (() => {
-        const ownerGen = drawerGenRef.current;
-        return <ContestForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('contest', ownerGen, intent)} />;
       })()}
     </SlideDrawer>
   </>;

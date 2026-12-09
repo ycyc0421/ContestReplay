@@ -153,8 +153,6 @@ describe('Unmount generation guards', () => {
       const previewSpy = vi.spyOn(studioApi, 'previewContest').mockReturnValueOnce(pending.promise);
 
       const { unmount } = renderWithProviders(<ContestForm initial={initialContest} />);
-      fireEvent.click(await screen.findByRole('button', { name: '继续' }));
-      fireEvent.click(await screen.findByRole('button', { name: '继续' }));
 
       const previewBtn = await screen.findByRole('button', { name: '拉取赛事信息' });
       fireEvent.click(previewBtn);

@@ -111,7 +111,7 @@ describe('Studio UX v4 form ergonomics', () => {
     expect(screen.getByRole('button', { name: '生成脱敏预览' })).toBeInTheDocument();
   });
 
-  it('ContestForm unlocks all 4 steps in edit mode, hides raw contest.json path, uses 3-way auth, and unifies problem table + preset matching', async () => {
+  it('ContestForm renders full-width two-column workspace immediately without step pagination, hides raw contest.json path, uses 3-way auth, and unifies problem table + preset matching', async () => {
     vi.spyOn(studioApi, 'ojAccounts').mockResolvedValue({
       accounts: [{
         id: 'cf-main',
@@ -154,17 +154,13 @@ describe('Studio UX v4 form ergonomics', () => {
 
     renderWithProviders(<ContestForm initial={initialContest} />);
 
-    // Step 0 has no raw "清单保存为" input in main flow
+    // Basic info + rules + materials + judge + problem table are all immediately visible with zero step buttons
     expect(await screen.findByLabelText('Contest ID')).toBeDisabled();
     expect(screen.queryByLabelText('清单保存为')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '继续' })).not.toBeInTheDocument();
 
-    // All 4 step buttons are enabled immediately in edit mode: 1-click jump straight to Step 2
-    const step2Btn = screen.getByRole('button', { name: /判题配置/ });
-    expect(step2Btn).not.toBeDisabled();
-    fireEvent.click(step2Btn);
-
-    // Unified table shows PDF 题号 | 远端题号 | 满分 headers and populated remote_id
-    expect(await screen.findByText('PDF 题号')).toBeInTheDocument();
+    // Unified table shows PDF 题号 | 远端题号 | 满分 headers and populated remote_id immediately
+    expect(screen.getByText('PDF 题号')).toBeInTheDocument();
     expect(screen.getByText('远端题号')).toBeInTheDocument();
     expect(screen.getByLabelText('远程题目 1 远端题号')).toHaveValue('1A');
 
@@ -343,14 +339,12 @@ describe('Studio UX v4 form ergonomics', () => {
     );
 
     // P2-2(a): toggle material mode path -> upload -> path must restore custom PDF path, NOT reset to 'problems.pdf'
-    fireEvent.click(await screen.findByRole('button', { name: /比赛材料/ }));
     expect(await screen.findByLabelText(/题面 PDF/)).toHaveValue('../materials/custom-icpc.pdf');
     fireEvent.click(screen.getByRole('tab', { name: '上传文件' }));
     fireEvent.click(screen.getByRole('tab', { name: '引用本机路径' }));
     expect(await screen.findByLabelText(/题面 PDF/)).toHaveValue('../materials/custom-icpc.pdf');
 
     // Edit title only and save -> preserves pool+handle (no auth coercion) AND problems[].points_verified
-    fireEvent.click(screen.getByRole('button', { name: /基本信息/ }));
     fireEvent.change(await screen.findByLabelText(/赛事标题/), { target: { value: 'Legacy Pool Handle CF v2' } });
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
@@ -368,7 +362,7 @@ describe('Studio UX v4 form ergonomics', () => {
     ]);
     firstRender.unmount();
 
-    // P2-2(b): QOJ + env auth with empty handle must fail Step 2 validation and block submission
+    // P2-2(b): QOJ + env auth with empty handle must fail validation and block submission
     const qojInitial: ContestItemResponse = {
       path: 'contests/qoj-env.json',
       contest_id: 'qoj-env',
@@ -386,7 +380,6 @@ describe('Studio UX v4 form ergonomics', () => {
       },
     };
     renderWithProviders(<ContestForm initial={qojInitial} />);
-    fireEvent.click(await screen.findByRole('button', { name: /判题配置/ }));
     fireEvent.click(await screen.findByRole('tab', { name: '环境变量（兼容）' }));
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
     expect(await screen.findByText('环境变量模式下请填写专用用户名（Handle）')).toBeInTheDocument();

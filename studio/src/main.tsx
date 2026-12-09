@@ -27,18 +27,59 @@ const newBatchRoute = createRoute({
   component: lazyRouteComponent(() => import('@/features/batches/new-batch-page'), 'NewBatchPage'),
 });
 
+const stringParam = (value: unknown): string | undefined => {
+  if (typeof value === 'string') return value || undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+};
+
 const configsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/configs',
-  validateSearch: (search: Record<string, unknown>) => ({
-    ...(search.tab === 'agents' || search.tab === 'contests' ? { tab: search.tab } : {}),
-    ...(typeof search.q === 'string' && search.q ? { q: search.q } : {}),
-    ...(search.drawer === 'new-agent' || search.drawer === 'new-contest' || search.drawer === 'edit-agent' || search.drawer === 'edit-contest'
-      ? { drawer: search.drawer }
-      : {}),
-    ...(typeof search.path === 'string' && search.path ? { path: search.path } : {}),
-  }),
+  validateSearch: (search: Record<string, unknown>) => {
+    const q = stringParam(search.q);
+    return {
+      ...(search.tab === 'agents' || search.tab === 'contests' ? { tab: search.tab } : {}),
+      ...(q ? { q } : {}),
+      ...(search.drawer === 'new-agent' || search.drawer === 'new-contest' || search.drawer === 'edit-agent' || search.drawer === 'edit-contest'
+        ? { drawer: search.drawer }
+        : {}),
+      ...(typeof search.path === 'string' && search.path ? { path: search.path } : {}),
+      ...(search.action === 'new' ? { action: 'new' as const } : {}),
+      ...(typeof search.edit === 'string' && search.edit ? { edit: search.edit } : {}),
+    };
+  },
   component: lazyRouteComponent(() => import('@/features/configs/configs-page'), 'ConfigsPage'),
+});
+
+const contestNewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/configs/contests/new',
+  validateSearch: (search: Record<string, unknown>) => {
+    const returnQ = stringParam(search.returnQ);
+    return {
+      ...(typeof search.cloneFrom === 'string' && search.cloneFrom ? { cloneFrom: search.cloneFrom } : {}),
+      ...(search.returnTab === 'agents' || search.returnTab === 'contests' ? { returnTab: search.returnTab } : {}),
+      ...(returnQ ? { returnQ } : {}),
+    };
+  },
+  component: lazyRouteComponent(() => import('@/features/configs/contest-editor-page'), 'ContestNewPage'),
+});
+
+const contestEditRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/configs/contests/edit',
+  validateSearch: (search: Record<string, unknown>) => {
+    const id = stringParam(search.id);
+    const returnQ = stringParam(search.returnQ);
+    return {
+      ...(typeof search.path === 'string' && search.path ? { path: search.path } : {}),
+      ...(id ? { id } : {}),
+      ...(search.returnTab === 'agents' || search.returnTab === 'contests' ? { returnTab: search.returnTab } : {}),
+      ...(returnQ ? { returnQ } : {}),
+    };
+  },
+  component: lazyRouteComponent(() => import('@/features/configs/contest-editor-page'), 'ContestEditPage'),
 });
 
 const validateConnectionSearch = (search: Record<string, unknown>) => ({
@@ -82,6 +123,8 @@ const routeTree = rootRoute.addChildren([
   dashboardRoute,
   newBatchRoute,
   configsRoute,
+  contestNewRoute,
+  contestEditRoute,
   connectionsRoute,
   providersRoute,
   resultsRoute,
