@@ -13,12 +13,25 @@ import { PageHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/empty-state';
 import { SlideDrawer } from '@/design-system/motion';
+import type {
+  AgentReadinessFilter,
+  AgentSpeedFilter,
+  CatalogViewMode,
+  ContestReadinessFilter,
+  ContestScoringFilter,
+} from './catalog-grouping';
 import { AgentForm } from './agent-form';
 import { ConfigLibrary } from './config-library';
 
 type ConfigsSearch = {
   tab?: 'agents' | 'contests';
   q?: string;
+  view?: CatalogViewMode;
+  speed?: 'standard' | 'fast' | 'ultrafast';
+  harness?: string;
+  platform?: string;
+  scoring?: 'icpc' | 'ioi' | 'cf' | 'last_ac';
+  status?: 'ready' | 'attention' | 'invalid';
   drawer?: 'new-agent' | 'new-contest' | 'edit-agent' | 'edit-contest';
   path?: string;
   action?: 'new';
@@ -37,6 +50,19 @@ export function ConfigsPage() {
 
   const activeTab: 'agents' | 'contests' = search.tab === 'contests' ? 'contests' : 'agents';
   const searchQuery = search.q != null ? String(search.q) : '';
+  const viewMode: CatalogViewMode | undefined = search.view === 'grouped' || search.view === 'flat' ? search.view : undefined;
+  const speedFilter: AgentSpeedFilter =
+    search.speed === 'standard' || search.speed === 'fast' || search.speed === 'ultrafast' ? search.speed : 'all';
+  const harnessFilter = search.harness != null && String(search.harness) ? String(search.harness) : 'all';
+  const platformFilter = search.platform != null && String(search.platform) ? String(search.platform) : 'all';
+  const scoringFilter: ContestScoringFilter =
+    search.scoring === 'icpc' || search.scoring === 'ioi' || search.scoring === 'cf' || search.scoring === 'last_ac'
+      ? search.scoring
+      : 'all';
+  const agentStatusFilter: AgentReadinessFilter =
+    search.status === 'ready' || search.status === 'attention' ? search.status : 'all';
+  const contestStatusFilter: ContestReadinessFilter =
+    search.status === 'ready' || search.status === 'invalid' ? search.status : 'all';
 
   const patchSearch = useCallback((patch: Partial<ConfigsSearch>, opts?: { clearDrawer?: boolean; replace?: boolean }) => {
     void navigate({
@@ -49,34 +75,45 @@ export function ConfigsPage() {
           delete next.edit;
         }
         if (!next.q) delete next.q;
+        if (!next.view) delete next.view;
+        if (!next.speed) delete next.speed;
+        if (!next.harness) delete next.harness;
+        if (!next.platform) delete next.platform;
+        if (!next.scoring) delete next.scoring;
+        if (!next.status) delete next.status;
         return next;
       },
       replace: opts?.replace ?? false,
     } as never);
   }, [navigate]);
 
+  const contestReturnSearch = useCallback(() => ({
+    returnTab: 'contests' as const,
+    ...(searchQuery ? { returnQ: searchQuery } : {}),
+    ...(viewMode ? { returnView: viewMode } : {}),
+    ...(platformFilter !== 'all' ? { returnPlatform: platformFilter } : {}),
+    ...(scoringFilter !== 'all' ? { returnScoring: scoringFilter } : {}),
+    ...(contestStatusFilter !== 'all' ? { returnStatus: contestStatusFilter } : {}),
+  }), [searchQuery, viewMode, platformFilter, scoringFilter, contestStatusFilter]);
+
   const openNewContestPage = useCallback((replace = false) => {
     void navigate({
       to: '/configs/contests/new',
-      search: {
-        returnTab: 'contests',
-        ...(searchQuery ? { returnQ: searchQuery } : {}),
-      },
+      search: contestReturnSearch(),
       replace,
     });
-  }, [navigate, searchQuery]);
+  }, [navigate, contestReturnSearch]);
 
   const openEditContestPage = useCallback((targetPath: string, replace = false) => {
     void navigate({
       to: '/configs/contests/edit',
       search: {
         path: targetPath,
-        returnTab: 'contests',
-        ...(searchQuery ? { returnQ: searchQuery } : {}),
+        ...contestReturnSearch(),
       },
       replace,
     });
-  }, [navigate, searchQuery]);
+  }, [navigate, contestReturnSearch]);
 
   const loadForEdit = useCallback((kind: ConfigKind, path: string) => {
     const requestId = ++requestSeq.current;
@@ -201,9 +238,25 @@ export function ConfigsPage() {
 
     <ConfigLibrary
       activeTab={activeTab}
-      onTabChange={tab => patchSearch({ tab }, { replace: false })}
+      onTabChange={tab => patchSearch({ tab, status: undefined }, { replace: false })}
       search={searchQuery}
       onSearchChange={q => patchSearch({ q }, { replace: true })}
+      viewMode={viewMode}
+      onViewModeChange={view => patchSearch({ view }, { replace: true })}
+      agentSpeedFilter={speedFilter}
+      onAgentSpeedFilterChange={speed => patchSearch({ speed: speed === 'all' ? undefined : speed }, { replace: true })}
+      agentHarnessFilter={harnessFilter}
+      onAgentHarnessFilterChange={harness => patchSearch({ harness: harness === 'all' ? undefined : harness }, { replace: true })}
+      agentStatusFilter={agentStatusFilter}
+      onAgentStatusFilterChange={status => patchSearch({ status: status === 'all' ? undefined : status }, { replace: true })}
+      contestPlatformFilter={platformFilter}
+      onContestPlatformFilterChange={platform => patchSearch({ platform: platform === 'all' ? undefined : platform }, { replace: true })}
+      contestScoringFilter={scoringFilter}
+      onContestScoringFilterChange={scoring => patchSearch({ scoring: scoring === 'all' ? undefined : scoring }, { replace: true })}
+      contestStatusFilter={contestStatusFilter}
+      onContestStatusFilterChange={status => patchSearch({ status: status === 'all' ? undefined : status }, { replace: true })}
+      onResetAgentFilters={() => patchSearch({ q: undefined, speed: undefined, harness: undefined, status: undefined }, { replace: true })}
+      onResetContestFilters={() => patchSearch({ q: undefined, platform: undefined, scoring: undefined, status: undefined }, { replace: true })}
       loadingPath={editor.phase === 'loading' ? editor.path : ''}
       onEditAgent={path => openEditAgent(path)}
       onEditContest={path => openEditContestPage(path, false)}

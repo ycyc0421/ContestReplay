@@ -261,4 +261,38 @@ describe('batchComposerReducer', () => {
       'Agent「Broken Agent」配置无效',
     ]);
   });
+
+  it('TOGGLE_AGENT_GROUP and TOGGLE_CONTEST_GROUP atomically select all or deselect all in a group', () => {
+    let state = createInitialBatchComposerState({ agents: ['a1'], contests: ['c1', 'c2'], cells: [cellKey('a1', 'c1')] });
+
+    // Partial selection -> selects entire agent group and connects newly added agents to existing contests
+    state = batchComposerReducer(state, { type: 'TOGGLE_AGENT_GROUP', paths: ['a1', 'a2', 'a3'] });
+    expect(state.selectedAgents).toEqual(['a1', 'a2', 'a3']);
+    expect(state.selectedCells).toEqual(
+      expect.arrayContaining([
+        cellKey('a1', 'c1'),
+        cellKey('a2', 'c1'),
+        cellKey('a2', 'c2'),
+        cellKey('a3', 'c1'),
+        cellKey('a3', 'c2'),
+      ]),
+    );
+    // Existing sparse selection for a1 is preserved (a1 x c2 was not force-added)
+    expect(state.selectedCells).not.toContain(cellKey('a1', 'c2'));
+
+    // All selected -> deselects entire agent group and removes its cells
+    state = batchComposerReducer(state, { type: 'TOGGLE_AGENT_GROUP', paths: ['a1', 'a2', 'a3'] });
+    expect(state.selectedAgents).toEqual([]);
+    expect(state.selectedCells).toEqual([]);
+
+    // Contest group toggle: adds all contests in group, then removes them
+    state = batchComposerReducer(state, { type: 'TOGGLE_AGENT', path: 'a1' });
+    state = batchComposerReducer(state, { type: 'TOGGLE_CONTEST_GROUP', paths: ['c1', 'c3'] });
+    expect(state.selectedContests).toEqual(['c1', 'c2', 'c3']);
+    expect(state.selectedCells).toContain(cellKey('a1', 'c3'));
+
+    state = batchComposerReducer(state, { type: 'TOGGLE_CONTEST_GROUP', paths: ['c1', 'c3'] });
+    expect(state.selectedContests).toEqual(['c2']);
+    expect(state.selectedCells).toEqual([cellKey('a1', 'c2')]);
+  });
 });

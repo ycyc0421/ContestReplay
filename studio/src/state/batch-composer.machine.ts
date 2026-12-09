@@ -323,6 +323,8 @@ export type BatchComposerEvent =
   | { type: 'REMOVE_CONTEST'; path: string }
   | { type: 'SELECT_AGENTS'; paths: string[] }
   | { type: 'SELECT_CONTESTS'; paths: string[] }
+  | { type: 'TOGGLE_AGENT_GROUP'; paths: string[] }
+  | { type: 'TOGGLE_CONTEST_GROUP'; paths: string[] }
   | { type: 'HYDRATE_RERUN'; agents: string[]; contests: string[]; cells: string[] }
   | { type: 'TOGGLE_CELL'; agent: string; contest: string }
   | { type: 'SET_CELL_VALUE'; agent: string; contest: string; selected: boolean }
@@ -482,6 +484,56 @@ export function batchComposerReducer(
       const toAdd = event.paths.filter(p => !state.selectedContests.includes(p));
       if (!toAdd.length) return state;
       const base = invalidateSelection(state);
+      const nextCells = new Set(base.selectedCells);
+      for (const contest of toAdd) {
+        for (const agent of base.selectedAgents) nextCells.add(cellKey(agent, contest));
+      }
+      return {
+        ...base,
+        selectedContests: [...base.selectedContests, ...toAdd],
+        selectedCells: [...nextCells],
+      };
+    }
+
+    case 'TOGGLE_AGENT_GROUP': {
+      const uniquePaths = [...new Set(event.paths)];
+      if (!uniquePaths.length) return state;
+      const base = invalidateSelection(state);
+      const allSelected = uniquePaths.every(p => base.selectedAgents.includes(p));
+      if (allSelected) {
+        const removeSet = new Set(uniquePaths);
+        return {
+          ...base,
+          selectedAgents: base.selectedAgents.filter(p => !removeSet.has(p)),
+          selectedCells: base.selectedCells.filter(k => !removeSet.has(parseCell(k)[0])),
+        };
+      }
+      const toAdd = uniquePaths.filter(p => !base.selectedAgents.includes(p));
+      const nextCells = new Set(base.selectedCells);
+      for (const agent of toAdd) {
+        for (const contest of base.selectedContests) nextCells.add(cellKey(agent, contest));
+      }
+      return {
+        ...base,
+        selectedAgents: [...base.selectedAgents, ...toAdd],
+        selectedCells: [...nextCells],
+      };
+    }
+
+    case 'TOGGLE_CONTEST_GROUP': {
+      const uniquePaths = [...new Set(event.paths)];
+      if (!uniquePaths.length) return state;
+      const base = invalidateSelection(state);
+      const allSelected = uniquePaths.every(p => base.selectedContests.includes(p));
+      if (allSelected) {
+        const removeSet = new Set(uniquePaths);
+        return {
+          ...base,
+          selectedContests: base.selectedContests.filter(p => !removeSet.has(p)),
+          selectedCells: base.selectedCells.filter(k => !removeSet.has(parseCell(k)[1])),
+        };
+      }
+      const toAdd = uniquePaths.filter(p => !base.selectedContests.includes(p));
       const nextCells = new Set(base.selectedCells);
       for (const contest of toAdd) {
         for (const agent of base.selectedAgents) nextCells.add(cellKey(agent, contest));

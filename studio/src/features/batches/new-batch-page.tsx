@@ -1,8 +1,30 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate, useSearch } from '@tanstack/react-router';
-import { AlertTriangle, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, FileCheck2, Grid3X3, List, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Wrench, X } from 'lucide-react';
-import { motion } from 'motion/react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  FileCheck2,
+  Grid3X3,
+  Layers,
+  List,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { toast } from 'sonner';
 import type { CatalogAgent, CatalogContest } from '@studio-api';
 import { studioApi } from '@/lib/api';
@@ -19,6 +41,21 @@ import {
   sanitizeBatchDraft,
   type BatchDraft,
 } from '@/state/batch-composer.machine';
+import {
+  CANONICAL_SPEED_TIERS,
+  collectContestPlatforms,
+  filterCatalogAgents,
+  filterCatalogContests,
+  formatPlatformLabel,
+  formatScoringMode,
+  getGroupSelectionSummary,
+  groupAgentsByModelFamily,
+  groupContestsByPlatform,
+  shouldDefaultGrouped,
+  type AgentSpeedFilter,
+  type CatalogViewMode,
+  type GroupSelectionState,
+} from '@/features/configs/catalog-grouping';
 import { Button } from '@/components/ui/button';
 import { Card, PageHeader } from '@/components/ui/card';
 import { Field, Input } from '@/components/ui/fields';
@@ -26,7 +63,7 @@ import { Select, SelectItem } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { AnimatedPanel, SPRING_INDICATOR } from '@/design-system/motion';
+import { AnimatedPanel, PANEL_TRANSITION, SPRING_INDICATOR } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
 import { ExecutionMatrix, formatContestDuration } from './execution-matrix';
 
@@ -55,11 +92,105 @@ function findUniqueCatalogMatch<T extends { path: string }>(entries: T[], reques
   return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
 }
 
-function Mark({ selected }: { selected: boolean }) {
+function Mark({ selected, state }: { selected?: boolean; state?: GroupSelectionState }) {
+  const resolved: GroupSelectionState = state ?? (selected ? 'checked' : 'unchecked');
   return (
-    <span className={cn('flex size-4 shrink-0 items-center justify-center rounded-[2px] border', selected ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/35')}>
-      {selected && <Check className="size-3" />}
+    <span
+      className={cn(
+        'flex size-4 shrink-0 items-center justify-center rounded-[2px] border transition-colors',
+        resolved === 'checked'
+          ? 'border-primary bg-primary text-primary-foreground'
+          : resolved === 'indeterminate'
+            ? 'border-primary bg-primary/15 text-primary'
+            : 'border-muted-foreground/35 bg-surface',
+      )}
+    >
+      {resolved === 'checked' && <Check className="size-3" />}
+      {resolved === 'indeterminate' && <Minus className="size-3" strokeWidth={2.5} />}
     </span>
+  );
+}
+
+function CompactViewToggle({
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  value: CatalogViewMode;
+  onChange: (next: CatalogViewMode) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className="inline-flex h-7 items-center rounded-[3px] border border-border bg-muted/65 p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={value === 'grouped'}
+        onClick={() => onChange('grouped')}
+        className={cn(
+          'inline-flex h-full items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors',
+          value === 'grouped'
+            ? 'border border-border/80 bg-surface text-foreground shadow-xs'
+            : 'border border-transparent text-muted-foreground hover:text-foreground',
+        )}
+      >
+        <Layers className="size-3" />
+        <span>分组</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={value === 'flat'}
+        onClick={() => onChange('flat')}
+        className={cn(
+          'inline-flex h-full items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors',
+          value === 'flat'
+            ? 'border border-border/80 bg-surface text-foreground shadow-xs'
+            : 'border border-transparent text-muted-foreground hover:text-foreground',
+        )}
+      >
+        <List className="size-3" />
+        <span>平铺</span>
+      </button>
+    </div>
+  );
+}
+
+function QuickFilterChip({
+  label,
+  active,
+  count,
+  mono,
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  count?: number;
+  mono?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn(
+        'inline-flex h-6 items-center gap-1 rounded-[2px] border px-2 text-[11px] transition-colors active:scale-[0.98]',
+        mono && 'font-mono text-[10px]',
+        active
+          ? 'border-primary bg-primary font-medium text-primary-foreground'
+          : 'border-border-subtle bg-surface-subtle/65 text-muted-foreground hover:border-border hover:text-foreground',
+      )}
+    >
+      <span>{label}</span>
+      {count !== undefined && (
+        <span className={cn('font-mono text-[9px] tabular-nums', active ? 'opacity-80' : 'opacity-65')}>
+          {count}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -79,19 +210,106 @@ function FilterMenu({ count, onReset, children }: { count: number; onReset: () =
   );
 }
 
+function AgentRow({
+  agent,
+  selected,
+  grouped,
+  onToggle,
+}: {
+  agent: CatalogAgent;
+  selected: boolean;
+  grouped: boolean;
+  onToggle: (path: string) => void;
+}) {
+  const distinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
+  const isLegacyEnv = agent.provider_mode === 'legacy_env';
+  const formattedIssues = agent.issues.map(formatCatalogIssue);
+  return (
+    <div
+      className={cn(
+        'py-3 transition-colors',
+        grouped ? 'pl-9 pr-4' : 'px-4',
+        agent.valid ? 'hover:bg-surface-subtle/75' : 'bg-muted/15',
+        selected && agent.valid && 'bg-surface-selected/45',
+      )}
+    >
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        disabled={!agent.valid}
+        onClick={() => onToggle(agent.path)}
+        className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
+      >
+        <span className="mt-0.5"><Mark selected={selected} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-sm font-medium">{distinctName ? agent.name : agent.id}</span>
+            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+            {distinctName ? `${agent.id} · ${agent.model}` : agent.model}
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+            <span>{agent.vendor ?? '未标厂商'}</span>
+            {agent.reasoning_effort && agent.reasoning_effort !== 'default' && (
+              <Badge className="px-1.5 py-0 text-[9px]">{agent.reasoning_effort}</Badge>
+            )}
+            {agent.speed_tier && agent.speed_tier !== 'standard' && (
+              <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
+            )}
+            {isLegacyEnv ? (
+              <>
+                <Badge className="px-1.5 py-0 text-[9px]">环境变量（旧版）</Badge>
+                {agent.credential_ready === false && <span className="text-warning">环境变量未就绪</span>}
+              </>
+            ) : (
+              !agent.provider_available && <span className="text-warning">Provider 未就绪</span>
+            )}
+            {!agent.valid && <span className="text-danger">配置无效</span>}
+          </div>
+        </div>
+      </button>
+      {!agent.valid && (
+        <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
+          <span className="min-w-0 flex-1 leading-4">{formattedIssues.join('；') || '配置校验未通过'}</span>
+          <Link
+            to="/configs"
+            search={{ tab: 'agents', drawer: 'edit-agent', path: agent.path }}
+            className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+          >
+            <Wrench className="size-3" />前往修复
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentList({
   items,
   totalCount,
   selected,
+  viewMode,
+  collapsedGroups,
+  onToggleCollapse,
   onToggle,
+  onToggleGroup,
   onResetFilters,
 }: {
   items: CatalogAgent[];
   totalCount: number;
   selected: Set<string>;
+  viewMode: CatalogViewMode;
+  collapsedGroups: Set<string>;
+  onToggleCollapse: (groupKey: string) => void;
   onToggle: (path: string) => void;
+  onToggleGroup: (paths: string[]) => void;
   onResetFilters: () => void;
 }) {
+  const reducedMotion = useReducedMotion();
+  const groups = useMemo(() => groupAgentsByModelFamily(items), [items]);
+
   if (totalCount === 0) {
     return (
       <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
@@ -114,57 +332,102 @@ function AgentList({
       </div>
     );
   }
+  if (viewMode === 'flat') {
+    return (
+      <div className="divide-y divide-border-subtle">
+        {items.map(agent => (
+          <AgentRow key={agent.path} agent={agent} selected={selected.has(agent.path)} grouped={false} onToggle={onToggle} />
+        ))}
+      </div>
+    );
+  }
+
   return (
-    <div className="divide-y">
-      {items.map(agent => {
-        const distinctName = Boolean(agent.name && agent.name.trim() && agent.name.trim() !== agent.id);
-        const isLegacyEnv = agent.provider_mode === 'legacy_env';
-        const formattedIssues = agent.issues.map(formatCatalogIssue);
+    <div className="divide-y divide-border" data-testid="batch-agents-grouped-list">
+      {groups.map(group => {
+        const collapsed = collapsedGroups.has(group.key);
+        const summary = getGroupSelectionSummary(group.items, selected);
+        const ariaChecked: boolean | 'mixed' =
+          summary.state === 'checked' ? true : summary.state === 'indeterminate' ? 'mixed' : false;
         return (
-          <div key={agent.path} className={cn('px-4 py-3.5 transition-colors', agent.valid ? 'hover:bg-muted/45' : 'bg-muted/15')}>
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={selected.has(agent.path)}
-              disabled={!agent.valid}
-              onClick={() => onToggle(agent.path)}
-              className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
-            >
-              <Mark selected={selected.has(agent.path)} />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-sm font-medium">{distinctName ? agent.name : agent.id}</span>
-                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
-                </div>
-                <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
-                  {distinctName ? `${agent.id} · ${agent.model}` : agent.model}
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
-                  <span>{agent.vendor ?? '未标厂商'}</span>
-                  {agent.speed_tier && agent.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{agent.speed_tier}</Badge>}
-                  {isLegacyEnv ? (
-                    <>
-                      <Badge className="px-1.5 py-0.5 text-[9px]">环境变量（旧版）</Badge>
-                      {agent.credential_ready === false && <span className="text-warning">环境变量未就绪</span>}
-                    </>
-                  ) : (
-                    !agent.provider_available && <span className="text-warning">Provider 未就绪</span>
+          <div key={group.key} data-testid={`batch-agent-group-${group.key}`}>
+            <div className="flex items-center gap-2 bg-surface-subtle/85 px-4 py-2 transition-colors hover:bg-surface-selected/55">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={ariaChecked}
+                aria-label={`全选模型组 ${group.label}`}
+                disabled={summary.disabled}
+                onClick={() => onToggleGroup(summary.validPaths)}
+                className="flex shrink-0 items-center justify-center rounded-[2px] p-0.5 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Mark state={summary.state} />
+              </button>
+              <button
+                type="button"
+                aria-expanded={!collapsed}
+                onClick={() => onToggleCollapse(group.key)}
+                className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-mono text-xs font-semibold text-foreground">{group.label}</span>
+                  {group.vendors.length === 1 && (
+                    <span className="hidden font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground sm:inline">
+                      {group.vendors[0]}
+                    </span>
                   )}
-                  {!agent.valid && <span className="text-danger">配置无效</span>}
+                  {group.invalidCount > 0 && (
+                    <Badge className="border-danger/30 bg-danger/10 px-1.5 py-0 text-[9px] text-danger tabular-nums">
+                      {group.invalidCount} 无效
+                    </Badge>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-2">
+                  <span
+                    className={cn(
+                      'font-mono text-[10px] tabular-nums',
+                      summary.checkedCount > 0 ? 'font-medium text-foreground' : 'text-muted-foreground',
+                    )}
+                  >
+                    {summary.checkedCount > 0
+                      ? `${summary.checkedCount}/${summary.validCount} 已选`
+                      : `${group.items.length} 个变体`}
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      'size-3.5 text-muted-foreground transition-transform duration-150',
+                      collapsed && '-rotate-90',
+                    )}
+                  />
+                </span>
+              </button>
+            </div>
+            {reducedMotion ? (
+              !collapsed && (
+                <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                  {group.items.map(agent => (
+                    <AgentRow key={agent.path} agent={agent} selected={selected.has(agent.path)} grouped onToggle={onToggle} />
+                  ))}
                 </div>
-              </div>
-            </button>
-            {!agent.valid && (
-              <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
-                <span className="min-w-0 flex-1 leading-4">{formattedIssues.join('；') || '配置校验未通过'}</span>
-                <Link
-                  to="/configs"
-                  search={{ tab: 'agents', drawer: 'edit-agent', path: agent.path }}
-                  className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
-                >
-                  <Wrench className="size-3" />前往修复
-                </Link>
-              </div>
+              )
+            ) : (
+              <AnimatePresence initial={false}>
+                {!collapsed && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={PANEL_TRANSITION}
+                    className="overflow-hidden border-t border-border-subtle bg-surface"
+                  >
+                    <div className="divide-y divide-border-subtle">
+                      {group.items.map(agent => (
+                        <AgentRow key={agent.path} agent={agent} selected={selected.has(agent.path)} grouped onToggle={onToggle} />
+                      ))}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             )}
           </div>
         );
@@ -173,19 +436,90 @@ function AgentList({
   );
 }
 
+function ContestRow({
+  contest,
+  selected,
+  grouped,
+  onToggle,
+}: {
+  contest: CatalogContest;
+  selected: boolean;
+  grouped: boolean;
+  onToggle: (path: string) => void;
+}) {
+  return (
+    <div
+      className={cn(
+        'py-3 transition-colors',
+        grouped ? 'pl-9 pr-4' : 'px-4',
+        contest.valid ? 'hover:bg-surface-subtle/75' : 'bg-muted/15',
+        selected && contest.valid && 'bg-surface-selected/45',
+      )}
+    >
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        disabled={!contest.valid}
+        onClick={() => onToggle(contest.path)}
+        className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
+      >
+        <span className="mt-0.5"><Mark selected={selected} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-sm font-medium">{contest.title}</span>
+            <Badge>v{contest.data_version}</Badge>
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{contest.id}</div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+            <span>{contest.problem_count} 题</span>
+            <span>{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</span>
+            <span>{Math.round(contest.time_limit_ms / 60_000)} 分钟</span>
+            {contest.scoring_mode && <Badge className="px-1.5 py-0 text-[9px]">{formatScoringMode(contest.scoring_mode)}</Badge>}
+            {!contest.valid && <span className="text-danger">配置无效</span>}
+          </div>
+        </div>
+      </button>
+      {!contest.valid && (
+        <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
+          <span className="min-w-0 flex-1 leading-4">{contest.issues.map(formatCatalogIssue).join('；') || '配置校验未通过'}</span>
+          <Link
+            to="/configs/contests/edit"
+            search={{ path: contest.path, returnTab: 'contests' }}
+            className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+          >
+            <Wrench className="size-3" />前往修复
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ContestList({
   items,
   totalCount,
   selected,
+  viewMode,
+  collapsedGroups,
+  onToggleCollapse,
   onToggle,
+  onToggleGroup,
   onResetFilters,
 }: {
   items: CatalogContest[];
   totalCount: number;
   selected: Set<string>;
+  viewMode: CatalogViewMode;
+  collapsedGroups: Set<string>;
+  onToggleCollapse: (groupKey: string) => void;
   onToggle: (path: string) => void;
+  onToggleGroup: (paths: string[]) => void;
   onResetFilters: () => void;
 }) {
+  const reducedMotion = useReducedMotion();
+  const groups = useMemo(() => groupContestsByPlatform(items), [items]);
+
   if (totalCount === 0) {
     return (
       <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
@@ -195,7 +529,7 @@ function ContestList({
         <div className="text-sm font-medium">尚未创建 Contest</div>
         <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">上传比赛题面并配置本地答案或远端 OJ 判题，即可加入评测批次。</p>
         <Button asChild variant="secondary" size="sm" className="mt-4">
-          <Link to="/configs" search={{ tab: 'contests', drawer: 'new-contest' }}><Plus className="size-3.5" />新建 Contest</Link>
+          <Link to="/configs/contests/new" search={{ returnTab: 'contests' }}><Plus className="size-3.5" />新建 Contest</Link>
         </Button>
       </div>
     );
@@ -208,47 +542,101 @@ function ContestList({
       </div>
     );
   }
+  if (viewMode === 'flat') {
+    return (
+      <div className="divide-y divide-border-subtle">
+        {items.map(contest => (
+          <ContestRow key={contest.path} contest={contest} selected={selected.has(contest.path)} grouped={false} onToggle={onToggle} />
+        ))}
+      </div>
+    );
+  }
+
   return (
-    <div className="divide-y">
-      {items.map(contest => (
-        <div key={contest.path} className={cn('px-4 py-3.5 transition-colors', contest.valid ? 'hover:bg-muted/45' : 'bg-muted/15')}>
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={selected.has(contest.path)}
-            disabled={!contest.valid}
-            onClick={() => onToggle(contest.path)}
-            className="flex w-full items-start gap-3 text-left disabled:cursor-not-allowed disabled:opacity-65"
-          >
-            <Mark selected={selected.has(contest.path)} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-sm font-medium">{contest.title}</span>
-                <Badge>v{contest.data_version}</Badge>
-              </div>
-              <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">{contest.id}</div>
-              <div className="mt-1.5 flex flex-wrap gap-2 text-[10px] text-muted-foreground">
-                <span>{contest.problem_count} 题</span>
-                <span>{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</span>
-                <span>{Math.round(contest.time_limit_ms / 60_000)} 分钟</span>
-                {!contest.valid && <span className="text-danger">配置无效</span>}
-              </div>
-            </div>
-          </button>
-          {!contest.valid && (
-            <div className="mt-2 ml-7 flex flex-wrap items-center justify-between gap-2 border-l-2 border-danger/50 pl-2.5 text-[11px] text-danger">
-              <span className="min-w-0 flex-1 leading-4">{contest.issues.map(formatCatalogIssue).join('；') || '配置校验未通过'}</span>
-              <Link
-                to="/configs"
-                search={{ tab: 'contests', drawer: 'edit-contest', path: contest.path }}
-                className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+    <div className="divide-y divide-border" data-testid="batch-contests-grouped-list">
+      {groups.map(group => {
+        const collapsed = collapsedGroups.has(group.key);
+        const summary = getGroupSelectionSummary(group.items, selected);
+        const ariaChecked: boolean | 'mixed' =
+          summary.state === 'checked' ? true : summary.state === 'indeterminate' ? 'mixed' : false;
+        return (
+          <div key={group.key} data-testid={`batch-contest-group-${group.key}`}>
+            <div className="flex items-center gap-2 bg-surface-subtle/85 px-4 py-2 transition-colors hover:bg-surface-selected/55">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={ariaChecked}
+                aria-label={`全选平台组 ${group.label}`}
+                disabled={summary.disabled}
+                onClick={() => onToggleGroup(summary.validPaths)}
+                className="flex shrink-0 items-center justify-center rounded-[2px] p-0.5 disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <Wrench className="size-3" />前往修复
-              </Link>
+                <Mark state={summary.state} />
+              </button>
+              <button
+                type="button"
+                aria-expanded={!collapsed}
+                onClick={() => onToggleCollapse(group.key)}
+                className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-xs font-semibold text-foreground">{group.label}</span>
+                  {group.invalidCount > 0 && (
+                    <Badge className="border-danger/30 bg-danger/10 px-1.5 py-0 text-[9px] text-danger tabular-nums">
+                      {group.invalidCount} 无效
+                    </Badge>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-2">
+                  <span
+                    className={cn(
+                      'font-mono text-[10px] tabular-nums',
+                      summary.checkedCount > 0 ? 'font-medium text-foreground' : 'text-muted-foreground',
+                    )}
+                  >
+                    {summary.checkedCount > 0
+                      ? `${summary.checkedCount}/${summary.validCount} 已选`
+                      : `${group.items.length} 场赛事`}
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      'size-3.5 text-muted-foreground transition-transform duration-150',
+                      collapsed && '-rotate-90',
+                    )}
+                  />
+                </span>
+              </button>
             </div>
-          )}
-        </div>
-      ))}
+            {reducedMotion ? (
+              !collapsed && (
+                <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                  {group.items.map(contest => (
+                    <ContestRow key={contest.path} contest={contest} selected={selected.has(contest.path)} grouped onToggle={onToggle} />
+                  ))}
+                </div>
+              )
+            ) : (
+              <AnimatePresence initial={false}>
+                {!collapsed && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={PANEL_TRANSITION}
+                    className="overflow-hidden border-t border-border-subtle bg-surface"
+                  >
+                    <div className="divide-y divide-border-subtle">
+                      {group.items.map(contest => (
+                        <ContestRow key={contest.path} contest={contest} selected={selected.has(contest.path)} grouped onToggle={onToggle} />
+                      ))}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -258,11 +646,13 @@ function MatrixAgentPicker({
   selectedAgents,
   selectedContests,
   onToggle,
+  onToggleGroup,
 }: {
   agents: CatalogAgent[];
   selectedAgents: Set<string>;
   selectedContests: CatalogContest[];
   onToggle: (path: string) => void;
+  onToggleGroup: (paths: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -270,13 +660,11 @@ function MatrixAgentPicker({
   const allSelectedContestsRemote =
     selectedContests.length > 0 && selectedContests.every(contest => contest.judge_kind !== 'local');
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return agents;
-    return agents.filter(agent =>
-      `${agent.id} ${agent.name ?? ''} ${agent.model} ${agent.vendor ?? ''} ${agent.harness}`.toLowerCase().includes(q),
-    );
-  }, [agents, query]);
+  const filtered = useMemo(
+    () => filterCatalogAgents(agents, { query }),
+    [agents, query],
+  );
+  const groups = useMemo(() => groupAgentsByModelFamily(filtered), [filtered]);
 
   return (
     <Popover open={open} onOpenChange={next => { setOpen(next); if (!next) setQuery(''); }}>
@@ -295,8 +683,13 @@ function MatrixAgentPicker({
           </span>
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 p-0">
-        <div className="border-b px-3 py-2.5">
+      <PopoverContent
+        side="bottom"
+        align="start"
+        collisionPadding={16}
+        className="flex max-h-[min(420px,var(--radix-popover-content-available-height))] w-[356px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden p-0"
+      >
+        <div className="shrink-0 border-b px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold">原地调整 Agent</span>
             <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -314,55 +707,85 @@ function MatrixAgentPicker({
             />
           </label>
         </div>
-        <div className="scrollbar-thin max-h-[260px] divide-y overflow-y-auto">
-          {filtered.length === 0 ? (
+        <div className="scrollbar-thin min-h-0 flex-1 divide-y divide-border overflow-y-auto" data-testid="matrix-agent-picker-list">
+          {groups.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-muted-foreground">没有匹配的 Agent</div>
           ) : (
-            filtered.map(agent => {
-              const checked = selectedAgents.has(agent.path);
-              const display = agent.name?.trim() || agent.id;
-              const isLegacyEnv = agent.provider_mode === 'legacy_env';
-              const notReady = isLegacyEnv ? agent.credential_ready === false : !agent.provider_available;
-              const localOnlyWarn = agent.harness === 'builtin-responses' && allSelectedContestsRemote;
+            groups.map(group => {
+              const summary = getGroupSelectionSummary(group.items, selectedAgents);
+              const allGroupSelected = summary.state === 'checked';
               return (
-                <button
-                  key={agent.path}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={checked}
-                  disabled={!agent.valid}
-                  onClick={() => onToggle(agent.path)}
-                  className={cn(
-                    'flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55',
-                    checked && 'bg-primary/[0.04] dark:bg-white/[0.04]',
-                  )}
-                >
-                  <span className="mt-0.5"><Mark selected={checked} /></span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-medium text-foreground">{display}</span>
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                <div key={group.key} data-testid={`matrix-agent-group-${group.key}`}>
+                  <div className="flex items-center justify-between gap-2 bg-surface-subtle/90 px-3 py-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-mono text-[11px] font-semibold text-foreground">{group.label}</span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {summary.checkedCount}/{summary.validCount}
+                      </span>
                     </div>
-                    <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{agent.model}</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                      {agent.speed_tier && agent.speed_tier !== 'standard' && (
-                        <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
-                      )}
-                      {!agent.valid && <span className="text-danger">配置无效</span>}
-                      {agent.valid && notReady && (
-                        <span className="text-warning">{isLegacyEnv ? '环境变量未就绪' : 'Provider 未就绪'}</span>
-                      )}
-                      {agent.valid && localOnlyWarn && (
-                        <span className="text-warning">仅支持本地赛</span>
-                      )}
-                    </div>
+                    <button
+                      type="button"
+                      disabled={summary.disabled}
+                      aria-label={`${allGroupSelected ? '取消本组' : '全选本组'} ${group.label}`}
+                      onClick={() => onToggleGroup(summary.validPaths)}
+                      className="shrink-0 text-[11px] font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {allGroupSelected ? '取消本组' : '全选本组'}
+                    </button>
                   </div>
-                </button>
+                  <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                    {group.items.map(agent => {
+                      const checked = selectedAgents.has(agent.path);
+                      const display = agent.name?.trim() || agent.id;
+                      const isLegacyEnv = agent.provider_mode === 'legacy_env';
+                      const notReady = isLegacyEnv ? agent.credential_ready === false : !agent.provider_available;
+                      const localOnlyWarn = agent.harness === 'builtin-responses' && allSelectedContestsRemote;
+                      return (
+                        <button
+                          key={agent.path}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          disabled={!agent.valid}
+                          onClick={() => onToggle(agent.path)}
+                          className={cn(
+                            'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
+                            checked && 'bg-surface-selected/45',
+                          )}
+                        >
+                          <span className="mt-0.5"><Mark selected={checked} /></span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-medium text-foreground">{display}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="truncate font-mono text-muted-foreground">{agent.model}</span>
+                              {agent.reasoning_effort && agent.reasoning_effort !== 'default' && (
+                                <Badge className="px-1.5 py-0 text-[9px]">{agent.reasoning_effort}</Badge>
+                              )}
+                              {agent.speed_tier && agent.speed_tier !== 'standard' && (
+                                <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
+                              )}
+                              {!agent.valid && <span className="text-danger">配置无效</span>}
+                              {agent.valid && notReady && (
+                                <span className="text-warning">{isLegacyEnv ? '环境变量未就绪' : 'Provider 未就绪'}</span>
+                              )}
+                              {agent.valid && localOnlyWarn && (
+                                <span className="text-warning">仅支持本地赛</span>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               );
             })
           )}
         </div>
-        <div className="flex items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
           <span>增删即时生效，保留其余行勾选</span>
           <Link to="/configs" search={{ tab: 'agents' }} className="text-primary hover:underline">配置库</Link>
         </div>
@@ -376,11 +799,13 @@ function MatrixContestPicker({
   selectedContests,
   selectedAgents,
   onToggle,
+  onToggleGroup,
 }: {
   contests: CatalogContest[];
   selectedContests: Set<string>;
   selectedAgents: CatalogAgent[];
   onToggle: (path: string) => void;
+  onToggleGroup: (paths: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -388,13 +813,11 @@ function MatrixContestPicker({
   const allSelectedAgentsBuiltin =
     selectedAgents.length > 0 && selectedAgents.every(agent => agent.harness === 'builtin-responses');
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return contests;
-    return contests.filter(contest =>
-      `${contest.id} ${contest.title} ${judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}`.toLowerCase().includes(q),
-    );
-  }, [contests, query]);
+  const filtered = useMemo(
+    () => filterCatalogContests(contests, { query }),
+    [contests, query],
+  );
+  const groups = useMemo(() => groupContestsByPlatform(filtered), [filtered]);
 
   return (
     <Popover open={open} onOpenChange={next => { setOpen(next); if (!next) setQuery(''); }}>
@@ -413,8 +836,13 @@ function MatrixContestPicker({
           </span>
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 p-0">
-        <div className="border-b px-3 py-2.5">
+      <PopoverContent
+        side="bottom"
+        align="start"
+        collisionPadding={16}
+        className="flex max-h-[min(420px,var(--radix-popover-content-available-height))] w-[356px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden p-0"
+      >
+        <div className="shrink-0 border-b px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold">原地调整 Contest</span>
             <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -432,47 +860,76 @@ function MatrixContestPicker({
             />
           </label>
         </div>
-        <div className="scrollbar-thin max-h-[260px] divide-y overflow-y-auto">
-          {filtered.length === 0 ? (
+        <div className="scrollbar-thin min-h-0 flex-1 divide-y divide-border overflow-y-auto" data-testid="matrix-contest-picker-list">
+          {groups.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-muted-foreground">没有匹配的 Contest</div>
           ) : (
-            filtered.map(contest => {
-              const checked = selectedContests.has(contest.path);
-              const incompatibleWarn = allSelectedAgentsBuiltin && contest.judge_kind !== 'local';
+            groups.map(group => {
+              const summary = getGroupSelectionSummary(group.items, selectedContests);
+              const allGroupSelected = summary.state === 'checked';
               return (
-                <button
-                  key={contest.path}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={checked}
-                  disabled={!contest.valid}
-                  onClick={() => onToggle(contest.path)}
-                  className={cn(
-                    'flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-55',
-                    checked && 'bg-primary/[0.04] dark:bg-white/[0.04]',
-                  )}
-                >
-                  <span className="mt-0.5"><Mark selected={checked} /></span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-medium text-foreground">{contest.title}</span>
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                        {formatContestDuration(contest.time_limit_ms)} · v{contest.data_version}
+                <div key={group.key} data-testid={`matrix-contest-group-${group.key}`}>
+                  <div className="flex items-center justify-between gap-2 bg-surface-subtle/90 px-3 py-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[11px] font-semibold text-foreground">{group.label}</span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {summary.checkedCount}/{summary.validCount}
                       </span>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                      <Badge className="px-1.5 py-0 text-[9px]">{judgeKindLabels[contest.judge_kind] ?? contest.judge_kind}</Badge>
-                      <span className="font-mono text-muted-foreground">{contest.problem_count} 题</span>
-                      {!contest.valid && <span className="text-danger">配置无效</span>}
-                      {contest.valid && incompatibleWarn && <span className="text-warning">与当前 Agent 不兼容</span>}
-                    </div>
+                    <button
+                      type="button"
+                      disabled={summary.disabled}
+                      aria-label={`${allGroupSelected ? '取消本组' : '全选本组'} ${group.label}`}
+                      onClick={() => onToggleGroup(summary.validPaths)}
+                      className="shrink-0 text-[11px] font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {allGroupSelected ? '取消本组' : '全选本组'}
+                    </button>
                   </div>
-                </button>
+                  <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
+                    {group.items.map(contest => {
+                      const checked = selectedContests.has(contest.path);
+                      const incompatibleWarn = allSelectedAgentsBuiltin && contest.judge_kind !== 'local';
+                      return (
+                        <button
+                          key={contest.path}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          disabled={!contest.valid}
+                          onClick={() => onToggle(contest.path)}
+                          className={cn(
+                            'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
+                            checked && 'bg-surface-selected/45',
+                          )}
+                        >
+                          <span className="mt-0.5"><Mark selected={checked} /></span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-medium text-foreground">{contest.title}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {formatContestDuration(contest.time_limit_ms)} · v{contest.data_version}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="font-mono text-muted-foreground">{contest.problem_count} 题</span>
+                              {contest.scoring_mode && (
+                                <Badge className="px-1.5 py-0 text-[9px]">{formatScoringMode(contest.scoring_mode)}</Badge>
+                              )}
+                              {!contest.valid && <span className="text-danger">配置无效</span>}
+                              {contest.valid && incompatibleWarn && <span className="text-warning">与当前 Agent 不兼容</span>}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               );
             })
           )}
         </div>
-        <div className="flex items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between border-t bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
           <span>增删即时生效，保留其余列勾选</span>
           <Link to="/configs" search={{ tab: 'contests' }} className="text-primary hover:underline">配置库</Link>
         </div>
@@ -490,9 +947,14 @@ export function NewBatchPage() {
   const [contestSearch, setContestSearch] = useState('');
   const [vendor, setVendor] = useState('all');
   const [harness, setHarness] = useState('all');
+  const [speedTier, setSpeedTier] = useState<AgentSpeedFilter>('all');
   const [judge, setJudge] = useState('all');
   const [agentsOnlySelected, setAgentsOnlySelected] = useState(false);
   const [contestsOnlySelected, setContestsOnlySelected] = useState(false);
+  const [agentViewOverride, setAgentViewOverride] = useState<CatalogViewMode | undefined>(undefined);
+  const [contestViewOverride, setContestViewOverride] = useState<CatalogViewMode | undefined>(undefined);
+  const [collapsedAgentGroups, setCollapsedAgentGroups] = useState<Set<string>>(() => new Set());
+  const [collapsedContestGroups, setCollapsedContestGroups] = useState<Set<string>>(() => new Set());
   const autoPreflightGenRef = useRef<number | null>(null);
   const consumedRerunTokenRef = useRef<string | null>(null);
   const navigate = useNavigate();
@@ -692,17 +1154,45 @@ export function NewBatchPage() {
     dispatch({ type: 'TOGGLE_CELL_GROUP', keys });
   };
 
-  const agentFilterCount = Number(vendor !== 'all') + Number(harness !== 'all');
-  const filteredAgents = agents.filter(agent =>
-    (!agentSearch || `${agent.id} ${agent.name ?? ''} ${agent.model} ${agent.vendor ?? ''}`.toLowerCase().includes(agentSearch.toLowerCase())) &&
-    (vendor === 'all' || agent.vendor === vendor) &&
-    (harness === 'all' || agent.harness === harness) &&
-    (!agentsOnlySelected || selectedAgents.has(agent.path)),
-  );
-  const filteredContests = contests.filter(contest =>
-    (!contestSearch || `${contest.id} ${contest.title}`.toLowerCase().includes(contestSearch.toLowerCase())) &&
-    (judge === 'all' || contest.judge_kind === judge) &&
-    (!contestsOnlySelected || selectedContests.has(contest.path)),
+  const agentFilterCount = Number(vendor !== 'all') + Number(harness !== 'all') + Number(speedTier !== 'all');
+  const filteredAgents = useMemo(() => {
+    const base = filterCatalogAgents(agents, {
+      query: agentSearch,
+      vendor,
+      harness,
+      speedTier,
+    });
+    return agentsOnlySelected ? base.filter(agent => selectedAgents.has(agent.path)) : base;
+  }, [agents, agentSearch, vendor, harness, speedTier, agentsOnlySelected, selectedAgents]);
+
+  const filteredContests = useMemo(() => {
+    const base = filterCatalogContests(contests, {
+      query: contestSearch,
+      platform: judge,
+    });
+    return contestsOnlySelected ? base.filter(contest => selectedContests.has(contest.path)) : base;
+  }, [contests, contestSearch, judge, contestsOnlySelected, selectedContests]);
+
+  const allAgentGroups = useMemo(() => groupAgentsByModelFamily(agents), [agents]);
+  const allContestGroups = useMemo(() => groupContestsByPlatform(contests), [contests]);
+  const agentViewMode: CatalogViewMode = agentViewOverride ?? (shouldDefaultGrouped(allAgentGroups) ? 'grouped' : 'flat');
+  const contestViewMode: CatalogViewMode = contestViewOverride ?? (shouldDefaultGrouped(allContestGroups) ? 'grouped' : 'flat');
+  const filteredAgentGroupKeys = useMemo(() => groupAgentsByModelFamily(filteredAgents).map(g => g.key), [filteredAgents]);
+  const filteredContestGroupKeys = useMemo(() => groupContestsByPlatform(filteredContests).map(g => g.key), [filteredContests]);
+  const allAgentsCollapsed = filteredAgentGroupKeys.length > 0 && filteredAgentGroupKeys.every(k => collapsedAgentGroups.has(k));
+  const allContestsCollapsed = filteredContestGroupKeys.length > 0 && filteredContestGroupKeys.every(k => collapsedContestGroups.has(k));
+
+  const agentHarnesses = useMemo(() => [...new Set(agents.map(a => a.harness))].sort((a, b) => a.localeCompare(b, 'en')), [agents]);
+  const contestPlatformCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const contest of contests) {
+      counts.set(contest.judge_kind, (counts.get(contest.judge_kind) ?? 0) + 1);
+    }
+    return counts;
+  }, [contests]);
+  const activeContestPlatforms = useMemo(
+    () => collectContestPlatforms(contests).filter(platform => (contestPlatformCounts.get(platform) ?? 0) > 0),
+    [contests, contestPlatformCounts],
   );
 
   const selectedPairs = useMemo(() => composer.selectedCells.map(parseCell).map(([agent, contest]) => ({ agent, contest })), [composer.selectedCells]);
@@ -832,62 +1322,152 @@ export function NewBatchPage() {
         <div className="grid items-start gap-5 xl:grid-cols-2">
           <Card className="overflow-hidden">
             <div className="border-b p-4">
-              <div className="flex items-center justify-between">
-                <div><h2 className="text-sm font-semibold">Agent 目录</h2><p className="mt-1 text-[11px] text-muted-foreground">{filteredAgents.length} 个结果 · {selectedAgents.size} 已选</p></div>
-                <div className="flex items-center">
-                  <Button variant="ghost" size="sm" className={cn(agentsOnlySelected && 'bg-muted text-primary')} onClick={() => setAgentsOnlySelected(value => !value)}>已选 {selectedAgents.size}</Button>
-                  <Button variant="ghost" size="icon" aria-label="刷新 Agent 目录" onClick={() => void agentsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">Agent 目录</h2>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">{filteredAgents.length} 个结果 · {selectedAgents.size} 已选</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <CompactViewToggle ariaLabel="Agent 视图模式" value={agentViewMode} onChange={setAgentViewOverride} />
+                  {agentViewMode === 'grouped' && filteredAgentGroupKeys.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-7"
+                      aria-label={allAgentsCollapsed ? '展开全部 Agent 分组' : '折叠全部 Agent 分组'}
+                      onClick={() => setCollapsedAgentGroups(allAgentsCollapsed ? new Set() : new Set(filteredAgentGroupKeys))}
+                    >
+                      {allAgentsCollapsed ? <ChevronsUpDown className="size-3.5" /> : <ChevronsDownUp className="size-3.5" />}
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="sm" className={cn('h-7 px-2 text-xs', agentsOnlySelected && 'bg-muted text-primary')} onClick={() => setAgentsOnlySelected(value => !value)}>已选 {selectedAgents.size}</Button>
+                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Agent 目录" onClick={() => void agentsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
                 </div>
               </div>
-              <div className="mt-4 flex gap-2">
-                <label className="relative flex-1"><Search className="absolute left-3 top-3 size-4 text-muted-foreground" /><Input className="pl-9" value={agentSearch} onChange={event => setAgentSearch(event.target.value)} placeholder="搜索模型或 Agent" aria-label="搜索 Agent" /></label>
-                <FilterMenu count={agentFilterCount} onReset={() => { setVendor('all'); setHarness('all'); }}>
+              <div className="mt-3 flex gap-2">
+                <label className="relative flex-1"><Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input className="h-9 pl-9 text-xs" value={agentSearch} onChange={event => setAgentSearch(event.target.value)} placeholder="搜索模型或 Agent" aria-label="搜索 Agent" /></label>
+                <FilterMenu count={agentFilterCount} onReset={() => { setVendor('all'); setHarness('all'); setSpeedTier('all'); }}>
                   <Field label="模型厂商"><Select value={vendor} onValueChange={setVendor}><SelectItem value="all">全部厂商</SelectItem>{[...new Set(agents.map(agent => agent.vendor).filter((value): value is string => Boolean(value)))].map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</Select></Field>
                   <Field label="Harness"><Select value={harness} onValueChange={setHarness}><SelectItem value="all">全部 Harness</SelectItem>{[...new Set(agents.map(agent => agent.harness))].map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</Select></Field>
                 </FilterMenu>
               </div>
-              <div className="mt-3 flex items-center justify-between">
-                <div className="flex gap-1.5">{vendor !== 'all' && <Badge>{vendor}</Badge>}{harness !== 'all' && <Badge>{harness}</Badge>}</div>
-                {agents.length > 0 && <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_AGENTS', paths: filteredAgents.filter(a => a.valid).map(a => a.path) })}>选择当前结果</button>}
-              </div>
+              {agents.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {CANONICAL_SPEED_TIERS.map(tier => (
+                      <QuickFilterChip
+                        key={tier}
+                        label={tier}
+                        mono
+                        active={speedTier === tier}
+                        onClick={() => setSpeedTier(current => (current === tier ? 'all' : tier))}
+                      />
+                    ))}
+                    {agentHarnesses.length > 1 && (
+                      <>
+                        <span className="mx-1 h-3.5 w-px bg-border-subtle" aria-hidden="true" />
+                        {agentHarnesses.map(item => (
+                          <QuickFilterChip
+                            key={item}
+                            label={item}
+                            mono
+                            active={harness === item}
+                            onClick={() => setHarness(current => (current === item ? 'all' : item))}
+                          />
+                        ))}
+                      </>
+                    )}
+                    {vendor !== 'all' && <Badge className="px-1.5 py-0 text-[10px]">{vendor}</Badge>}
+                  </div>
+                  <button type="button" className="shrink-0 text-[11px] font-medium text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_AGENTS', paths: filteredAgents.filter(a => a.valid).map(a => a.path) })}>选择当前结果</button>
+                </div>
+              )}
             </div>
-            <ScrollArea className="h-[285px]">
+            <ScrollArea className="h-[360px]">
               <AgentList
                 items={filteredAgents}
                 totalCount={agents.length}
                 selected={selectedAgents}
+                viewMode={agentViewMode}
+                collapsedGroups={collapsedAgentGroups}
+                onToggleCollapse={key => setCollapsedAgentGroups(prev => {
+                  const next = new Set(prev);
+                  if (next.has(key)) next.delete(key);
+                  else next.add(key);
+                  return next;
+                })}
                 onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
-                onResetFilters={() => { setAgentSearch(''); setVendor('all'); setHarness('all'); setAgentsOnlySelected(false); }}
+                onToggleGroup={paths => dispatch({ type: 'TOGGLE_AGENT_GROUP', paths })}
+                onResetFilters={() => { setAgentSearch(''); setVendor('all'); setHarness('all'); setSpeedTier('all'); setAgentsOnlySelected(false); }}
               />
             </ScrollArea>
           </Card>
 
           <Card className="overflow-hidden">
             <div className="border-b p-4">
-              <div className="flex items-center justify-between">
-                <div><h2 className="text-sm font-semibold">Contest 目录</h2><p className="mt-1 text-[11px] text-muted-foreground">{filteredContests.length} 个结果 · {selectedContests.size} 已选</p></div>
-                <div className="flex items-center">
-                  <Button variant="ghost" size="sm" className={cn(contestsOnlySelected && 'bg-muted text-primary')} onClick={() => setContestsOnlySelected(value => !value)}>已选 {selectedContests.size}</Button>
-                  <Button variant="ghost" size="icon" aria-label="刷新 Contest 目录" onClick={() => void contestsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">Contest 目录</h2>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">{filteredContests.length} 个结果 · {selectedContests.size} 已选</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <CompactViewToggle ariaLabel="Contest 视图模式" value={contestViewMode} onChange={setContestViewOverride} />
+                  {contestViewMode === 'grouped' && filteredContestGroupKeys.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-7"
+                      aria-label={allContestsCollapsed ? '展开全部 Contest 分组' : '折叠全部 Contest 分组'}
+                      onClick={() => setCollapsedContestGroups(allContestsCollapsed ? new Set() : new Set(filteredContestGroupKeys))}
+                    >
+                      {allContestsCollapsed ? <ChevronsUpDown className="size-3.5" /> : <ChevronsDownUp className="size-3.5" />}
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="sm" className={cn('h-7 px-2 text-xs', contestsOnlySelected && 'bg-muted text-primary')} onClick={() => setContestsOnlySelected(value => !value)}>已选 {selectedContests.size}</Button>
+                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Contest 目录" onClick={() => void contestsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
                 </div>
               </div>
-              <div className="mt-4 flex gap-2">
-                <label className="relative flex-1"><Search className="absolute left-3 top-3 size-4 text-muted-foreground" /><Input className="pl-9" value={contestSearch} onChange={event => setContestSearch(event.target.value)} placeholder="搜索赛事或 Contest" aria-label="搜索 Contest" /></label>
+              <div className="mt-3 flex gap-2">
+                <label className="relative flex-1"><Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" /><Input className="h-9 pl-9 text-xs" value={contestSearch} onChange={event => setContestSearch(event.target.value)} placeholder="搜索赛事或 Contest" aria-label="搜索 Contest" /></label>
                 <FilterMenu count={Number(judge !== 'all')} onReset={() => setJudge('all')}>
                   <Field label="判题方式"><Select value={judge} onValueChange={setJudge}><SelectItem value="all">全部判题方式</SelectItem>{[...new Set(contests.map(contest => contest.judge_kind))].map(value => <SelectItem key={value} value={value}>{judgeKindLabels[value] ?? value}</SelectItem>)}</Select></Field>
                 </FilterMenu>
               </div>
-              <div className="mt-3 flex items-center justify-between">
-                <div>{judge !== 'all' && <Badge>{judgeKindLabels[judge] ?? judge}</Badge>}</div>
-                {contests.length > 0 && <button className="text-[11px] text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_CONTESTS', paths: filteredContests.filter(c => c.valid).map(c => c.path) })}>选择当前结果</button>}
-              </div>
+              {contests.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <QuickFilterChip label="全部" active={judge === 'all'} count={contests.length} onClick={() => setJudge('all')} />
+                    {activeContestPlatforms.map(platform => (
+                      <QuickFilterChip
+                        key={platform}
+                        label={formatPlatformLabel(platform)}
+                        active={judge === platform}
+                        count={contestPlatformCounts.get(platform)}
+                        onClick={() => setJudge(current => (current === platform ? 'all' : platform))}
+                      />
+                    ))}
+                  </div>
+                  <button type="button" className="shrink-0 text-[11px] font-medium text-primary hover:underline" onClick={() => dispatch({ type: 'SELECT_CONTESTS', paths: filteredContests.filter(c => c.valid).map(c => c.path) })}>选择当前结果</button>
+                </div>
+              )}
             </div>
-            <ScrollArea className="h-[285px]">
+            <ScrollArea className="h-[360px]">
               <ContestList
                 items={filteredContests}
                 totalCount={contests.length}
                 selected={selectedContests}
+                viewMode={contestViewMode}
+                collapsedGroups={collapsedContestGroups}
+                onToggleCollapse={key => setCollapsedContestGroups(prev => {
+                  const next = new Set(prev);
+                  if (next.has(key)) next.delete(key);
+                  else next.add(key);
+                  return next;
+                })}
                 onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                onToggleGroup={paths => dispatch({ type: 'TOGGLE_CONTEST_GROUP', paths })}
                 onResetFilters={() => { setContestSearch(''); setJudge('all'); setContestsOnlySelected(false); }}
               />
             </ScrollArea>
@@ -957,12 +1537,14 @@ export function NewBatchPage() {
                       selectedAgents={selectedAgents}
                       selectedContests={selectedContestEntries}
                       onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                      onToggleGroup={paths => dispatch({ type: 'TOGGLE_AGENT_GROUP', paths })}
                     />
                     <MatrixContestPicker
                       contests={contests}
                       selectedContests={selectedContests}
                       selectedAgents={selectedAgentEntries}
                       onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                      onToggleGroup={paths => dispatch({ type: 'TOGGLE_CONTEST_GROUP', paths })}
                     />
                   </>
                 }
@@ -975,12 +1557,14 @@ export function NewBatchPage() {
                     selectedAgents={selectedAgents}
                     selectedContests={selectedContestEntries}
                     onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                    onToggleGroup={paths => dispatch({ type: 'TOGGLE_AGENT_GROUP', paths })}
                   />
                   <MatrixContestPicker
                     contests={contests}
                     selectedContests={selectedContests}
                     selectedAgents={selectedAgentEntries}
                     onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                    onToggleGroup={paths => dispatch({ type: 'TOGGLE_CONTEST_GROUP', paths })}
                   />
                 </div>
                 {composer.selectedCells.length === 0 ? (

@@ -641,3 +641,97 @@ test('Wave 3 full-width Contest editor preserves sidebar active state, filter-aw
 
   expect(errors).toEqual([]);
 });
+
+test('Wave 4 grouped Config Library collapse/filter with return state preservation and New Batch 1-click group selection', async ({ page }) => {
+  await mockShell(page);
+  const scaleAgents = [
+    { id: 'codex-low', name: 'GPT-5.3 Codex · Low', path: 'agents/codex-low.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'low', speed_tier: 'standard', provider: 'openai-prod', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'codex-high-fast', name: 'GPT-5.3 Codex · High Fast', path: 'agents/codex-high-fast.toml', model: 'gpt-5.3-codex', vendor: 'openai', harness: 'codex', reasoning_effort: 'high', speed_tier: 'fast', provider: 'openai-prod', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'codex-high-ultra', name: 'GPT-5.3 Codex · High Ultrafast', path: 'agents/codex-high-ultra.toml', model: 'openai/gpt-5.3-codex:ultrafast', vendor: 'openai', harness: 'codex', reasoning_effort: 'high', speed_tier: 'ultrafast', provider: 'openai-prod', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'claude-std', name: 'Claude Sonnet 4.5 · Med', path: 'agents/claude-std.toml', model: 'claude-sonnet-4-5-20250929', vendor: 'anthropic', harness: 'codex', reasoning_effort: 'medium', speed_tier: 'standard', provider: 'anthropic-prod', provider_mode: 'provider', provider_available: true, valid: true, issues: [] },
+    { id: 'claude-broken', name: 'Claude Sonnet 4.5 · Broken', path: 'agents/claude-broken.toml', model: 'claude-sonnet-4-5', vendor: 'anthropic', harness: 'builtin-responses', speed_tier: 'standard', provider: 'anthropic-prod', provider_mode: 'provider', provider_available: false, valid: false, issues: ['Provider is unavailable'] },
+  ];
+  const scaleContests = [
+    { id: 'cf-2050', path: 'contests/cf-2050/contest.json', title: 'Codeforces Round 2050 (Div. 2)', data_version: 1, judge_kind: 'codeforces', problem_count: 6, time_limit_ms: 7_200_000, scoring_mode: 'cf', protocol_preset: 'cf-2h', valid: true, issues: [] },
+    { id: 'cf-gym-icpc', path: 'contests/cf-gym-icpc/contest.json', title: 'CF Gym 2025 ICPC Regional', data_version: 1, judge_kind: 'codeforces', problem_count: 11, time_limit_ms: 18_000_000, scoring_mode: 'icpc', protocol_preset: 'icpc-5h', valid: true, issues: [] },
+    { id: 'qoj-ec-final', path: 'contests/qoj-ec-final/contest.json', title: 'QOJ EC-Final 2025', data_version: 1, judge_kind: 'qoj', problem_count: 13, time_limit_ms: 18_000_000, scoring_mode: 'icpc', protocol_preset: 'icpc-5h', valid: true, issues: [] },
+    { id: 'local-math', path: 'contests/local-math/contest.json', title: 'Local Math Archive', data_version: 1, judge_kind: 'local', problem_count: 4, time_limit_ms: 3_600_000, scoring_mode: 'ioi', protocol_preset: 'short', valid: true, issues: [] },
+  ];
+  const cfDoc = {
+    kind: 'contestreplay.dev/contest', schema_version: 2, contest_id: 'cf-2050', data_version: 1, title: 'Codeforces Round 2050 (Div. 2)', source: { name: 'Codeforces' },
+    materials: { entrypoint: { kind: 'pdf', path: 'contests/cf-2050/problems.pdf', redistribution: 'restricted' } },
+    problems: [{ id: 'A', max_points: 500, remote_id: 'A' }],
+    rules: { time_limit_ms: 7_200_000, max_submissions: 100, scoring_mode: 'cf', protocol_preset: 'cf-2h' },
+    judge: { kind: 'codeforces', contest_id: 2050, auth: { mode: 'env', handle: 'cf_bot' }, languages: { cpp20: '89' }, points_known: true },
+  };
+
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents: scaleAgents } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests: scaleContests } }));
+  await page.route('**/api/contests/item?*', route => route.fulfill({ json: { path: 'contests/cf-2050/contest.json', document: cfDoc, valid: true, issues: [], contest_id: 'cf-2050', contest_revision: digest, judge_kind: 'codeforces', auth: { mode: 'env', handle: 'cf_bot' }, points_known: true } }));
+  await page.route('**/api/matrix', route => {
+    const body = route.request().postDataJSON();
+    return route.fulfill({ json: { cells: body.agents.flatMap((a: string) => body.contests.map((c: string) => ({ agent: a, contest: c, compatible: true }))) } });
+  });
+  await page.route('**/api/coverage', route => route.fulfill({ json: { cells: [] } }));
+  await page.route('**/api/batches', route => route.fulfill({ json: { batches: [], busy: false, error: null } }));
+
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  // 1. Config Library Agents: grouped by model family, collapse/expand, multi-dimensional filter
+  await page.goto('/configs');
+  await expect(page.getByTestId('agents-grouped-list')).toBeVisible();
+  await expect(page.getByTestId('agent-group-gpt-5.3-codex')).toContainText('3 个变体');
+  await expect(page.getByTestId('agent-group-claude-sonnet-4-5')).toContainText('1 无效');
+
+  await page.getByRole('button', { name: '全部折叠' }).click();
+  await expect(page.getByRole('button', { name: 'GPT-5.3 Codex · High Fast' })).toHaveCount(0);
+  await page.getByRole('button', { name: '全部展开' }).click();
+  await expect(page.getByRole('button', { name: 'GPT-5.3 Codex · High Fast' })).toBeVisible();
+
+  await page.getByTestId('agent-filter-bar').getByRole('button', { name: 'fast', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'GPT-5.3 Codex · High Fast' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Claude Sonnet 4.5 · Med' })).toHaveCount(0);
+
+  // 2. Config Library Contests: grouped by platform, filter by Codeforces + CF, open editor & return preserving filters
+  await page.getByRole('tab', { name: /Contests/ }).click();
+  await expect(page.getByTestId('contests-grouped-list')).toBeVisible();
+  await expect(page.getByTestId('contest-group-codeforces')).toContainText('2 场赛事');
+
+  const contestFilterBar = page.getByTestId('contest-filter-bar');
+  await contestFilterBar.getByRole('button', { name: /Codeforces/ }).click();
+  await contestFilterBar.getByRole('button', { name: 'CF', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Codeforces Round 2050 (Div. 2)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'CF Gym 2025 ICPC Regional' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: '编辑 cf-2050', exact: true }).click();
+  await expect(page).toHaveURL(/\/configs\/contests\/edit/);
+  await page.getByRole('button', { name: '返回配置库' }).click();
+  await expect(page).toHaveURL(/\/configs\?.*platform=codeforces.*scoring=cf/);
+  await expect(page.getByRole('button', { name: 'Codeforces Round 2050 (Div. 2)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'QOJ EC-Final 2025' })).toHaveCount(0);
+
+  // 3. New Batch: Step 1 1-click tri-state group selection + Step 2 grouped in-place quick picker
+  await page.goto('/batches/new');
+  await expect(page.getByTestId('batch-agents-grouped-list')).toBeVisible();
+  const codexGroupBox = page.getByRole('checkbox', { name: '全选模型组 gpt-5.3-codex' });
+  await expect(codexGroupBox).toHaveAttribute('aria-checked', 'false');
+  await codexGroupBox.click();
+  await expect(codexGroupBox).toHaveAttribute('aria-checked', 'true');
+
+  const cfGroupBox = page.getByRole('checkbox', { name: '全选平台组 Codeforces' });
+  await cfGroupBox.click();
+  await expect(cfGroupBox).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByText('3 Agents · 2 Contests')).toBeVisible();
+
+  await page.getByRole('button', { name: '调整矩阵', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '3 个 Agent × 2 场 Contest' })).toBeVisible();
+
+  // Step 2 in-place Contest picker grouped by platform with 1-click 全选本组
+  await page.getByRole('button', { name: /调整 Contest/ }).click();
+  await expect(page.getByTestId('matrix-contest-picker-list')).toBeVisible();
+  await page.getByRole('button', { name: '全选本组 QOJ' }).click();
+  await expect(page.getByRole('heading', { name: '3 个 Agent × 3 场 Contest' })).toBeVisible();
+
+  expect(errors).toEqual([]);
+});
