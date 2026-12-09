@@ -363,4 +363,73 @@ describe('ExecutionMatrix', () => {
     expect(screen.getByRole('button', { name: /仅选未跑/ })).toBeDisabled();
     expect(screen.getByText('覆盖率暂不可用')).toBeInTheDocument();
   });
+
+  it('supports in-place row/column removal and toolbar actions while preserving remaining sparse selections', async () => {
+    const user = userEvent.setup();
+    function DynamicMatrixHarness() {
+      const [state, dispatch] = useReducer(batchComposerReducer, undefined, () =>
+        createInitialBatchComposerState({
+          agents: agents.map(a => a.path),
+          contests: contests.map(c => c.path),
+          cells: [
+            cellKey(agents[0]!.path, contests[0]!.path),
+            cellKey(agents[1]!.path, contests[1]!.path),
+          ],
+        }),
+      );
+      const visibleAgents = agents.filter(a => state.selectedAgents.includes(a.path));
+      const visibleContests = contests.filter(c => state.selectedContests.includes(c.path));
+      return (
+        <ExecutionMatrix
+          agents={visibleAgents}
+          contests={visibleContests}
+          selectedCells={new Set(state.selectedCells)}
+          compatibility={compatibilityMap}
+          coverageCells={sampleCoverage}
+          coverageStatus="ready"
+          repeats={1}
+          isLoading={false}
+          onToggleCell={(agent, contest) => dispatch({ type: 'TOGGLE_CELL', agent, contest })}
+          onSetCellValue={(agent, contest, selected) => dispatch({ type: 'SET_CELL_VALUE', agent, contest, selected })}
+          onToggleRow={() => {}}
+          onToggleColumn={() => {}}
+          onSelectAllCompatible={keys => dispatch({ type: 'SET_CELLS', keys })}
+          onSelectUncovered={uncoveredKeys => dispatch({ type: 'SELECT_UNCOVERED', uncoveredKeys })}
+          onInvertCompatible={keys => dispatch({ type: 'INVERT_COMPATIBLE', compatibleKeys: keys })}
+          onClearAll={() => dispatch({ type: 'SET_CELLS', keys: [] })}
+          onRemoveAgent={path => dispatch({ type: 'REMOVE_AGENT', path })}
+          onRemoveContest={path => dispatch({ type: 'REMOVE_CONTEST', path })}
+          toolbarActions={
+            <button type="button" onClick={() => dispatch({ type: 'TOGGLE_AGENT', path: agents[0]!.path })}>
+              恢复 Builtin
+            </button>
+          }
+        />
+      );
+    }
+
+    render(<DynamicMatrixHarness />);
+
+    // Remove row builtin-baseline -> codex-high × CF 2050 remains selected, builtin row disappears
+    await user.click(screen.getByRole('button', { name: '移除 Agent Builtin GPT-4.1 Baseline' }));
+    expect(screen.queryByRole('button', { name: 'builtin-baseline × 2026 春季内部模拟赛' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'codex-high × Codeforces Round 2050' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'codex-high × 2026 春季内部模拟赛' })).toHaveAttribute('aria-pressed', 'false');
+
+    // Remove column ICPC EC-Final 2024 -> codex-high × CF 2050 still selected
+    await user.click(screen.getByRole('button', { name: '移除 Contest ICPC EC-Final 2024' }));
+    expect(screen.queryByRole('button', { name: 'codex-high × ICPC EC-Final 2024' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'codex-high × Codeforces Round 2050' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Toolbar action restores builtin-baseline without altering codex-high's sparse selection
+    await user.click(screen.getByRole('button', { name: '恢复 Builtin' }));
+    expect(screen.getByRole('button', { name: 'builtin-baseline × 2026 春季内部模拟赛' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'codex-high × Codeforces Round 2050' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'codex-high × 2026 春季内部模拟赛' })).toHaveAttribute('aria-pressed', 'false');
+
+    // Removing all remaining agents shows helpful inline empty-axis prompt (does not crash)
+    await user.click(screen.getByRole('button', { name: '移除 Agent Builtin GPT-4.1 Baseline' }));
+    await user.click(screen.getByRole('button', { name: '移除 Agent GPT-5.3 Codex · High' }));
+    expect(screen.getByText(/当前矩阵缺少 Agent/)).toBeInTheDocument();
+  });
 });
