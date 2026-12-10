@@ -4,12 +4,10 @@
 
 ## 当前实施状态
 
-当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、按模型家族与判题平台分组折叠的配置目录与多维筛选（Agent 右侧抽屉编辑，Contest 独立全宽双栏工作台 `/configs/contests/{new,edit}` 与完整题面/附件管理）、稀疏 cells 矩阵（含覆盖率缺口补跑直达与 Step 2 原地增删浮层）与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、顶栏全局 `LiveRunCapsule` 实时状态胶囊与 SSE 实时进度/增量日志/回放/6 色 Ghost Racing/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
+当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、旧版 Agent 只读迁移预览与一键预填新版草稿（`GET /api/agents/migrate-preview`）、按模型家族与判题平台分组折叠的配置目录与多维筛选（Agent 右侧抽屉编辑，Contest 独立全宽双栏工作台 `/configs/contests/{new,edit}`、完整题面/附件管理以及孤儿材料扫描与一键清理 `GET /api/contests/materials?orphans=1` + `DELETE /api/contests/materials`）、稀疏 cells 矩阵（含覆盖率缺口补跑直达与 Step 2 原地增删浮层及重算指示）与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、顶栏全局 `LiveRunCapsule` 实时状态胶囊（含真实 `StudioJob.finished_at` 完赛时间戳、30 分钟挂钟自动过期与错误 30s 退避降级）与 SSE 实时进度/增量日志/回放/6 色 Ghost Racing（含焦点曲线置顶与零时长/单样本几何保护）/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
 
 仍待后续处理（详见 [`docs/roadmap.md`](roadmap.md)）：
 
-- 未引用孤儿材料的自动化清理前端交互（Contest 题面 PDF 与附件的上传/引用/移除已在全宽工作台就绪，后端材料删除与孤儿清理接口已就绪）。
-- 旧版 legacy Manifest 的显式一键迁移预览界面（当前以只读展示并引导新建新版 Manifest）。
 - 真实 OJ 账号与赛事的端到端写入验收（当前自动化测试使用模拟响应验证数据与安全契约，不发起真实提交）。
 - 公开静态榜单的默认展示口径与静态站发布。
 - 新 Harness 所需的扩展字段类型与 native parser；当前允许的原生覆盖仍非常有限，这是有意的安全边界。
@@ -160,6 +158,10 @@ harness:
 - 判题数据、事件日志和运行目录
 - 凭据及凭据文件路径
 
+### `GET /api/agents/migrate-preview`
+
+只读读取旧版环境变量模式 Agent（支持平铺旧版 TOML/YAML/JSON 与旧版 `schema_version: 1` + 外部 `config` 包装格式），在不改动磁盘、不读取环境变量值或本机密钥的前提下返回结构化迁移预览 `{ source_path, source_format, legacy_fields, suggested_manifest, suggested_toml, suggested_path, warnings, can_auto_migrate }`。前端可在旧版 Agent 抽屉中查看差异并一键「以此草稿新建新版 Agent」（进入标准新建表单由用户确认 Provider 后显式保存，绝不静默覆盖原文件）。
+
 ### `POST /api/agents`
 
 创建 Agent Manifest。输入包含 `document` 和可选的 `format`、`file`、`native_config`。省略后两者时，后端以默认格式保存到 `agents/<id>.toml`，Studio 主流程不要求用户选择格式或路径。返回保存路径、格式、解析后的元数据和 Revision。若本机尚无对应镜像，保存和预览仍可进行，但不会伪造 Revision：返回警告，待生成计划时锁定。
@@ -248,6 +250,11 @@ Studio 在 `/connections?tab=oj`（兼容 `/providers?tab=oj`）提供与 Provid
 - 私有材料不能通过 Studio 静态资源路径公开。
 - 默认存入受管理目录；不覆盖已有文件，冲突需要显式操作。
 
+### `GET /api/contests/materials?orphans=1` 与 `DELETE /api/contests/materials`
+
+- `GET /api/contests/materials?orphans=1`：只读复用 `verifyManagedMaterialsRoot` 与全工作区/活动批次引用扫描，返回 `{ orphans: Array<{ path, contest_id, kind, name, size_bytes, updated_at }>, count, total_bytes }`；遇到损坏清单或异常批次时 fail-closed 返回 `409` 且不改动磁盘。
+- `DELETE /api/contests/materials`：支持按单个 `path` 删除未引用受管理材料，或传 `{ cleanup_orphans: true }` 批量清理全部孤儿材料并返回 `{ deleted, count }`。Studio 在配置库 Contests 工具栏提供「材料清理」对话框完成扫描、确认与一键清理。
+
 ### `POST /api/contests`
 
 支持上传后的 Manifest 创建，包括：
@@ -293,7 +300,7 @@ Studio 在 `/connections?tab=oj`（兼容 `/providers?tab=oj`）提供与 Provid
 - `POST /api/matrix` 对所选轴执行轻量兼容校验，不检查镜像、不调用模型上游。
 - Batch Spec v2 使用 `cells: [{ agent, contest, repeats? }]` 表达稀疏组合；v1 的 `agents × contests` 继续表达完整笛卡尔积。
 - cells 不得重复，最多 1000 个（展开后上限 5000 个任务）；只校验实际选中的组合，未被选中的不兼容格不阻断计划。
-- **展示元数据快照与完赛摘要**：`PlanJob`、`POST /api/plan`、`StudioJob` 与 `CoverageCell` 携带人类可读的 `contest_title`（缺省回退 `contest_id`）和 `agent_name`；`GET /api/batches` 为已完赛任务附带 `final_summary`（`solved_count`、`total_problems`、`raw_score`、`raw_max_score`、`scoring_mode`、`mode_primary`、`elapsed_ms`、`duration_ms`）。
+- **展示元数据快照、真实完赛时间与完赛摘要**：`PlanJob`、`POST /api/plan`、`StudioJob` 与 `CoverageCell` 携带人类可读的 `contest_title`（缺省回退 `contest_id`）和 `agent_name`；`StudioJob` 持久化并在终态返回真实 ISO-8601 `finished_at`（兼容历史缺失字段的批次文件，并优先回读 `run.json` 中的 `finished_at`）；`GET /api/batches` 为已完赛任务附带 `final_summary`（`solved_count`、`total_problems`、`raw_score`、`raw_max_score`、`scoring_mode`、`mode_primary`、`elapsed_ms`、`duration_ms`）。
 - **Standings 与 Coverage 统一分数契约**：`results.ts`（`ScoredResult`）、`progress.ts`（`RunProgress` / `FinalRunSummary`）、`/api/coverage` 与 `sqlite-index.ts`（`CoverageCell`）统一暴露 `solved_count`、`total_problems`、`raw_score`、`raw_max_score`、`scoring_mode` 与 `mode_primary`，消除 ICPC 等模式下不同视图的口径分裂。
 
 ## 10. 后端验收清单

@@ -5,11 +5,12 @@ import { Controller, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useQuery } from '@tanstack/react-query';
 import { z } from 'zod';
-import type { AgentItemResponse } from '@studio-api';
-import { Braces, KeyRound, RefreshCw } from 'lucide-react';
+import type { AgentItemResponse, AgentMigratePreviewResponse } from '@studio-api';
+import { AlertTriangle, ArrowRight, Braces, FileCode2, KeyRound, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError, studioApi } from '@/lib/api';
 import { queryKeys } from '@/state/query-keys';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Field, Input, Textarea } from '@/components/ui/fields';
 import { Select, SelectItem } from '@/components/ui/select';
@@ -96,7 +97,20 @@ type AgentDocument = {
   harness?: string | HarnessDocument; api?: string; base_url?: string; api_key_env?: string; reasoning_effort?: string; service_tier?: string; temperature?: number; config?: string;
 };
 
-function LegacyAgentReadOnly({ initial, footerContainer, onCancel }: { initial: AgentItemResponse; footerContainer?: HTMLElement | null; onCancel?: () => void }) {
+function LegacyAgentReadOnly({
+  initial,
+  footerContainer,
+  onCancel,
+  defaultOpenMigrationPreview = false,
+  onAdoptMigrationDraft,
+}: {
+  initial: AgentItemResponse;
+  footerContainer?: HTMLElement | null;
+  onCancel?: () => void;
+  defaultOpenMigrationPreview?: boolean;
+  onAdoptMigrationDraft?: (preview: AgentMigratePreviewResponse) => void;
+}) {
+  const [previewOpen, setPreviewOpen] = useState(defaultOpenMigrationPreview);
   const source = (initial.document && typeof initial.document === 'object' && !Array.isArray(initial.document) ? initial.document : {}) as AgentDocument;
   const harnessKind = typeof source.harness === 'string' ? source.harness : source.harness?.kind ?? initial.harness ?? '—';
   const rows: [string, string | undefined][] = [
@@ -113,17 +127,168 @@ function LegacyAgentReadOnly({ initial, footerContainer, onCancel }: { initial: 
     ['Temperature', source.temperature !== undefined ? String(source.temperature) : undefined],
     ['外部配置', source.config],
   ];
-  const footer = onCancel ? (
-    <div className="flex justify-end">
-      <Button type="button" variant="secondary" onClick={onCancel}>关闭</Button>
+
+  const migration = useQuery({
+    queryKey: queryKeys.agentMigratePreview(initial.path),
+    queryFn: () => studioApi.migrateAgentPreview(initial.path),
+    enabled: previewOpen,
+    retry: false,
+  });
+
+  const previewData = migration.data;
+  const suggestedOptionsText = previewData
+    ? Object.entries(previewData.suggested_manifest.harness.options)
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join(' · ') || '默认'
+    : '';
+
+  const footer = (onCancel || (previewData && onAdoptMigrationDraft)) ? (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div>{onCancel && <Button type="button" variant="ghost" onClick={onCancel}>关闭</Button>}</div>
+      <div className="flex flex-wrap items-center gap-2">
+        {!previewOpen && (
+          <Button
+            type="button"
+            variant="secondary"
+            data-testid="legacy-migration-preview-footer-btn"
+            onClick={() => setPreviewOpen(true)}
+          >
+            <FileCode2 className="size-3.5" />迁移预览
+          </Button>
+        )}
+        {previewData && onAdoptMigrationDraft && (
+          <Button
+            type="button"
+            data-testid="adopt-migration-draft-btn"
+            onClick={() => onAdoptMigrationDraft(previewData)}
+          >
+            以此草稿新建新版 Agent<ArrowRight className="size-4" />
+          </Button>
+        )}
+      </div>
     </div>
   ) : null;
+
   return <div className="space-y-5">
-    <Note>此配置使用旧版 Agent 格式（环境变量模式），以只读方式展示以避免保存时丢失旧字段。如需编辑或派生变体，请点击「新建 Agent」创建基于 Provider 的新版配置。</Note>
+    <Note>此配置使用旧版 Agent 格式（环境变量模式），以只读方式展示以避免保存时丢失旧字段。可通过「迁移预览」生成新版 v1 清单草稿并新建独立配置，原文件不会被修改。</Note>
     <dl className="grid grid-cols-[130px_1fr] gap-x-4 gap-y-3 border-y py-5 text-xs">
       {rows.filter(([, value]) => value !== undefined && value !== '').map(([label, value]) => <div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="break-all font-mono">{value}</dd></div>)}
     </dl>
     {initial.issues.length > 0 && <p className="text-xs text-warning">{initial.issues.join('；')}</p>}
+
+    <section className="space-y-3 rounded-[3px] border border-border bg-surface-subtle/45 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-foreground">迁移预览（只读）</div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            将旧版环境变量字段规范化为 contestreplay.dev/agent v1 草稿，不读写密钥、不改动原文件。
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant={previewOpen ? 'ghost' : 'secondary'}
+          size="sm"
+          data-testid="legacy-migration-preview-toggle"
+          onClick={() => setPreviewOpen(value => !value)}
+        >
+          <FileCode2 className="size-3.5" />{previewOpen ? '收起预览' : '迁移预览'}
+        </Button>
+      </div>
+
+      {previewOpen && (
+        <div data-testid="legacy-migration-preview-panel" className="space-y-4 border-t border-border-subtle pt-3.5">
+          {migration.isLoading ? (
+            <div className="space-y-2">
+              <div className="skeleton h-14 rounded-[2px] border bg-muted/35" />
+              <div className="skeleton h-32 rounded-[2px] border bg-muted/30" />
+            </div>
+          ) : migration.isError ? (
+            <div role="alert" className="rounded-[2px] border border-danger/30 bg-danger/5 p-3 text-xs">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-danger" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-foreground">无法生成迁移预览</div>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {(migration.error as Error)?.message ?? '读取旧版配置失败'}
+                  </p>
+                  <Button type="button" variant="secondary" size="sm" className="mt-2.5" onClick={() => void migration.refetch()}>
+                    <RefreshCw className="size-3.5" />重试
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : previewData ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge className={previewData.can_auto_migrate ? 'border-primary/30 bg-primary/10 text-primary' : 'border-warning/35 bg-warning/10 text-warning'}>
+                    {previewData.can_auto_migrate ? '参数就绪 · 可直接预填新建' : '需在草稿中确认 Provider / 参数'}
+                  </Badge>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    建议路径：{previewData.suggested_path}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-[11px]"
+                  onClick={() => void migration.refetch()}
+                >
+                  <RefreshCw className={migration.isFetching ? 'size-3 animate-spin' : 'size-3'} />刷新
+                </Button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-[2px] border border-border-subtle bg-surface p-3 text-xs">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-muted-foreground">旧版来源</div>
+                  <dl className="mt-2 space-y-1.5 text-[11px]">
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">路径</dt><dd className="truncate font-mono">{previewData.source_path}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">模型</dt><dd className="truncate font-mono">{previewData.legacy_fields.model ?? '—'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">端点</dt><dd className="truncate font-mono">{previewData.legacy_fields.base_url ?? 'https://api.openai.com/v1'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">环境变量</dt><dd className="truncate font-mono">{previewData.legacy_fields.api_key_env ?? 'OPENAI_API_KEY'}</dd></div>
+                  </dl>
+                </div>
+                <div className="rounded-[2px] border border-border-subtle bg-surface p-3 text-xs">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-primary">规范化 v1 草稿</div>
+                  <dl className="mt-2 space-y-1.5 text-[11px]">
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">Agent ID</dt><dd className="truncate font-mono">{previewData.suggested_manifest.id}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">Harness</dt><dd className="truncate font-mono">{previewData.suggested_manifest.harness.kind} · {previewData.suggested_manifest.harness.version}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">Provider</dt><dd className="truncate font-mono">{previewData.suggested_manifest.provider ?? '待选择本机 Provider'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt className="text-muted-foreground">参数</dt><dd className="truncate font-mono">{previewData.suggested_manifest.speed_tier ?? 'standard'} · {suggestedOptionsText}</dd></div>
+                  </dl>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>建议 v1 Manifest（TOML）</span>
+                  <span className="font-mono text-[10px]">contestreplay.dev/agent · v1</span>
+                </div>
+                <pre
+                  data-testid="legacy-migration-toml"
+                  className="scrollbar-thin max-h-56 overflow-auto rounded-[2px] border bg-[#141516] p-3 font-mono text-xs leading-5 text-[#e7e7e3]"
+                >
+                  {previewData.suggested_toml}
+                </pre>
+              </div>
+
+              {previewData.warnings.length > 0 && (
+                <div className="space-y-1 border-l-2 border-warning/70 bg-warning/5 px-3 py-2 text-[11px] text-ink-secondary">
+                  <div className="font-medium text-warning">迁移注意事项</div>
+                  <ul className="list-disc space-y-1 pl-4">
+                    {previewData.warnings.map(warning => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
+    </section>
+
     {footer && (footerContainer ? createPortal(footer, footerContainer) : <div className="pt-2">{footer}</div>)}
   </div>;
 }
@@ -131,12 +296,14 @@ function LegacyAgentReadOnly({ initial, footerContainer, onCancel }: { initial: 
 function AgentManifestForm({
   capabilities,
   initial,
+  migrationDraft,
   footerContainer,
   onCancel,
   onSaved,
 }: {
   capabilities: StudioCapabilities;
   initial?: AgentItemResponse;
+  migrationDraft?: AgentMigratePreviewResponse;
   footerContainer?: HTMLElement | null;
   onCancel?: () => void;
   onSaved?: (intent?: 'save' | 'batch') => Promise<void> | void;
@@ -158,8 +325,10 @@ function AgentManifestForm({
   const [previewState, setPreviewState] = useState<{ signature: string; content: string; format: ConfigFormat; revision?: string }>();
   const [harnessError, setHarnessError] = useState<string>();
   const source = initial?.document as AgentDocument | undefined;
+  const draftManifest = !initial ? migrationDraft?.suggested_manifest : undefined;
   const sourceHarness = source?.harness && typeof source.harness === 'object' ? source.harness : undefined;
-  const initialHarness = capabilities.harnesses.find(item => item.id === sourceHarness?.kind) ?? capabilities.harnesses[0]!;
+  const targetHarnessKind = sourceHarness?.kind ?? draftManifest?.harness.kind;
+  const initialHarness = capabilities.harnesses.find(item => item.id === targetHarnessKind) ?? capabilities.harnesses[0]!;
   const rawLegacyServiceTier = typeof sourceHarness?.options?.service_tier === 'string'
     ? sourceHarness.options.service_tier
     : undefined;
@@ -174,11 +343,11 @@ function AgentManifestForm({
         : rawLegacyServiceTier === 'standard' || rawLegacyServiceTier === 'default'
           ? 'standard'
           : undefined;
-  const initialSpeedTier: 'standard' | 'fast' | 'ultrafast' = source?.speed_tier ?? mappedLegacySpeedTier ?? 'standard';
+  const initialSpeedTier: 'standard' | 'fast' | 'ultrafast' = source?.speed_tier ?? draftManifest?.speed_tier ?? mappedLegacySpeedTier ?? 'standard';
   const derivedServiceTierForSpeed = (speed: 'standard' | 'fast' | 'ultrafast'): 'fast' | 'priority' | undefined =>
     speed === 'fast' ? 'fast' : speed === 'ultrafast' ? 'priority' : undefined;
   const initialOptions: Record<string, string> = Object.fromEntries(
-    Object.entries(sourceHarness?.options ?? {})
+    Object.entries(sourceHarness?.options ?? draftManifest?.harness.options ?? {})
       .filter(([key]) => key !== 'service_tier')
       .map(([key, value]) => [key, String(value)]),
   );
@@ -186,15 +355,19 @@ function AgentManifestForm({
   const { register, control, handleSubmit, watch, setValue, setError, formState: { errors, isSubmitting } } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
-      id: source?.id ?? '',
-      name: source?.name ?? '',
+      id: source?.id ?? draftManifest?.id ?? '',
+      name: source?.name ?? draftManifest?.name ?? '',
       speedTier: initialSpeedTier,
-      vendor: source ? (source.vendor ?? 'unspecified') : (capabilities.features.agent_vendor ? 'openai' : 'unspecified'),
-      connection: source?.provider ?? source?.connection ?? 'default',
+      vendor: source
+        ? (source.vendor ?? 'unspecified')
+        : draftManifest
+          ? (draftManifest.vendor ?? 'unspecified')
+          : (capabilities.features.agent_vendor ? 'openai' : 'unspecified'),
+      connection: source?.provider ?? source?.connection ?? draftManifest?.provider ?? 'default',
       harness: initialHarness.id,
-      model: source?.model ?? '',
-      baseUrl: source?.base_url ?? 'https://api.openai.com/v1',
-      keyEnv: source?.api_key_env ?? 'OPENAI_API_KEY',
+      model: source?.model ?? draftManifest?.model ?? '',
+      baseUrl: source?.base_url ?? migrationDraft?.legacy_fields.base_url ?? 'https://api.openai.com/v1',
+      keyEnv: source?.api_key_env ?? migrationDraft?.legacy_fields.api_key_env ?? 'OPENAI_API_KEY',
       nativeConfig: sourceHarness?.native_config?.content ?? '',
       harnessOptions: { ...defaultsFor(initialHarness.fields), ...initialOptions },
     },
@@ -364,6 +537,14 @@ function AgentManifestForm({
 
   return <>
     <form id={formId} onSubmit={submit} className="space-y-6">
+      {!initial && migrationDraft && (
+        <div
+          data-testid="agent-migration-draft-banner"
+          className="rounded-[2px] border border-border-subtle border-l-2 border-l-primary bg-surface-subtle/60 px-3.5 py-2.5 text-xs text-ink-secondary"
+        >
+          已从旧版配置 <span className="font-mono text-foreground">{migrationDraft.source_path}</span> 预填草稿；请确认或选择本机 Provider 后点击保存，将创建独立的新版清单且不会改动原文件。
+        </div>
+      )}
       <section className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Agent ID" error={errors.id?.message}>
@@ -524,11 +705,17 @@ function AgentManifestForm({
 
 export function AgentForm({
   initial,
+  migrationDraft,
+  defaultOpenMigrationPreview = false,
+  onAdoptMigrationDraft,
   footerContainer,
   onCancel,
   onSaved,
 }: {
   initial?: AgentItemResponse;
+  migrationDraft?: AgentMigratePreviewResponse;
+  defaultOpenMigrationPreview?: boolean;
+  onAdoptMigrationDraft?: (preview: AgentMigratePreviewResponse) => void;
   footerContainer?: HTMLElement | null;
   onCancel?: () => void;
   onSaved?: (intent?: 'save' | 'batch') => Promise<void> | void;
@@ -538,7 +725,24 @@ export function AgentForm({
   if (capabilities.isError || !capabilities.data) return <Note>无法读取 Harness 能力描述：{(capabilities.error as Error)?.message ?? '未知错误'}</Note>;
   const source = initial?.document as AgentDocument | undefined;
   if (initial && source?.kind !== 'contestreplay.dev/agent') {
-    return <LegacyAgentReadOnly initial={initial} footerContainer={footerContainer} onCancel={onCancel} />;
+    return (
+      <LegacyAgentReadOnly
+        initial={initial}
+        footerContainer={footerContainer}
+        onCancel={onCancel}
+        defaultOpenMigrationPreview={defaultOpenMigrationPreview}
+        onAdoptMigrationDraft={onAdoptMigrationDraft}
+      />
+    );
   }
-  return <AgentManifestForm capabilities={capabilities.data} initial={initial} footerContainer={footerContainer} onCancel={onCancel} onSaved={onSaved} />;
+  return (
+    <AgentManifestForm
+      capabilities={capabilities.data}
+      initial={initial}
+      migrationDraft={migrationDraft}
+      footerContainer={footerContainer}
+      onCancel={onCancel}
+      onSaved={onSaved}
+    />
+  );
 }

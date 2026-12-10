@@ -1,16 +1,18 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ArrowRight, ArrowUpRight, Check, ChevronDown, Clock } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ArrowUpRight, Check, ChevronDown, Clock, RefreshCw } from 'lucide-react';
 import type { BatchesResponse, StudioJob } from '@studio-api';
 import { studioApi } from '@/lib/api';
 import { cn, formatDuration, formatNumber } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
+import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 
 export const LIVE_POLL_INTERVAL_MS = 5_000;
 export const IDLE_POLL_INTERVAL_MS = 30_000;
 export const RECENT_COMPLETION_WINDOW_MS = 30 * 60_000;
+export const RECENT_EXPIRY_TICK_MS = 30_000;
 
 export interface CapsuleRunItem {
   batchId: string;
@@ -82,23 +84,27 @@ export function summarizeLiveRuns(data: BatchesResponse | undefined, now = Date.
           job,
         });
       } else if (job.status === 'completed') {
-        const jobDuration = job.final_summary?.duration_ms ?? job.final_summary?.elapsed_ms ?? 0;
-        const rawFinishedMs = Number.isFinite(batchStartMs)
-          ? batchStartMs + Math.max(jobDuration, avgWallMs)
-          : NaN;
-        const estimatedFinishedMs = Number.isFinite(rawFinishedMs)
-          ? Math.min(now, rawFinishedMs)
-          : NaN;
-        if (
-          Number.isFinite(batchStartMs) &&
-          batchStartMs <= now + 5 * 60_000 &&
-          Number.isFinite(estimatedFinishedMs) &&
-          now - estimatedFinishedMs <= RECENT_COMPLETION_WINDOW_MS
-        ) {
+        const explicitFinishedMs = job.finished_at ? Date.parse(job.finished_at) : NaN;
+        let finishedMs: number;
+        if (Number.isFinite(explicitFinishedMs)) {
+          finishedMs = explicitFinishedMs <= now + 5 * 60_000 ? explicitFinishedMs : NaN;
+        } else {
+          const jobDuration = job.final_summary?.duration_ms ?? job.final_summary?.elapsed_ms ?? 0;
+          const rawFinishedMs = Number.isFinite(batchStartMs)
+            ? batchStartMs + Math.max(jobDuration, avgWallMs)
+            : NaN;
+          finishedMs =
+            Number.isFinite(batchStartMs) &&
+            batchStartMs <= now + 5 * 60_000 &&
+            Number.isFinite(rawFinishedMs)
+              ? Math.min(now, rawFinishedMs)
+              : NaN;
+        }
+        if (Number.isFinite(finishedMs) && now - finishedMs <= RECENT_COMPLETION_WINDOW_MS) {
           recentCompleted.push({
             batchId: batch.id,
             batchCreatedAt: batch.created_at,
-            finishedAtMs: estimatedFinishedMs,
+            finishedAtMs: finishedMs,
             job,
           });
         }
@@ -154,7 +160,11 @@ export function summarizeLiveRuns(data: BatchesResponse | undefined, now = Date.
   };
 }
 
-export function getBatchesPollInterval(data: BatchesResponse | undefined): number {
+export function getBatchesPollInterval(
+  data: BatchesResponse | undefined,
+  status?: 'pending' | 'error' | 'success',
+): number {
+  if (status === 'error') return IDLE_POLL_INTERVAL_MS;
   const hasActive = Boolean(
     data?.busy ||
     data?.batches.some(batch => batch.jobs.some(job => job.status === 'running' || job.status === 'queued')),
@@ -252,21 +262,43 @@ function RunRow({
 
 export function LiveRunCapsule({ now }: { now?: number }) {
   const [open, setOpen] = useState(false);
+  const [wallNow, setWallNow] = useState(() => now ?? Date.now());
 
   const query = useQuery({
     queryKey: queryKeys.batches,
     queryFn: studioApi.batches,
     retry: false,
     refetchOnWindowFocus: false,
-    refetchInterval: q => getBatchesPollInterval(q.state.data),
+    refetchInterval: q => getBatchesPollInterval(q.state.data, q.state.status),
   });
 
+  useEffect(() => {
+    if (now !== undefined || !query.dataUpdatedAt) return;
+    setWallNow(Date.now());
+  }, [now, query.dataUpdatedAt]);
+
+  const effectiveNow = now ?? wallNow;
+
   const summary = useMemo(
-    () => summarizeLiveRuns(query.data, now),
-    [query.data, now],
+    () => summarizeLiveRuns(query.data, effectiveNow),
+    [query.data, effectiveNow],
   );
 
-  if (summary.mode === 'idle') {
+  // Lightweight wall-clock tick ONLY while a 30-min recent-finished window is active,
+  // ensuring expiry even when TanStack Query structuralSharing keeps identical data references.
+  const hasRecentWindow = now === undefined && summary.recentCompleted.length > 0;
+  useEffect(() => {
+    if (!hasRecentWindow) return;
+    const timer = window.setInterval(() => {
+      setWallNow(Date.now());
+    }, RECENT_EXPIRY_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [hasRecentWindow]);
+
+  const isDegraded = query.isError;
+  const errorMessage = query.error instanceof Error ? query.error.message : '无法连接本地 Studio 服务';
+
+  if (summary.mode === 'idle' && !isDegraded) {
     return (
       <span
         data-testid="live-run-capsule-idle"
@@ -280,6 +312,7 @@ export function LiveRunCapsule({ now }: { now?: number }) {
 
   const isRunning = summary.mode === 'running';
   const isQueued = summary.mode === 'queued';
+  const isDegradedOnly = summary.mode === 'idle' && isDegraded;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -287,24 +320,34 @@ export function LiveRunCapsule({ now }: { now?: number }) {
         <button
           type="button"
           data-testid="live-run-capsule-trigger"
-          data-capsule-mode={summary.mode}
+          data-capsule-mode={isDegradedOnly ? 'degraded' : summary.mode}
+          data-degraded={isDegraded ? 'true' : 'false'}
           aria-label={
-            isRunning
-              ? `${summary.activeRuns.length} 场运行中，查看实时评测状态`
-              : isQueued
-                ? `${summary.queuedRuns.length} 场排队中，查看队列状态`
-                : '最近有评测完赛，查看结果'
+            isDegradedOnly
+              ? '实时状态同步异常，点击查看并重试'
+              : isRunning
+                ? `${summary.activeRuns.length} 场运行中，查看实时评测状态`
+                : isQueued
+                  ? `${summary.queuedRuns.length} 场排队中，查看队列状态`
+                  : '最近有评测完赛，查看结果'
           }
           className={cn(
             'group inline-flex h-8 max-w-[calc(100vw-8rem)] items-center gap-2 rounded-[3px] border px-2.5 text-xs transition-colors',
-            isRunning
-              ? 'border-live/35 bg-surface text-foreground hover:bg-surface-subtle'
-              : isQueued
-                ? 'border-border bg-surface text-foreground hover:bg-surface-subtle'
-                : 'border-primary/25 bg-surface text-foreground hover:bg-surface-subtle',
+            isDegradedOnly
+              ? 'border-warning/40 bg-surface text-muted-foreground hover:bg-surface-subtle hover:text-foreground'
+              : isRunning
+                ? 'border-live/35 bg-surface text-foreground hover:bg-surface-subtle'
+                : isQueued
+                  ? 'border-border bg-surface text-foreground hover:bg-surface-subtle'
+                  : 'border-primary/25 bg-surface text-foreground hover:bg-surface-subtle',
           )}
         >
-          {isRunning ? (
+          {isDegradedOnly ? (
+            <>
+              <AlertTriangle className="size-3.5 shrink-0 text-warning" aria-hidden="true" />
+              <span className="shrink-0 font-medium text-foreground">状态同步中断</span>
+            </>
+          ) : isRunning ? (
             <>
               <span className="relative flex size-2 shrink-0" aria-hidden="true">
                 <span className="absolute inset-0 rounded-full bg-live animate-live-ring" />
@@ -328,7 +371,7 @@ export function LiveRunCapsule({ now }: { now?: number }) {
             </>
           )}
 
-          {summary.primaryCue && (
+          {!isDegradedOnly && summary.primaryCue && (
             <>
               <span className="hidden text-border sm:inline" aria-hidden="true">·</span>
               <span className="hidden max-w-[220px] truncate font-mono text-[11px] tabular-nums text-ink-secondary sm:inline xl:max-w-[340px]">
@@ -337,7 +380,11 @@ export function LiveRunCapsule({ now }: { now?: number }) {
             </>
           )}
 
-          {summary.mode === 'recent_completed' && (
+          {!isDegradedOnly && isDegraded && (
+            <AlertTriangle className="size-3 shrink-0 text-warning" aria-label="同步中断" />
+          )}
+
+          {summary.mode === 'recent_completed' && !isDegraded && (
             <span className="hidden shrink-0 items-center gap-0.5 text-[11px] font-medium text-primary md:inline-flex">
               查看结果
               <ArrowRight className="size-3" aria-hidden="true" />
@@ -358,16 +405,44 @@ export function LiveRunCapsule({ now }: { now?: number }) {
       >
         <div className="flex items-center justify-between border-b border-border-subtle bg-surface-subtle px-3.5 py-2.5">
           <span className="text-xs font-semibold text-foreground">
-            {isRunning ? '实时评测动态' : isQueued ? '等待执行队列' : '近期完赛动态'}
+            {isDegradedOnly ? '实时状态暂不可用' : isRunning ? '实时评测动态' : isQueued ? '等待执行队列' : '近期完赛动态'}
           </span>
           <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-            {isRunning
-              ? `${summary.activeRuns.length} 运行${summary.queuedRuns.length > 0 ? ` · ${summary.queuedRuns.length} 排队` : ''}`
-              : isQueued
-                ? `${summary.queuedRuns.length} 排队`
-                : `${summary.recentCompleted.length} 场完赛`}
+            {isDegradedOnly
+              ? '已降频至 30s'
+              : isRunning
+                ? `${summary.activeRuns.length} 运行${summary.queuedRuns.length > 0 ? ` · ${summary.queuedRuns.length} 排队` : ''}`
+                : isQueued
+                  ? `${summary.queuedRuns.length} 排队`
+                  : `${summary.recentCompleted.length} 场完赛`}
           </span>
         </div>
+
+        {isDegraded && (
+          <div
+            data-testid="live-run-capsule-degraded"
+            className="flex items-center justify-between gap-2.5 border-b border-border-subtle bg-warning/8 px-3.5 py-2 text-[11px]"
+          >
+            <div className="min-w-0">
+              <div className="font-medium text-foreground">
+                {isDegradedOnly ? '无法获取批次状态' : '实时状态同步中断（已降频至 30s）'}
+              </div>
+              <div className="mt-0.5 truncate text-[10px] text-muted-foreground" title={errorMessage}>
+                {errorMessage}
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="h-7 shrink-0 px-2.5 text-[11px]"
+              loading={query.isFetching}
+              onClick={() => void query.refetch()}
+            >
+              <RefreshCw className="size-3" />重试
+            </Button>
+          </div>
+        )}
 
         <div className="scrollbar-thin max-h-[380px] overflow-y-auto">
           {summary.activeRuns.length > 0 && (

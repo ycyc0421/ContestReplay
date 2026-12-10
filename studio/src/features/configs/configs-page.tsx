@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { AlertTriangle, Bot, FilePlus2 } from 'lucide-react';
+import type { AgentMigratePreviewResponse } from '@studio-api';
 import { studioApi } from '@/lib/api';
 import { invalidateConfigGraph } from '@/state/query-keys';
 import {
@@ -44,6 +45,8 @@ export function ConfigsPage() {
   const client = useQueryClient();
   const [editor, dispatch] = useReducer(configEditorReducer, initialConfigEditorState);
   const [drawerFooterEl, setDrawerFooterEl] = useState<HTMLDivElement | null>(null);
+  const [migrationDraft, setMigrationDraft] = useState<AgentMigratePreviewResponse | undefined>(undefined);
+  const [openMigrationPreviewOnEdit, setOpenMigrationPreviewOnEdit] = useState(false);
   const requestSeq = useRef(0);
   const drawerGenRef = useRef(0);
   const lastUrlKey = useRef('');
@@ -158,13 +161,18 @@ export function ConfigsPage() {
     lastUrlKey.current = key;
     drawerGenRef.current += 1;
     if (!search.drawer) {
+      setMigrationDraft(undefined);
+      setOpenMigrationPreviewOnEdit(false);
       dispatch({ type: 'CLOSE' });
     } else if (search.drawer === 'new-agent') {
       dispatch({ type: 'OPEN_NEW', kind: 'agent' });
     } else if (search.drawer === 'edit-agent' && search.path) {
+      setMigrationDraft(undefined);
       loadForEdit('agent', search.path);
     } else {
       lastUrlKey.current = ':';
+      setMigrationDraft(undefined);
+      setOpenMigrationPreviewOnEdit(false);
       dispatch({ type: 'CLOSE' });
       patchSearch({}, { clearDrawer: true, replace: true });
     }
@@ -173,20 +181,35 @@ export function ConfigsPage() {
   const openNewAgent = () => {
     drawerGenRef.current += 1;
     lastUrlKey.current = 'new-agent:';
+    setMigrationDraft(undefined);
+    setOpenMigrationPreviewOnEdit(false);
     dispatch({ type: 'OPEN_NEW', kind: 'agent' });
     patchSearch({ drawer: 'new-agent', path: undefined }, { replace: false });
   };
 
-  const openEditAgent = (path: string) => {
+  const openEditAgent = (path: string, withMigrationPreview = false) => {
     drawerGenRef.current += 1;
     lastUrlKey.current = `edit-agent:${path}`;
+    setMigrationDraft(undefined);
+    setOpenMigrationPreviewOnEdit(withMigrationPreview);
     loadForEdit('agent', path);
     patchSearch({ drawer: 'edit-agent', path }, { replace: false });
+  };
+
+  const adoptMigrationDraft = (preview: AgentMigratePreviewResponse) => {
+    drawerGenRef.current += 1;
+    lastUrlKey.current = 'new-agent:';
+    setOpenMigrationPreviewOnEdit(false);
+    setMigrationDraft(preview);
+    dispatch({ type: 'OPEN_NEW', kind: 'agent' });
+    patchSearch({ drawer: 'new-agent', path: undefined }, { replace: false });
   };
 
   const closeDrawer = () => {
     drawerGenRef.current += 1;
     lastUrlKey.current = ':';
+    setMigrationDraft(undefined);
+    setOpenMigrationPreviewOnEdit(false);
     dispatch({ type: 'CLOSE' });
     patchSearch({}, { clearDrawer: true, replace: false });
   };
@@ -219,7 +242,9 @@ export function ConfigsPage() {
   const drawerMeta = (() => {
     switch (editor.phase) {
       case 'creating':
-        return { eyebrow: '新建 Agent', title: '新建 Agent', description: '选择模型、Provider 与执行参数。' };
+        return migrationDraft
+          ? { eyebrow: '从旧版迁移新建', title: '新建新版 Agent', description: '已预填规范化 v1 草稿，请确认 Provider 与参数后保存。' }
+          : { eyebrow: '新建 Agent', title: '新建 Agent', description: '选择模型、Provider 与执行参数。' };
       case 'loading':
         return { eyebrow: '正在读取配置', title: editor.path, description: '正在从本机工作区加载配置…' };
       case 'editing_agent':
@@ -270,7 +295,8 @@ export function ConfigsPage() {
       onResetAgentFilters={() => patchSearch({ q: undefined, speed: undefined, harness: undefined, status: undefined }, { replace: true })}
       onResetContestFilters={() => patchSearch({ q: undefined, platform: undefined, scoring: undefined, status: undefined }, { replace: true })}
       loadingPath={editor.phase === 'loading' ? editor.path : ''}
-      onEditAgent={path => openEditAgent(path)}
+      onEditAgent={path => openEditAgent(path, false)}
+      onMigratePreviewAgent={path => openEditAgent(path, true)}
       onEditContest={path => openEditContestPage(path, false)}
       onDeletedAgent={path => handleDeleted('agent', path)}
       onDeletedContest={path => handleDeleted('contest', path)}
@@ -303,11 +329,29 @@ export function ConfigsPage() {
       )}
       {editor.phase === 'creating' && editor.kind === 'agent' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <AgentForm key={`new-agent-${ownerGen}`} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
+        return (
+          <AgentForm
+            key={`new-agent-${ownerGen}`}
+            migrationDraft={migrationDraft}
+            footerContainer={drawerFooterEl}
+            onCancel={closeDrawer}
+            onSaved={intent => handleSaved('agent', ownerGen, intent)}
+          />
+        );
       })()}
       {editor.phase === 'editing_agent' && (() => {
         const ownerGen = drawerGenRef.current;
-        return <AgentForm key={`${editor.item.path}-${ownerGen}`} initial={editor.item} footerContainer={drawerFooterEl} onCancel={closeDrawer} onSaved={intent => handleSaved('agent', ownerGen, intent)} />;
+        return (
+          <AgentForm
+            key={`${editor.item.path}-${ownerGen}`}
+            initial={editor.item}
+            defaultOpenMigrationPreview={openMigrationPreviewOnEdit}
+            onAdoptMigrationDraft={adoptMigrationDraft}
+            footerContainer={drawerFooterEl}
+            onCancel={closeDrawer}
+            onSaved={intent => handleSaved('agent', ownerGen, intent)}
+          />
+        );
       })()}
     </SlideDrawer>
   </>;

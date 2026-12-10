@@ -10,6 +10,7 @@ import { executeJob, makePlan, type Plan } from './plan.js';
 import {
   buildGhostRace,
   buildRunReplay,
+  readRunFinishedAt,
   readRunLogSlice,
   readRunProgress,
   scoringModeSchema,
@@ -365,27 +366,41 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
         }
       }
 
-      // Batches with live_summary on running jobs & final_summary on completed jobs (bounded concurrency)
+      // Batches with live_summary on running jobs, final_summary on completed jobs, and finished_at on terminal jobs (bounded concurrency)
       if (req.method === 'GET' && path === '/api/batches') {
         const summaries = (await listBatches(root)).map(summarize);
         const targetJobs = summaries.flatMap(b =>
-          b.jobs.filter(job => job.run_id && (job.status === 'running' || job.status === 'completed')),
+          b.jobs.filter(job =>
+            job.run_id && (
+              job.status === 'running' ||
+              job.status === 'completed' ||
+              (!job.finished_at && TERMINAL_JOB_STATUSES.has(job.status))
+            ),
+          ),
         );
         for (let i = 0; i < targetJobs.length; i += 8) {
           const chunk = targetJobs.slice(i, i + 8);
           await Promise.all(
             chunk.map(async job => {
+              const enrichedJob = job as typeof job & {
+                finished_at?: string;
+                live_summary?: ReturnType<typeof summarizeLiveRun>;
+                final_summary?: ReturnType<typeof summarizeCompletedRun>;
+              };
+              if (!enrichedJob.finished_at && TERMINAL_JOB_STATUSES.has(job.status)) {
+                const runFinishedAt = await readRunFinishedAt(root, job.run_id!).catch(() => undefined);
+                if (runFinishedAt) enrichedJob.finished_at = runFinishedAt;
+              }
+              if (job.status !== 'running' && job.status !== 'completed') return;
               const progress = await readRunProgress(root, job.run_id!).catch(() => undefined);
               if (!progress) return;
               if (progress.contest_title && (!job.contest_title || job.contest_title === job.contest_id)) {
                 job.contest_title = progress.contest_title;
               }
               if (job.status === 'running') {
-                (job as typeof job & { live_summary?: ReturnType<typeof summarizeLiveRun> }).live_summary =
-                  summarizeLiveRun(progress);
+                enrichedJob.live_summary = summarizeLiveRun(progress);
               } else if (job.status === 'completed') {
-                (job as typeof job & { final_summary?: ReturnType<typeof summarizeCompletedRun> }).final_summary =
-                  summarizeCompletedRun(progress);
+                enrichedJob.final_summary = summarizeCompletedRun(progress);
               }
             }),
           );

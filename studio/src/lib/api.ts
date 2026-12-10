@@ -2,10 +2,11 @@ import { z } from 'zod';
 import {
   batchesResponseSchema, cancelResponseSchema, idResponseSchema, logsResponseSchema,
   connectionResponseSchema as connectionSchema, materialResponseSchema as materialSchema, effectiveConfigSchema,
+  orphanMaterialsResponseSchema, deleteMaterialsResponseSchema,
   catalogAgentSchema, catalogContestSchema, matrixResponseSchema, pathResponseSchema, planResponseSchema,
   runProgressSchema, runLogSliceSchema, runReplaySchema, ghostRaceSchema, rankedResultsResponseSchema,
   coverageResponseSchema, preflightReportSchema, providerResponseSchema, providersResponseSchema,
-  agentItemResponseSchema, contestItemResponseSchema, agentVariantsResponseSchema, contestPreviewResponseSchema,
+  agentItemResponseSchema, agentMigratePreviewResponseSchema, contestItemResponseSchema, agentVariantsResponseSchema, contestPreviewResponseSchema,
   ojAccountSchema, ojAccountsResponseSchema, ojAccountProbeResponseSchema, pushTargetSchema, pushTargetsResponseSchema,
   pushDeliveriesResponseSchema, pushDeliverySchema,
 } from '@studio-api';
@@ -93,6 +94,7 @@ export const studioApi = {
   importCodeforces: (file: string, config: unknown) => api('/api/config/codeforces', pathResponseSchema, { file, config }),
   saveAgentDocument: (document: unknown) => api('/api/agents', documentPathSchema, { document }),
   agentItem: (path: string) => api(`/api/agents/item?path=${encodeURIComponent(path)}`, agentItemResponseSchema),
+  migrateAgentPreview: (path: string) => api(`/api/agents/migrate-preview?path=${encodeURIComponent(path)}`, agentMigratePreviewResponseSchema),
   updateAgent: (path: string, format: 'toml' | 'yaml' | 'json', document: unknown) => api('/api/agents/item', documentPathSchema, { path, format, document }, 'PUT'),
   deleteAgent: (path: string) => api(`/api/agents/item?path=${encodeURIComponent(path)}`, deletedResponseSchema, undefined, 'DELETE'),
   cloneAgent: (input: { source_path: string; id: string; name?: string; overrides?: Record<string, unknown> }) => api('/api/agents/clone', documentPathSchema, input),
@@ -139,6 +141,8 @@ export const studioApi = {
   testPushTarget: (id: string) => api(`/api/push-targets/${segment(id)}/test`, pushDeliverySchema, {}),
   deletePushTarget: (id: string) => api(`/api/push-targets/${segment(id)}`, z.strictObject({ deleted: z.boolean() }), undefined, 'DELETE'),
   pushDeliveries: () => api('/api/push-deliveries?limit=50', pushDeliveriesResponseSchema),
+  orphanMaterials: () => api('/api/contests/materials?orphans=1', orphanMaterialsResponseSchema),
+  cleanupOrphanMaterials: () => api('/api/contests/materials', deleteMaterialsResponseSchema, { cleanup_orphans: true }, 'DELETE'),
   uploadMaterial: async (file: File, contestId: string, kind: 'entrypoint' | 'attachment') => {
     const body = new FormData(); body.append('file', file); body.append('contest_id', contestId); body.append('kind', kind);
     const response = await fetch('/api/contests/materials', { method: 'POST', headers: { 'X-CR-Studio': '1' }, body });

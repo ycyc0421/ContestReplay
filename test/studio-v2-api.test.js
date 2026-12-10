@@ -2657,3 +2657,258 @@ test('Studio v3 API: probeOjAccountSession and POST /api/oj-accounts/probe detec
     assert.equal(badRotate.status, 400, `Expected 400 on rotate for invalid secret ${JSON.stringify(secret)}: ${badRotate.text}`);
   }
 });
+
+test('Studio Wave 5 API: real StudioJob.finished_at, GET /api/contests/materials?orphans=1, and GET /api/agents/migrate-preview', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-wave5-api-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = join(dir, 'workspace');
+  const root = join(dir, 'runs');
+  await mkdir(join(base, 'agents'), { recursive: true });
+  await mkdir(join(base, 'contests'), { recursive: true });
+  await mkdir(join(base, 'legacy'), { recursive: true });
+
+  const store = new Connections(join(dir, 'connections'));
+  const providerSecret = 'sk-wave5-provider-secret-do-not-echo';
+  await store.create({
+    id: 'openai-main',
+    label: 'OpenAI Main',
+    protocol: 'responses',
+    base_url: 'https://api.openai.com/v1',
+    secret: providerSecret,
+    supports_fast: true,
+    supports_ultrafast: true,
+  });
+
+  const getImage = async () => 'sha256:' + '5'.repeat(64);
+  const studio = await startStudio(root, 0, {
+    base,
+    store,
+    getImage,
+    queue: {
+      preflight: async () => {},
+      execute: async (_plan, job, opts) => {
+        const runDir = join(opts.out, opts.runId);
+        await mkdir(runDir, { recursive: true });
+        await writeFile(
+          join(runDir, 'run.json'),
+          JSON.stringify({
+            run_id: opts.runId,
+            contest_id: job.contest_id,
+            contest_title: job.contest_title ?? job.contest_id,
+            data_version: job.data_version,
+            agent_id: job.agent_id,
+            rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+            problems: [{ id: 'A', max_points: 1 }],
+            finished_at: '2026-06-01T10:15:00.000Z',
+          }),
+        );
+        await writeFile(
+          join(runDir, 'events.jsonl'),
+          [
+            JSON.stringify({ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started', started_at: '2026-06-01T10:00:00.000Z' }),
+            JSON.stringify({ schema_version: 1, seq: 2, elapsed_ms: 15_000, type: 'run_ended', status: 'completed', reason: 'finish', score: 1, max_score: 1 }),
+          ].join('\n') + '\n',
+        );
+        return { runId: opts.runId, directory: runDir, status: 'completed', reason: 'finish' };
+      },
+    },
+  });
+  t.after(() => studio.close());
+  const req = makeRequester(studio.url);
+
+  // 1. Orphan materials scan: safe empty state when .materials is absent; missing orphans=1 returns 400
+  const badGetMat = await req('/api/contests/materials');
+  assert.equal(badGetMat.status, 400);
+  const emptyScan = await req('/api/contests/materials?orphans=1');
+  assert.equal(emptyScan.status, 200, emptyScan.text);
+  assert.deepEqual(emptyScan.value, { orphans: [], count: 0, total_bytes: 0 });
+
+  // Upload referenced entrypoint + referenced attachment + 2 unreferenced orphans
+  const uploadMat = async (contestId, kind, filename, bytes) => {
+    const form = new FormData();
+    form.append('file', new Blob([bytes]), filename);
+    form.append('contest_id', contestId);
+    form.append('kind', kind);
+    const res = await fetch(`${studio.url}/api/contests/materials`, {
+      method: 'POST',
+      headers: { Origin: studio.url, 'X-CR-Studio': '1' },
+      body: form,
+    });
+    const text = await res.text();
+    assert.equal(res.status, 201, text);
+    return JSON.parse(text);
+  };
+  const pdfBuf = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n');
+  const attBuf = Buffer.from('sample input payload\n');
+  const orphanPdfBuf = Buffer.from('%PDF-1.4\n' + '0'.repeat(120) + '\n%%EOF\n');
+  const orphanAttBuf = Buffer.from('unreferenced attachment data 1234567890');
+
+  const refEntry = await uploadMat('live-contest', 'entrypoint', 'problems.pdf', pdfBuf);
+  const refAttach = await uploadMat('live-contest', 'attachment', 'samples.txt', attBuf);
+  const orphanEntry = await uploadMat('stale-contest', 'entrypoint', 'old.pdf', orphanPdfBuf);
+  const orphanAttach = await uploadMat('stale-contest', 'attachment', 'old.txt', orphanAttBuf);
+
+  const savedContest = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'live-contest',
+        data_version: 1,
+        title: 'Live Contest',
+        source: { name: 'Synthetic' },
+        materials: {
+          entrypoint: { kind: 'pdf', path: refEntry.path, redistribution: 'allowed' },
+          attachments: [{ name: 'samples', path: refAttach.path, redistribution: 'allowed' }],
+        },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(savedContest.status, 201, savedContest.text);
+
+  // Scan must exclude referenced entrypoint & attachment and report exact byte totals for the 2 orphans
+  const scan1 = await req('/api/contests/materials?orphans=1');
+  assert.equal(scan1.status, 200, scan1.text);
+  assert.equal(scan1.value.count, 2);
+  assert.equal(scan1.value.total_bytes, orphanPdfBuf.length + orphanAttBuf.length);
+  assert.deepEqual(scan1.value.orphans.map(o => o.path).sort(), [orphanAttach.path, orphanEntry.path].sort());
+  const pdfOrphanMeta = scan1.value.orphans.find(o => o.path === orphanEntry.path);
+  assert.equal(pdfOrphanMeta.contest_id, 'stale-contest');
+  assert.equal(pdfOrphanMeta.kind, 'entrypoint');
+  assert.equal(pdfOrphanMeta.size_bytes, orphanPdfBuf.length);
+  assert.ok(Number.isFinite(Date.parse(pdfOrphanMeta.updated_at)));
+
+  // Corrupt manifest aborts BOTH scan and cleanup with 409 and zero deletions
+  const brokenManifest = join(base, 'contests', 'broken.json');
+  await writeFile(brokenManifest, '{invalid-json');
+  assert.equal((await req('/api/contests/materials?orphans=1')).status, 409);
+  assert.equal((await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } })).status, 409);
+  await rm(brokenManifest);
+
+  // Cleanup removes only orphans, then re-scan returns empty
+  const cleaned = await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } });
+  assert.equal(cleaned.status, 200, cleaned.text);
+  assert.equal(cleaned.value.count, 2);
+  const scanAfterClean = await req('/api/contests/materials?orphans=1');
+  assert.equal(scanAfterClean.status, 200);
+  assert.deepEqual(scanAfterClean.value, { orphans: [], count: 0, total_bytes: 0 });
+
+  // 2. Legacy Agent read-only migration preview: normalization, warnings, legacy JSON wrapper, path confinement, zero secret echo
+  const envSecret = 'sk-wave5-env-secret-must-never-leak-999';
+  process.env.WAVE5_TEST_SECRET_KEY = envSecret;
+  t.after(() => { delete process.env.WAVE5_TEST_SECRET_KEY; });
+
+  const legacyTomlPath = join(base, 'legacy', 'old-codex.toml');
+  const legacyTomlContent = [
+    'id = "old-codex"',
+    'name = "Old Codex"',
+    'harness = "codex"',
+    'api = "responses"',
+    'model = "gpt-5.3-codex"',
+    'reasoning_effort = "high"',
+    'service_tier = "fast"',
+    'base_url = "https://api.openai.com/v1"',
+    'api_key_env = "WAVE5_TEST_SECRET_KEY"',
+    'model_family_id = "legacy-family"',
+    '',
+  ].join('\n');
+  await writeFile(legacyTomlPath, legacyTomlContent);
+
+  const previewRes = await req(`/api/agents/migrate-preview?path=${encodeURIComponent('legacy/old-codex.toml')}`);
+  assert.equal(previewRes.status, 200, previewRes.text);
+  assert.equal(previewRes.value.source_path, 'legacy/old-codex.toml');
+  assert.equal(previewRes.value.source_format, 'toml');
+  assert.equal(previewRes.value.can_auto_migrate, true);
+  assert.equal(previewRes.value.suggested_path, 'agents/old-codex.toml');
+  assert.equal(previewRes.value.suggested_manifest.kind, 'contestreplay.dev/agent');
+  assert.equal(previewRes.value.suggested_manifest.schema_version, 1);
+  assert.equal(previewRes.value.suggested_manifest.id, 'old-codex');
+  assert.equal(previewRes.value.suggested_manifest.provider, 'openai-main');
+  assert.equal(previewRes.value.suggested_manifest.speed_tier, 'fast');
+  assert.equal(previewRes.value.suggested_manifest.harness.kind, 'codex');
+  assert.equal(previewRes.value.suggested_manifest.harness.options.reasoning_effort, 'high');
+  assert.ok(previewRes.value.suggested_toml.includes('kind = "contestreplay.dev/agent"'));
+  assert.ok(previewRes.value.warnings.some(w => w.includes('service_tier')));
+  assert.ok(previewRes.value.warnings.some(w => w.includes('WAVE5_TEST_SECRET_KEY')));
+  assert.ok(previewRes.value.warnings.some(w => w.includes('model_family_id')));
+  // Zero secret echo and zero disk mutation
+  assert.ok(!previewRes.text.includes(envSecret));
+  assert.ok(!previewRes.text.includes(providerSecret));
+  assert.equal(await readFile(legacyTomlPath, 'utf8'), legacyTomlContent);
+
+  // Legacy JSON wrapper referencing external TOML config
+  await writeFile(
+    join(base, 'legacy', 'builtin-inner.toml'),
+    'model = "gpt-5.2"\ntemperature = 0.2\nbase_url = "https://unmatched.example.com/v1"\napi_key_env = "WAVE5_TEST_SECRET_KEY"\n',
+  );
+  await writeFile(
+    join(base, 'legacy', 'wrapper.json'),
+    JSON.stringify({
+      schema_version: 1,
+      agent_id: 'legacy-builtin',
+      harness: { kind: 'builtin-responses', version: '0.1.0' },
+      config: 'builtin-inner.toml',
+    }),
+  );
+  const wrapperPreview = await req(`/api/agents/migrate-preview?path=${encodeURIComponent('legacy/wrapper.json')}`);
+  assert.equal(wrapperPreview.status, 200, wrapperPreview.text);
+  assert.equal(wrapperPreview.value.can_auto_migrate, false);
+  assert.equal(wrapperPreview.value.suggested_manifest.id, 'legacy-builtin');
+  assert.equal(wrapperPreview.value.suggested_manifest.harness.kind, 'builtin-responses');
+  assert.equal(wrapperPreview.value.suggested_manifest.harness.options.temperature, 0.2);
+  assert.equal(wrapperPreview.value.suggested_manifest.provider, undefined);
+  assert.equal(wrapperPreview.value.legacy_fields.config_path, 'builtin-inner.toml');
+  assert.ok(!wrapperPreview.text.includes(envSecret));
+
+  // Path confinement: traversal rejected; already-v1 Agent rejected cleanly
+  await writeFile(join(dir, 'outside.toml'), legacyTomlContent);
+  assert.equal((await req(`/api/agents/migrate-preview?path=${encodeURIComponent('../outside.toml')}`)).status, 400);
+
+  const createdV1 = await req('/api/agents', {
+    body: { document: previewRes.value.suggested_manifest },
+  });
+  assert.equal(createdV1.status, 201, createdV1.text);
+  assert.equal((await req(`/api/agents/migrate-preview?path=${encodeURIComponent('agents/old-codex.toml')}`)).status, 400);
+
+  // Re-previewing legacy/old-codex.toml now avoids colliding with agents/old-codex.toml
+  const collisionPreview = await req(`/api/agents/migrate-preview?path=${encodeURIComponent('legacy/old-codex.toml')}`);
+  assert.equal(collisionPreview.status, 200, collisionPreview.text);
+  assert.equal(collisionPreview.value.suggested_manifest.id, 'old-codex-v1');
+  assert.equal(collisionPreview.value.suggested_path, 'agents/old-codex-v1.toml');
+
+  // 3. Real StudioJob.finished_at persisted on terminal state + fallback from run.json for older batch JSONs
+  const planned = await req('/api/plan', {
+    body: {
+      schema_version: 2,
+      cells: [{ agent: 'agents/old-codex.toml', contest: 'contests/live-contest/contest.json' }],
+    },
+  });
+  assert.equal(planned.status, 200, planned.text);
+  const started = await req('/api/batches', { body: { token: planned.value.token } });
+  assert.equal(started.status, 202, started.text);
+
+  let settledBatches;
+  for (let i = 0; i < 60; i++) {
+    const res = await req('/api/batches');
+    if (!res.value.busy && res.value.batches[0]?.jobs[0]?.status === 'completed') {
+      settledBatches = res.value;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(settledBatches, 'Batch did not complete in time');
+  const finishedJob = settledBatches.batches[0].jobs[0];
+  assert.ok(typeof finishedJob.finished_at === 'string' && Number.isFinite(Date.parse(finishedJob.finished_at)));
+
+  // Simulate a historical persisted batch JSON omitting finished_at -> GET /api/batches populates from run.json
+  const batchJsonPath = join(root, '.batches', `${settledBatches.batches[0].id}.json`);
+  const persistedBatch = JSON.parse(await readFile(batchJsonPath, 'utf8'));
+  delete persistedBatch.jobs[0].finished_at;
+  await writeFile(batchJsonPath, JSON.stringify(persistedBatch, null, 2));
+
+  const fallbackBatches = await req('/api/batches');
+  assert.equal(fallbackBatches.status, 200, fallbackBatches.text);
+  assert.equal(fallbackBatches.value.batches[0].jobs[0].finished_at, '2026-06-01T10:15:00.000Z');
+});

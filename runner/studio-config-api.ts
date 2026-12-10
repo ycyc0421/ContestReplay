@@ -8,7 +8,9 @@ import { agentCatalog, contestCatalog, evaluateMatrix } from './catalog.js';
 import {
   agentDigests,
   file,
+  harnessVersion,
   id as identifierSchema,
+  legacyAgentSchema,
   modelKey,
   resolveAgentManifest,
   resolveLoadedAgent,
@@ -38,7 +40,7 @@ import {
   withWorkspaceLock,
 } from './contest-author.js';
 import { imageFor, inspectImage } from './docker.js';
-import { efforts, harnessCapabilities, serviceTierSchema, speedTierSchema } from './harnesses.js';
+import { builtinModel, codexModel, efforts, harnessCapabilities, serviceTierSchema, speedTierSchema } from './harnesses.js';
 import {
   createOjAccountSchema,
   defaultOriginFor,
@@ -68,6 +70,7 @@ import { protocolDigest, protocolPresetNames, protocolPresets, resolveProtocolPr
 import { listBatches } from './queue.js';
 import { documentFormat, formatSchema, parseDocumentText, serializeDocument } from './serialization.js';
 import {
+  agentMigratePreviewResponseSchema,
   capabilitiesSchema,
   contestPreviewResponseSchema,
   contestPreviewSchema,
@@ -75,6 +78,7 @@ import {
   effectiveConfigSchema,
   ojAccountProbeRequestSchema,
   ojAccountProbeResponseSchema,
+  orphanMaterialsResponseSchema,
   preflightReportSchema,
   providerResponseSchema,
   providersResponseSchema,
@@ -689,15 +693,30 @@ async function deleteManagedMaterial(root: string, base: string, ref: string): P
   return [ref];
 }
 
-async function cleanupOrphanMaterials(root: string, base: string): Promise<string[]> {
+interface ScannedOrphanMaterial {
+  path: string;
+  fullPath: string;
+  contest_id: string;
+  kind: 'entrypoint' | 'attachment';
+  name: string;
+  size_bytes: number;
+  updated_at: string;
+}
+
+async function scanOrphanMaterials(
+  root: string,
+  base: string,
+  fieldName: string,
+): Promise<{ realMaterialsRoot: string | null; orphans: ScannedOrphanMaterial[]; total_bytes: number }> {
   const realMaterialsRoot = await verifyManagedMaterialsRoot(root);
-  if (!realMaterialsRoot) return [];
+  if (!realMaterialsRoot) return { realMaterialsRoot: null, orphans: [], total_bytes: 0 };
 
-  // Scan ALL workspace manifests first; any scan/read/parse failure aborts cleanup with 0 deletions.
-  const referenced = await collectReferencedManagedMaterials(base, root, realMaterialsRoot, 'cleanup_orphans');
+  // Scan ALL workspace manifests & active batches first; any scan/read/parse failure aborts cleanly with zero mutations.
+  const referenced = await collectReferencedManagedMaterials(base, root, realMaterialsRoot, fieldName);
 
-  // Only inspect and delete recognized managed upload files in .materials/<contestId>/(entrypoint|attachment)/<assetName>.
-  const deleted: string[] = [];
+  // Strictly confine scan to recognized managed upload files in .materials/<contestId>/(entrypoint|attachment)/<assetName>.
+  const orphans: ScannedOrphanMaterial[] = [];
+  let totalBytes = 0;
   const contestEntries = await readdir(realMaterialsRoot, { withFileTypes: true });
   for (const contestEntry of contestEntries) {
     if (contestEntry.name.startsWith('.') || !identifierSchema.safeParse(contestEntry.name).success) continue;
@@ -727,15 +746,40 @@ async function cleanupOrphanMaterials(root: string, base: string): Promise<strin
         const real = await realpath(fullPath).catch(() => undefined);
         if (!real || !isWithinOrEqual(real, realMaterialsRoot) || real === realMaterialsRoot) continue;
         if (!referenced.has(real)) {
-          await rm(fullPath);
-          deleted.push(`managed/${contestEntry.name}/${kindEntry.name}/${fileEntry.name}`);
+          const sizeBytes = Math.max(0, Math.floor(fileInfo.size));
+          totalBytes += sizeBytes;
+          orphans.push({
+            path: `managed/${contestEntry.name}/${kindEntry.name}/${fileEntry.name}`,
+            fullPath,
+            contest_id: contestEntry.name,
+            kind: kindEntry.name,
+            name: fileEntry.name,
+            size_bytes: sizeBytes,
+            updated_at: fileInfo.mtime.toISOString(),
+          });
         }
       }
-      await pruneEmptyDirs(kindDir, realMaterialsRoot);
     }
-    await pruneEmptyDirs(contestDir, realMaterialsRoot);
   }
-  return deleted.sort();
+  orphans.sort((a, b) => a.path.localeCompare(b.path));
+  return { realMaterialsRoot, orphans, total_bytes: totalBytes };
+}
+
+async function cleanupOrphanMaterials(root: string, base: string): Promise<string[]> {
+  const { realMaterialsRoot, orphans } = await scanOrphanMaterials(root, base, 'cleanup_orphans');
+  if (!realMaterialsRoot) return [];
+
+  const deleted: string[] = [];
+  const prunedParents = new Set<string>();
+  for (const orphan of orphans) {
+    await rm(orphan.fullPath);
+    deleted.push(orphan.path);
+    prunedParents.add(dirname(orphan.fullPath));
+  }
+  for (const dir of prunedParents) {
+    await pruneEmptyDirs(dir, realMaterialsRoot);
+  }
+  return deleted;
 }
 
 interface CookieRedactionRules {
@@ -914,6 +958,265 @@ async function resolveAgentForWrite(
   return { agent, manifest, serialized, revision, digests, warnings };
 }
 
+function normalizeUrlForProviderMatch(raw: string): { normalized: string; origin?: string } {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    const pathPart = parsed.pathname.replace(/\/+$/, '');
+    return { normalized: `${parsed.origin}${pathPart}`, origin: parsed.origin };
+  } catch {
+    return { normalized: trimmed };
+  }
+}
+
+function inferVendorHint(model: string): string | undefined {
+  const lower = model.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower.startsWith('openai/') || /^(?:gpt-|o1|o3|o4|codex)/i.test(lower)) return 'openai';
+  if (lower.startsWith('anthropic/') || lower.includes('claude')) return 'anthropic';
+  if (lower.startsWith('google/') || lower.includes('gemini')) return 'google';
+  return undefined;
+}
+
+async function buildLegacyAgentMigrationPreview(
+  base: string,
+  root: string,
+  relPath: string,
+  fieldName: string,
+  store: Connections,
+) {
+  const { target, format, parsed } = await readStudioAgentFile(base, root, relPath, fieldName);
+  const realBase = await realpath(base);
+  const sourceRelPath = relative(realBase, target);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new FieldError([fieldName], 'Agent file must contain a structured object');
+  }
+  const top = parsed as Record<string, unknown>;
+  if (top.kind === agentKind) {
+    throw new FieldError([fieldName], 'Agent already uses contestreplay.dev/agent v1 format', 400);
+  }
+
+  const warnings: string[] = [];
+  let canAutoMigrate = true;
+  let merged: Record<string, unknown> = { ...top };
+  let configPath: string | undefined;
+
+  if ('schema_version' in top || 'agent_id' in top) {
+    const legacyParsed = legacyAgentSchema.safeParse(top);
+    if (!legacyParsed.success) {
+      throw new FieldError([fieldName], 'Legacy Agent wrapper is invalid and cannot be previewed', 400);
+    }
+    const legacy = legacyParsed.data;
+    configPath = legacy.config;
+    const reader = makeStudioExternalReader(base, root, target, 'config');
+    const configBytes = await reader(legacy.config, undefined, 64_000);
+    const parsedConfig = parseDocumentText(configBytes.toString('utf8'), 'toml');
+    if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+      throw new FieldError(['config'], 'Referenced legacy config file must be a TOML table', 400);
+    }
+    merged = {
+      ...(parsedConfig as Record<string, unknown>),
+      id: legacy.agent_id,
+      harness: legacy.harness.kind,
+    };
+    warnings.push(`已从外部旧版配置 ${legacy.config} 读取并合并运行参数。`);
+  }
+
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const rawId = str(merged.id) ?? str(top.agent_id);
+  const rawName = str(merged.name);
+  const rawHarness = typeof merged.harness === 'string'
+    ? merged.harness.trim()
+    : merged.harness && typeof merged.harness === 'object' && !Array.isArray(merged.harness)
+      ? str((merged.harness as Record<string, unknown>).kind)
+      : undefined;
+  const rawModel = str(merged.model);
+  const rawApi = str(merged.api);
+  const rawBaseUrl = str(merged.base_url);
+  const rawApiKeyEnv = str(merged.api_key_env);
+  const rawSpeedTier = str(merged.speed_tier);
+  const rawReasoningEffort = str(merged.reasoning_effort);
+  const rawServiceTier = str(merged.service_tier);
+  const rawTemperature = typeof merged.temperature === 'number' && Number.isFinite(merged.temperature)
+    ? merged.temperature
+    : undefined;
+  const rawModelFamilyId = str(merged.model_family_id);
+
+  let harnessKind: 'codex' | 'builtin-responses' = 'codex';
+  if (rawHarness === 'codex' || rawHarness === 'builtin-responses') {
+    harnessKind = rawHarness;
+  } else {
+    warnings.push(`未识别的旧版 Harness "${rawHarness ?? '空'}"，已默认回退为 codex，请在创建草稿时确认。`);
+    canAutoMigrate = false;
+  }
+
+  const modelValidator = harnessKind === 'codex' ? codexModel : builtinModel;
+  let model = rawModel ?? '';
+  if (!model || !modelValidator.safeParse(model).success) {
+    warnings.push(model ? `模型标识 "${model}" 未通过 ${harnessKind} 校验，请在创建草稿时修正。` : '旧版配置缺少 model 字段，请在创建草稿时补充。');
+    canAutoMigrate = false;
+    if (!model) model = 'gpt-5.3-codex';
+  }
+
+  let speedTier: 'standard' | 'fast' | 'ultrafast' | undefined;
+  const parsedSpeed = rawSpeedTier ? speedTierSchema.safeParse(rawSpeedTier) : undefined;
+  if (parsedSpeed?.success) {
+    speedTier = parsedSpeed.data;
+  } else if (rawSpeedTier) {
+    warnings.push(`已忽略无效的速度档位 "${rawSpeedTier}"，已重置为 standard。`);
+  } else if (rawServiceTier === 'fast') {
+    speedTier = 'fast';
+    warnings.push('已将旧版 service_tier = "fast" 规范化为 speed_tier = "fast"。');
+  } else if (rawServiceTier === 'priority') {
+    speedTier = 'ultrafast';
+    warnings.push('已将旧版 service_tier = "priority" 规范化为 speed_tier = "ultrafast"。');
+  } else if (rawServiceTier && rawServiceTier !== 'standard' && rawServiceTier !== 'default') {
+    warnings.push(`已忽略不受支持的旧版 service_tier "${rawServiceTier}"。`);
+  }
+
+  const harnessOptions: Record<string, unknown> = {};
+  if (harnessKind === 'codex') {
+    if (rawReasoningEffort && rawReasoningEffort !== 'default') {
+      if ((efforts as readonly string[]).includes(rawReasoningEffort)) {
+        harnessOptions.reasoning_effort = rawReasoningEffort;
+      } else {
+        warnings.push(`已忽略不受支持的 reasoning_effort "${rawReasoningEffort}"。`);
+      }
+    }
+  } else {
+    if (rawTemperature !== undefined) {
+      if (rawTemperature >= 0 && rawTemperature <= 2) {
+        harnessOptions.temperature = rawTemperature;
+      } else {
+        warnings.push(`temperature (${rawTemperature}) 超出 [0, 2] 范围，已重置为 0。`);
+        harnessOptions.temperature = 0;
+      }
+    } else {
+      harnessOptions.temperature = 0;
+    }
+  }
+
+  if (rawApi && rawApi !== 'responses' && rawApi !== 'passthrough') {
+    warnings.push(`旧版 API 协议 "${rawApi}" 与 ${harnessKind} 不兼容（当前要求 responses 或 passthrough）。`);
+    canAutoMigrate = false;
+  }
+
+  if (rawApiKeyEnv) {
+    warnings.push(`旧版配置依赖环境变量 ${rawApiKeyEnv}；迁移后由本机 Provider 管理凭据，不会将密钥写入清单。`);
+  }
+  if (rawModelFamilyId) {
+    warnings.push(`已省略已弃用的 model_family_id (${rawModelFamilyId})，新版目录按 model 自动归组。`);
+  }
+
+  // Match an existing local Provider using metadata ONLY (never reads or echoes secrets!).
+  const effectiveBaseUrl = rawBaseUrl ?? 'https://api.openai.com/v1';
+  const targetUrl = normalizeUrlForProviderMatch(effectiveBaseUrl);
+  const providers = await store.listProviders().catch(() => []);
+  const compatibleProviders = providers.filter(provider => {
+    if (provider.protocol !== 'responses' && provider.protocol !== 'passthrough') return false;
+    if (speedTier === 'fast' && provider.supports_fast === false) return false;
+    if (speedTier === 'ultrafast' && provider.supports_ultrafast === false) return false;
+    return true;
+  });
+  const rankProvider = (p: (typeof compatibleProviders)[number]) => {
+    const pUrl = normalizeUrlForProviderMatch(p.base_url);
+    const exactUrl = pUrl.normalized === targetUrl.normalized ? 2 : (targetUrl.origin && pUrl.origin === targetUrl.origin ? 1 : 0);
+    if (exactUrl === 0) return 0;
+    return exactUrl * 10 + (p.credential_available ? 2 : 0) + (rawApi && p.protocol === rawApi ? 1 : 0);
+  };
+  const rankedProviders = compatibleProviders
+    .map(provider => ({ provider, score: rankProvider(provider) }))
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+  const matchedProvider = rankedProviders[0]?.provider;
+
+  if (!matchedProvider) {
+    warnings.push(`未在当前本机 Provider 中找到匹配 ${effectiveBaseUrl} 的兼容配置，请在新建草稿时选择或先登记 Provider。`);
+    canAutoMigrate = false;
+  } else if (!matchedProvider.credential_available) {
+    warnings.push(`已匹配本机 Provider "${matchedProvider.id}"，但其本机凭据当前不可用，请先轮换密钥。`);
+    canAutoMigrate = false;
+  }
+
+  let baseId = rawId && connectionId.safeParse(rawId).success ? rawId : undefined;
+  if (!baseId) {
+    baseId = 'migrated-agent';
+    warnings.push('旧版配置缺少合法 id，已建议默认 ID "migrated-agent"，请按需修改。');
+    canAutoMigrate = false;
+  }
+
+  let suggestedId = baseId;
+  let suggestedPath = `agents/${suggestedId}.toml`;
+  const existingTarget = await lstat(join(realBase, suggestedPath)).catch(() => undefined);
+  if (existingTarget) {
+    const candidates = [`${baseId}-v1`, `${baseId}-migrated`];
+    let chosen: string | undefined;
+    for (const candidate of candidates) {
+      if (!connectionId.safeParse(candidate).success) continue;
+      const hit = await lstat(join(realBase, `agents/${candidate}.toml`)).catch(() => undefined);
+      if (!hit) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (chosen) {
+      suggestedId = chosen;
+      suggestedPath = `agents/${suggestedId}.toml`;
+      warnings.push(`工作区已存在 agents/${baseId}.toml，已建议新 ID "${suggestedId}" 以避免覆盖旧文件。`);
+    } else {
+      warnings.push(`工作区已存在 agents/${baseId}.toml，保存时请指定新的 Agent ID 以避免冲突。`);
+    }
+  }
+
+  const vendor = inferVendorHint(model);
+  const suggestedManifest = {
+    kind: agentKind as 'contestreplay.dev/agent',
+    schema_version: 1 as const,
+    id: suggestedId,
+    ...(rawName ? { name: rawName } : {}),
+    ...(vendor ? { vendor } : {}),
+    model,
+    ...(speedTier && speedTier !== 'standard' ? { speed_tier: speedTier } : {}),
+    ...(matchedProvider ? { provider: matchedProvider.id } : {}),
+    harness: {
+      kind: harnessKind,
+      version: harnessVersion(harnessKind),
+      options: harnessOptions,
+    },
+  };
+
+  const baseToml = serializeDocument(suggestedManifest, 'toml');
+  const suggestedToml = matchedProvider
+    ? baseToml
+    : `# provider = "<请选择本机 Provider>"\n${baseToml}`;
+
+  return agentMigratePreviewResponseSchema.parse({
+    source_path: sourceRelPath,
+    source_format: format,
+    legacy_fields: {
+      ...(rawId ? { id: rawId } : {}),
+      ...(rawName ? { name: rawName } : {}),
+      ...(rawHarness ? { harness: rawHarness } : {}),
+      ...(rawModel ? { model: rawModel } : {}),
+      ...(rawApi ? { api: rawApi } : {}),
+      ...(rawBaseUrl ? { base_url: rawBaseUrl } : {}),
+      ...(rawApiKeyEnv ? { api_key_env: rawApiKeyEnv } : {}),
+      ...(parsedSpeed?.success ? { speed_tier: parsedSpeed.data } : {}),
+      ...(rawReasoningEffort ? { reasoning_effort: rawReasoningEffort } : {}),
+      ...(rawServiceTier ? { service_tier: rawServiceTier } : {}),
+      ...(rawTemperature !== undefined ? { temperature: rawTemperature } : {}),
+      ...(rawModelFamilyId ? { model_family_id: rawModelFamilyId } : {}),
+      ...(configPath ? { config_path: configPath } : {}),
+      ...(matchedProvider ? { matched_provider: matchedProvider.id } : {}),
+    },
+    suggested_manifest: suggestedManifest,
+    suggested_toml: suggestedToml,
+    suggested_path: suggestedPath,
+    warnings,
+    can_auto_migrate: canAutoMigrate,
+  });
+}
+
 export async function configRoute(path: string, req: IncomingMessage, opts: StudioConfigOptions, body: () => Promise<unknown>) {
   const { root, base, store, signal } = opts;
   const ojAccounts = opts.ojAccounts ?? new OjAccounts();
@@ -1012,6 +1315,17 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
         }
       }
     }
+  }
+
+  // Read-only Legacy Agent Migration Preview (never mutates disk, never reads or echoes secrets)
+  if (method === 'GET' && path === '/api/agents/migrate-preview') {
+    const qPath = url.searchParams.get('path');
+    const qId = url.searchParams.get('id');
+    const relPath = qPath ?? (qId ? await resolveAgentPathById(base, root, qId) : null);
+    if (!relPath) throw new FieldError(['path'], 'Query parameter path or id is required');
+    return {
+      data: await buildLegacyAgentMigrationPreview(base, root, relPath, qPath ? 'path' : 'id', store),
+    };
   }
 
   // Agent item read / update / delete (supports path or logical id)
@@ -1390,8 +1704,22 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
     }
   }
 
-  // Contest materials upload / delete / orphan cleanup
+  // Contest materials upload / orphan scan / delete / orphan cleanup
   if (path === '/api/contests/materials') {
+    if (method === 'GET') {
+      const qOrphans = url.searchParams.get('orphans');
+      if (qOrphans !== '1' && qOrphans !== 'true') {
+        throw new FieldError(['orphans'], 'Query parameter orphans=1 is required to scan unreferenced materials', 400);
+      }
+      const { orphans, total_bytes } = await scanOrphanMaterials(root, base, 'orphans');
+      return {
+        data: orphanMaterialsResponseSchema.parse({
+          orphans: orphans.map(({ fullPath: _fullPath, ...item }) => item),
+          count: orphans.length,
+          total_bytes,
+        }),
+      };
+    }
     if (method === 'POST') return { status: 201, data: await uploadMaterial(root, req) };
     if (method === 'DELETE') {
       let rawInput: unknown;

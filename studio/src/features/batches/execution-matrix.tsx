@@ -33,6 +33,7 @@ export interface ExecutionMatrixProps {
   coverageStatus: 'loading' | 'ready' | 'error';
   repeats: number;
   isLoading: boolean;
+  isRecalculating?: boolean;
   onToggleCell: (agentPath: string, contestPath: string) => void;
   onSetCellValue: (agentPath: string, contestPath: string, selected: boolean) => void;
   onToggleRow: (agentPath: string) => void;
@@ -140,6 +141,7 @@ export function ExecutionMatrix({
   coverageStatus,
   repeats,
   isLoading,
+  isRecalculating = false,
   onToggleCell,
   onSetCellValue,
   onToggleRow,
@@ -356,8 +358,9 @@ export function ExecutionMatrix({
   const activeSelected = activeKey ? selectedCells.has(activeKey) : false;
   const activeIncompatible = activeCompat?.compatible === false;
 
+  const busy = isLoading || isRecalculating;
   const coverageReady = coverageStatus === 'ready';
-  const uncoveredDisabled = !coverageReady || isLoading || compatibleKeys.length === 0 || uncoveredCompatibleKeys.length === 0;
+  const uncoveredDisabled = !coverageReady || busy || compatibleKeys.length === 0 || uncoveredCompatibleKeys.length === 0;
 
   return (
     <div className="flex flex-col">
@@ -366,7 +369,7 @@ export function ExecutionMatrix({
         <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="矩阵快捷选择">
           <button
             type="button"
-            disabled={isLoading || compatibleKeys.length === 0 || allCompatibleSelected}
+            disabled={busy || compatibleKeys.length === 0 || allCompatibleSelected}
             onClick={() => onSelectAllCompatible(compatibleKeys)}
             className="inline-flex h-7 items-center gap-1.5 rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/30 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
           >
@@ -394,7 +397,7 @@ export function ExecutionMatrix({
           </button>
           <button
             type="button"
-            disabled={isLoading || compatibleKeys.length === 0}
+            disabled={busy || compatibleKeys.length === 0}
             onClick={() => onInvertCompatible(compatibleKeys)}
             className="inline-flex h-7 items-center gap-1.5 rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/30 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
           >
@@ -402,7 +405,7 @@ export function ExecutionMatrix({
           </button>
           <button
             type="button"
-            disabled={isLoading || selectedCells.size === 0}
+            disabled={busy || selectedCells.size === 0}
             onClick={onClearAll}
             className="inline-flex h-7 items-center gap-1.5 rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
           >
@@ -481,12 +484,20 @@ export function ExecutionMatrix({
                   )}
                 </div>
                 <div className="mt-1 flex items-baseline justify-between gap-2">
-                  <span className="font-mono text-xs font-semibold tabular-nums text-foreground">
-                    已选 {selectedCompatibleCount} / {compatibleKeys.length} 兼容
-                  </span>
-                  <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                    {overallRatio}%
-                  </span>
+                  {isRecalculating ? (
+                    <span className="font-mono text-xs font-medium text-muted-foreground">
+                      兼容性重算中…
+                    </span>
+                  ) : (
+                    <>
+                      <span className="font-mono text-xs font-semibold tabular-nums text-foreground">
+                        已选 {selectedCompatibleCount} / {compatibleKeys.length} 兼容
+                      </span>
+                      <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {overallRatio}%
+                      </span>
+                    </>
+                  )}
                 </div>
                 <div className="mt-1.5 h-[2px] w-full overflow-hidden bg-border/65">
                   <div

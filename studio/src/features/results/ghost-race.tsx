@@ -81,7 +81,7 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
   const activeRunId = hoveredRunId ?? pinnedRunId;
 
-  const duration = race.timeline_end_ms;
+  const duration = Number.isFinite(race.timeline_end_ms) && race.timeline_end_ms > 0 ? race.timeline_end_ms : 0;
   const samples = useMemo(() => race.samples ?? [], [race.samples]);
 
   useEffect(() => {
@@ -128,34 +128,55 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
     const height = 200;
     const padY = 8;
     const plotHeight = height - padY * 2;
+    const clampX = (ms: number) => {
+      if (duration <= 0 || !Number.isFinite(ms)) return 0;
+      return Math.min(width, Math.max(0, (ms / duration) * width));
+    };
+    const clampY = (score: number) => {
+      if (!Number.isFinite(score) || maxScore <= 0) return height - padY;
+      const ratio = Math.min(1, Math.max(0, score / maxScore));
+      return height - padY - ratio * plotHeight;
+    };
     return race.participants.map((participant, participantIndex) => {
       const series = getSeriesStyle(participantIndex);
       const points = samples.map(sample => {
         const standing = sample.standings.find(row => row.run_id === participant.run_id);
-        const x = duration ? sample.at_elapsed_ms / duration * width : 0;
-        const y = height - padY - (standing?.score ?? 0) / maxScore * plotHeight;
+        const x = clampX(sample.at_elapsed_ms);
+        const y = clampY(standing?.score ?? 0);
         return `${x.toFixed(2)},${y.toFixed(2)}`;
       }).join(' ');
       const currentStanding = snapshot?.standings.find(row => row.run_id === participant.run_id);
-      const currentY = height - padY - (currentStanding?.score ?? 0) / maxScore * plotHeight;
+      const currentY = clampY(currentStanding?.score ?? 0);
       return { participant, participantIndex, series, points, currentY, currentScore: currentStanding?.score ?? 0 };
     });
   }, [race.participants, samples, duration, maxScore, snapshot]);
 
+  // Paint hovered or pinned/active Agent curve LAST so SVG z-order always places it cleanly on top.
+  const orderedChart = useMemo(() => {
+    if (!activeRunId) return chart;
+    const inactive = chart.filter(item => item.participant.run_id !== activeRunId);
+    const active = chart.filter(item => item.participant.run_id === activeRunId);
+    return [...inactive, ...active];
+  }, [chart, activeRunId]);
+
   const chartMilestones = useMemo(() => {
-    if (!duration) return [];
+    if (duration <= 0) return [];
     return race.milestones
       .filter(item => item.verdict === 'AC' || (typeof item.score === 'number' && item.score > 0))
       .map(item => ({
         ...item,
-        x: Math.min(1000, Math.max(0, (item.elapsed_ms / duration) * 1000)),
+        x: Number.isFinite(item.elapsed_ms) ? Math.min(1000, Math.max(0, (item.elapsed_ms / duration) * 1000)) : 0,
         series: seriesByRunId.get(item.run_id) ?? GHOST_RACE_SERIES[0]!,
       }));
   }, [race.milestones, duration, seriesByRunId]);
 
   const yTicks = [maxScore, Number((maxScore / 2).toFixed(1)), 0];
   const xTicks = [0, 0.25, 0.5, 0.75, 1].map(ratio => Math.round(duration * ratio));
-  const cursorX = duration ? (displayTime / duration) * 1000 : 0;
+  const safeDisplayTime = Number.isFinite(displayTime) && displayTime >= 0 ? displayTime : 0;
+  const cursorX = duration > 0 ? Math.min(1000, Math.max(0, (safeDisplayTime / duration) * 1000)) : 0;
+  const singleSliderMax = duration;
+  const singleSliderStep = singleSliderMax > 0 ? Math.min(1000, singleSliderMax) : 1;
+  const singleSliderValue = singleSliderMax > 0 ? Math.min(singleSliderMax, safeDisplayTime) : 0;
 
   return (
     <div className="space-y-5">
@@ -192,26 +213,27 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
           {samples.length > 1 ? (
             <input
               aria-label="竞速时间轴"
-              aria-valuetext={formatDuration(displayTime)}
+              aria-valuetext={formatDuration(safeDisplayTime)}
               type="range"
               min={0}
               max={samples.length - 1}
               step={1}
-              value={snapshotIndex}
+              value={Math.min(samples.length - 1, Math.max(0, snapshotIndex))}
               onChange={event => dispatch({ type: 'SEEK', cursor: samples[Number(event.target.value)]?.at_elapsed_ms ?? 0 })}
               className="h-2 w-full cursor-pointer accent-[var(--primary)]"
             />
           ) : (
             <input
               aria-label="竞速时间轴"
-              aria-valuetext={formatDuration(displayTime)}
+              aria-valuetext={formatDuration(safeDisplayTime)}
               type="range"
               min={0}
-              max={Math.max(1, duration)}
-              step={1000}
-              value={Math.min(displayTime, duration)}
+              max={singleSliderMax}
+              step={singleSliderStep}
+              value={singleSliderValue}
+              disabled={singleSliderMax === 0}
               onChange={event => dispatch({ type: 'SEEK', cursor: Number(event.target.value) })}
-              className="h-2 w-full cursor-pointer accent-[var(--primary)]"
+              className="h-2 w-full cursor-pointer accent-[var(--primary)] disabled:cursor-not-allowed disabled:opacity-45"
             />
           )}
         </div>
@@ -302,11 +324,11 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
                         />
                       );
                     })}
-                    {chart.map(({ participant, series, points }) => {
+                    {orderedChart.map(({ participant, series, points }) => {
                       const isActive = activeRunId === participant.run_id;
                       const isDimmed = activeRunId !== null && !isActive;
                       return (
-                        <g key={participant.run_id}>
+                        <g key={participant.run_id} data-curve-group={participant.agent_id}>
                           <polyline
                             data-testid={`ghost-curve-${participant.agent_id}`}
                             data-series-index={series.index}
@@ -341,7 +363,7 @@ export function GhostRace({ race }: { race: GhostRaceContract }) {
                     <line x1={cursorX} x2={cursorX} y1="8" y2="192" stroke="var(--foreground)" strokeOpacity=".45" strokeWidth="1.25" vectorEffect="non-scaling-stroke" />
                   </svg>
                   <div className="pointer-events-none absolute inset-0 overflow-visible" aria-hidden="true">
-                    {chart.map(({ participant, series, currentY }) => {
+                    {orderedChart.map(({ participant, series, currentY }) => {
                       const isActive = activeRunId === participant.run_id;
                       const isDimmed = activeRunId !== null && !isActive;
                       return (

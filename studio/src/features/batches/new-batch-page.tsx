@@ -289,6 +289,10 @@ function AgentRow({
 function AgentList({
   items,
   totalCount,
+  isLoading,
+  isError,
+  errorMessage,
+  onRetry,
   selected,
   viewMode,
   collapsedGroups,
@@ -299,6 +303,10 @@ function AgentList({
 }: {
   items: CatalogAgent[];
   totalCount: number;
+  isLoading: boolean;
+  isError: boolean;
+  errorMessage?: string;
+  onRetry: () => void;
   selected: Set<string>;
   viewMode: CatalogViewMode;
   collapsedGroups: Set<string>;
@@ -310,6 +318,49 @@ function AgentList({
   const reducedMotion = useReducedMotion();
   const groups = useMemo(() => groupAgentsByModelFamily(items), [items]);
 
+  if (isLoading) {
+    return (
+      <div
+        data-testid="batch-agents-loading"
+        aria-busy="true"
+        aria-label="正在加载 Agent 目录"
+        className="divide-y divide-border-subtle"
+      >
+        {[0, 1, 2, 3].map(idx => (
+          <div key={idx} className="flex items-start gap-3 px-4 py-3.5">
+            <div className="skeleton mt-0.5 size-4 shrink-0 rounded-[2px] bg-muted/60" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="skeleton h-3.5 w-36 rounded-[2px] bg-muted/60" />
+                <div className="skeleton h-3 w-14 rounded-[2px] bg-muted/45" />
+              </div>
+              <div className="skeleton h-2.5 w-48 rounded-[2px] bg-muted/45" />
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (isError) {
+    return (
+      <div
+        data-testid="batch-agents-error"
+        role="alert"
+        className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center"
+      >
+        <div className="mb-3 flex size-9 items-center justify-center rounded-[3px] border border-danger/30 bg-danger/5 text-danger">
+          <AlertTriangle className="size-4" />
+        </div>
+        <div className="text-sm font-medium text-foreground">无法加载 Agent 目录</div>
+        <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">
+          {errorMessage || '读取工作区 Agent 配置失败，请稍后重试。'}
+        </p>
+        <Button type="button" variant="secondary" size="sm" className="mt-4" onClick={onRetry}>
+          <RefreshCw className="size-3.5" />重试
+        </Button>
+      </div>
+    );
+  }
   if (totalCount === 0) {
     return (
       <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
@@ -499,6 +550,10 @@ function ContestRow({
 function ContestList({
   items,
   totalCount,
+  isLoading,
+  isError,
+  errorMessage,
+  onRetry,
   selected,
   viewMode,
   collapsedGroups,
@@ -509,6 +564,10 @@ function ContestList({
 }: {
   items: CatalogContest[];
   totalCount: number;
+  isLoading: boolean;
+  isError: boolean;
+  errorMessage?: string;
+  onRetry: () => void;
   selected: Set<string>;
   viewMode: CatalogViewMode;
   collapsedGroups: Set<string>;
@@ -520,6 +579,49 @@ function ContestList({
   const reducedMotion = useReducedMotion();
   const groups = useMemo(() => groupContestsByPlatform(items), [items]);
 
+  if (isLoading) {
+    return (
+      <div
+        data-testid="batch-contests-loading"
+        aria-busy="true"
+        aria-label="正在加载 Contest 目录"
+        className="divide-y divide-border-subtle"
+      >
+        {[0, 1, 2, 3].map(idx => (
+          <div key={idx} className="flex items-start gap-3 px-4 py-3.5">
+            <div className="skeleton mt-0.5 size-4 shrink-0 rounded-[2px] bg-muted/60" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="skeleton h-3.5 w-40 rounded-[2px] bg-muted/60" />
+                <div className="skeleton h-4 w-8 rounded-[2px] bg-muted/45" />
+              </div>
+              <div className="skeleton h-2.5 w-44 rounded-[2px] bg-muted/45" />
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (isError) {
+    return (
+      <div
+        data-testid="batch-contests-error"
+        role="alert"
+        className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center"
+      >
+        <div className="mb-3 flex size-9 items-center justify-center rounded-[3px] border border-danger/30 bg-danger/5 text-danger">
+          <AlertTriangle className="size-4" />
+        </div>
+        <div className="text-sm font-medium text-foreground">无法加载 Contest 目录</div>
+        <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">
+          {errorMessage || '读取工作区 Contest 配置失败，请稍后重试。'}
+        </p>
+        <Button type="button" variant="secondary" size="sm" className="mt-4" onClick={onRetry}>
+          <RefreshCw className="size-3.5" />重试
+        </Button>
+      </div>
+    );
+  }
   if (totalCount === 0) {
     return (
       <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center">
@@ -1244,6 +1346,7 @@ export function NewBatchPage() {
     if (planValid) dispatch({ type: 'SET_STAGE', stage: 'review' });
     else preview.mutate(composer.selectionGen);
   };
+  const matrixRecalculating = matrix.isFetching && Boolean(matrix.data);
   const ready =
     selectedCells.size > 0 &&
     !matrix.isPlaceholderData &&
@@ -1325,7 +1428,13 @@ export function NewBatchPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold">Agent 目录</h2>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">{filteredAgents.length} 个结果 · {selectedAgents.size} 已选</p>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {agentsQuery.isLoading
+                      ? '正在加载目录…'
+                      : agentsQuery.isError
+                        ? '目录加载失败'
+                        : `${filteredAgents.length} 个结果 · ${selectedAgents.size} 已选`}
+                  </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <CompactViewToggle ariaLabel="Agent 视图模式" value={agentViewMode} onChange={setAgentViewOverride} />
@@ -1342,7 +1451,9 @@ export function NewBatchPage() {
                     </Button>
                   )}
                   <Button variant="ghost" size="sm" className={cn('h-7 px-2 text-xs', agentsOnlySelected && 'bg-muted text-primary')} onClick={() => setAgentsOnlySelected(value => !value)}>已选 {selectedAgents.size}</Button>
-                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Agent 目录" onClick={() => void agentsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
+                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Agent 目录" onClick={() => void agentsQuery.refetch()}>
+                    <RefreshCw className={cn('size-3.5', agentsQuery.isFetching && 'animate-spin')} />
+                  </Button>
                 </div>
               </div>
               <div className="mt-3 flex gap-2">
@@ -1388,6 +1499,10 @@ export function NewBatchPage() {
               <AgentList
                 items={filteredAgents}
                 totalCount={agents.length}
+                isLoading={agentsQuery.isLoading}
+                isError={agentsQuery.isError}
+                errorMessage={agentsQuery.error instanceof Error ? agentsQuery.error.message : undefined}
+                onRetry={() => void agentsQuery.refetch()}
                 selected={selectedAgents}
                 viewMode={agentViewMode}
                 collapsedGroups={collapsedAgentGroups}
@@ -1409,7 +1524,13 @@ export function NewBatchPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold">Contest 目录</h2>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">{filteredContests.length} 个结果 · {selectedContests.size} 已选</p>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    {contestsQuery.isLoading
+                      ? '正在加载目录…'
+                      : contestsQuery.isError
+                        ? '目录加载失败'
+                        : `${filteredContests.length} 个结果 · ${selectedContests.size} 已选`}
+                  </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <CompactViewToggle ariaLabel="Contest 视图模式" value={contestViewMode} onChange={setContestViewOverride} />
@@ -1426,7 +1547,9 @@ export function NewBatchPage() {
                     </Button>
                   )}
                   <Button variant="ghost" size="sm" className={cn('h-7 px-2 text-xs', contestsOnlySelected && 'bg-muted text-primary')} onClick={() => setContestsOnlySelected(value => !value)}>已选 {selectedContests.size}</Button>
-                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Contest 目录" onClick={() => void contestsQuery.refetch()}><RefreshCw className="size-3.5" /></Button>
+                  <Button variant="ghost" size="icon" className="size-7" aria-label="刷新 Contest 目录" onClick={() => void contestsQuery.refetch()}>
+                    <RefreshCw className={cn('size-3.5', contestsQuery.isFetching && 'animate-spin')} />
+                  </Button>
                 </div>
               </div>
               <div className="mt-3 flex gap-2">
@@ -1457,6 +1580,10 @@ export function NewBatchPage() {
               <ContestList
                 items={filteredContests}
                 totalCount={contests.length}
+                isLoading={contestsQuery.isLoading}
+                isError={contestsQuery.isError}
+                errorMessage={contestsQuery.error instanceof Error ? contestsQuery.error.message : undefined}
+                onRetry={() => void contestsQuery.refetch()}
                 selected={selectedContests}
                 viewMode={contestViewMode}
                 collapsedGroups={collapsedContestGroups}
@@ -1484,7 +1611,19 @@ export function NewBatchPage() {
           <div className="flex flex-col gap-3 border-b px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <div className="text-[11px] font-medium text-primary">执行矩阵</div>
-              <h2 className="mt-0.5 text-sm font-semibold">{selectedAgents.size} 个 Agent × {selectedContests.size} 场 Contest</h2>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold">{selectedAgents.size} 个 Agent × {selectedContests.size} 场 Contest</h2>
+                {matrixRecalculating && (
+                  <span
+                    role="status"
+                    data-testid="matrix-recalculating-pill"
+                    className="inline-flex h-5 items-center gap-1.5 rounded-[2px] border border-border-subtle bg-surface-subtle px-2 text-[11px] text-muted-foreground"
+                  >
+                    <RefreshCw className="size-3 animate-spin" aria-hidden="true" />
+                    <span>矩阵重算中…</span>
+                  </span>
+                )}
+              </div>
               <p className="mt-1 text-[11px] text-muted-foreground">点按或按住拖动涂抹，点击行/列标题整批切换，支持方向键与空格导航。</p>
             </div>
             <div className="flex flex-wrap items-end gap-3">
@@ -1520,6 +1659,7 @@ export function NewBatchPage() {
                 coverageStatus={coverageStatus}
                 repeats={composer.repeats}
                 isLoading={matrix.isLoading && !matrix.data}
+                isRecalculating={matrixRecalculating}
                 onToggleCell={(agent, contest) => dispatch({ type: 'TOGGLE_CELL', agent, contest })}
                 onSetCellValue={(agent, contest, selected) => dispatch({ type: 'SET_CELL_VALUE', agent, contest, selected })}
                 onToggleRow={toggleRow}
@@ -1781,7 +1921,18 @@ export function NewBatchPage() {
           <div className="flex items-center gap-5 text-xs">
             <div>
               <div className="text-[11px] text-muted-foreground">{composer.stage === 'catalog' ? '已选配置' : composer.stage === 'matrix' ? '已选组合' : '准备启动'}</div>
-              <div className="mt-1 font-medium">{composer.stage === 'catalog' ? `${selectedAgents.size} Agents · ${selectedContests.size} Contests` : composer.repeats > 1 ? `${selectedCells.size} Cells · ${totalJobs} 个任务` : `${selectedCells.size} 个任务`}</div>
+              <div className="mt-1 flex items-center gap-2 font-medium">
+                <span className={cn(composer.stage === 'matrix' && matrixRecalculating && 'opacity-55')}>
+                  {composer.stage === 'catalog'
+                    ? `${selectedAgents.size} Agents · ${selectedContests.size} Contests`
+                    : composer.repeats > 1
+                      ? `${selectedCells.size} Cells · ${totalJobs} 个任务`
+                      : `${selectedCells.size} 个任务`}
+                </span>
+                {composer.stage === 'matrix' && matrixRecalculating && (
+                  <span className="text-[11px] font-normal text-muted-foreground">重算中…</span>
+                )}
+              </div>
             </div>
             {composer.stage === 'review' && <span className="text-muted-foreground">{composer.concurrency > 1 ? `${composer.concurrency} 路并行` : '串行队列'}</span>}
           </div>

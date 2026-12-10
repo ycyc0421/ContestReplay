@@ -786,3 +786,139 @@ test('preserves Agents-tab Wave 4 filters and guards unsaved edits across Contes
 
   expect(errors).toEqual([]);
 });
+
+test('scans and cleans orphan materials in 1 click and previews + hands off legacy Agent into v1 create draft', async ({ page }) => {
+  await mockShell(page);
+  const legacyAgent = {
+    id: 'demo-legacy',
+    path: 'examples/demo/legacy.toml',
+    model: 'gpt-5.3-codex',
+    harness: 'codex',
+    provider_mode: 'legacy_env',
+    provider_available: false,
+    credential_ready: true,
+    valid: true,
+    issues: [],
+  };
+  let orphans = [
+    {
+      path: 'managed/old-round/entrypoint/statement-1234.pdf',
+      contest_id: 'old-round',
+      kind: 'entrypoint',
+      name: 'statement-1234.pdf',
+      size_bytes: 153_600,
+      updated_at: '2026-06-01T08:00:00.000Z',
+    },
+  ];
+  let createdV1Payload: any = null;
+
+  await page.route('**/api/catalog/agents', route => route.fulfill({ json: { agents: [baseAgent, legacyAgent] } }));
+  await page.route('**/api/catalog/contests', route => route.fulfill({ json: { contests: [baseContest] } }));
+  await page.route('**/api/batches', route => route.fulfill({ json: { batches: [], busy: false, error: null } }));
+  await page.route('**/api/contests/materials*', route => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      const totalBytes = orphans.reduce((sum, item) => sum + item.size_bytes, 0);
+      return route.fulfill({ json: { orphans, count: orphans.length, total_bytes: totalBytes } });
+    }
+    if (method === 'DELETE') {
+      const deleted = orphans.map(o => o.path);
+      orphans = [];
+      return route.fulfill({ json: { deleted, count: deleted.length } });
+    }
+    return route.continue();
+  });
+  await page.route('**/api/agents/item?*', route => route.fulfill({
+    json: {
+      path: legacyAgent.path,
+      format: 'toml',
+      document: {
+        id: 'demo-legacy',
+        harness: 'codex',
+        api: 'responses',
+        model: 'gpt-5.3-codex',
+        reasoning_effort: 'high',
+        base_url: 'https://api.openai.com/v1',
+        api_key_env: 'OPENAI_API_KEY',
+      },
+      valid: true,
+      issues: [],
+      id: 'demo-legacy',
+      model: 'gpt-5.3-codex',
+      harness: 'codex',
+    },
+  }));
+  await page.route('**/api/agents/migrate-preview?*', route => route.fulfill({
+    json: {
+      source_path: legacyAgent.path,
+      source_format: 'toml',
+      legacy_fields: {
+        id: 'demo-legacy',
+        harness: 'codex',
+        model: 'gpt-5.3-codex',
+        api: 'responses',
+        base_url: 'https://api.openai.com/v1',
+        api_key_env: 'OPENAI_API_KEY',
+        reasoning_effort: 'high',
+        matched_provider: 'demo',
+      },
+      suggested_manifest: {
+        kind: 'contestreplay.dev/agent',
+        schema_version: 1,
+        id: 'demo-legacy',
+        vendor: 'openai',
+        model: 'gpt-5.3-codex',
+        speed_tier: 'standard',
+        provider: 'demo',
+        harness: {
+          kind: 'codex',
+          version: '0.170.0',
+          options: { reasoning_effort: 'high' },
+        },
+      },
+      suggested_toml: 'kind = "contestreplay.dev/agent"\nschema_version = 1\nid = "demo-legacy"\nprovider = "demo"\nmodel = "gpt-5.3-codex"\n',
+      suggested_path: 'agents/demo-legacy.toml',
+      warnings: ['旧版配置依赖环境变量 OPENAI_API_KEY；迁移后由本机 Provider 管理凭据，不会将密钥写入清单。'],
+      can_auto_migrate: true,
+    },
+  }));
+  await page.route('**/api/agents', route => {
+    if (route.request().method() === 'POST') {
+      createdV1Payload = route.request().postDataJSON();
+      return route.fulfill({ status: 201, json: { path: 'agents/demo-legacy.toml' } });
+    }
+    return route.continue();
+  });
+
+  const errors: string[] = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  // 1. Orphan materials scan modal lists seeded orphan file, cleans it in 1 click, and re-scans to empty
+  await page.goto('/configs?tab=contests');
+  await page.getByRole('button', { name: '孤儿材料检查' }).click();
+  const dialog = page.getByTestId('orphan-materials-dialog');
+  await expect(dialog.getByText('statement-1234.pdf')).toBeVisible();
+  await expect(dialog.getByText(/可释放 150\.0 KB/)).toBeVisible();
+
+  await dialog.getByRole('button', { name: /一键清理 1 个文件/ }).click();
+  await dialog.getByRole('button', { name: /确认清理/ }).click();
+  await expect(dialog.getByTestId('orphan-materials-empty')).toContainText('工作区无未引用孤儿材料');
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+  // 2. Legacy Agent opens read-only migration preview and hands off into a pre-filled v1 Agent create draft
+  await page.getByRole('tab', { name: /Agents/ }).click();
+  await page.getByRole('button', { name: '编辑 demo-legacy', exact: true }).click();
+  await page.getByTestId('legacy-migration-preview-toggle').click();
+  await expect(page.getByTestId('legacy-migration-toml')).toContainText('kind = "contestreplay.dev/agent"');
+
+  await page.getByTestId('adopt-migration-draft-btn').click();
+  await expect(page.getByTestId('agent-migration-draft-banner')).toContainText(legacyAgent.path);
+  await expect(page.getByLabel('Agent ID')).toHaveValue('demo-legacy');
+  await expect(page.getByLabel('模型标识')).toHaveValue('gpt-5.3-codex');
+  await page.getByRole('button', { name: '仅保存', exact: true }).click();
+
+  await expect.poll(() => createdV1Payload?.document?.id).toBe('demo-legacy');
+  expect(createdV1Payload.document.kind).toBe('contestreplay.dev/agent');
+  expect(createdV1Payload.document.provider).toBe('demo');
+  expect(errors).toEqual([]);
+});

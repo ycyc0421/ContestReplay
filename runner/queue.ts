@@ -19,6 +19,7 @@ const jobSchema = z.strictObject({
   status: z.enum(['queued', 'running', 'completed', 'void', 'cancelled', 'interrupted']),
   run_id: idSchema.optional(),
   reason: z.string().optional(),
+  finished_at: z.string().optional(),
 });
 const batchSchema = z.strictObject({
   schema_version: z.literal(1),
@@ -186,6 +187,7 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
         if (await exists(runStop(root, job.run_id!)) || await exists(batchStop(root, stale.id))) {
           job.status = 'cancelled'; job.reason = 'cancelled';
         } else { job.status = 'interrupted'; job.reason = 'executor_lost'; }
+        job.finished_at ??= new Date().toISOString();
         changed = true;
       }
       if (changed) await persist(root, stale);
@@ -219,10 +221,12 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       if (!await exists(batchStop(root, batchId))) return false;
       await persistLocked(() => {
         let changed = false;
+        const nowIso = new Date().toISOString();
         for (const job of batch.jobs) {
           if (job.status === 'queued') {
             job.status = 'cancelled';
             job.reason = 'batch_stopped';
+            job.finished_at = nowIso;
             changed = true;
           }
         }
@@ -379,9 +383,13 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
             }
           }
 
+          const finishedAt = nextStatus !== 'running'
+            ? new Date().toISOString()
+            : undefined;
           await persistLocked(() => {
             job.status = nextStatus;
             job.reason = nextReason;
+            if (finishedAt) job.finished_at = finishedAt;
           });
 
           if (monitorError) break;

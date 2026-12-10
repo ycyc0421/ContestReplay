@@ -90,6 +90,23 @@ export const updateProviderRequestSchema = z.strictObject({
   supports_ultrafast: z.boolean().optional(),
 });
 export const materialResponseSchema = z.strictObject({ path: z.string(), name: z.string(), size: z.number(), sha256: z.string(), kind: z.enum(['entrypoint', 'attachment']) });
+export const orphanMaterialItemSchema = z.strictObject({
+  path: z.string().min(1),
+  contest_id: z.string().min(1),
+  kind: z.enum(['entrypoint', 'attachment']),
+  name: z.string().min(1),
+  size_bytes: nonNegInt,
+  updated_at: z.iso.datetime(),
+});
+export const orphanMaterialsResponseSchema = z.strictObject({
+  orphans: z.array(orphanMaterialItemSchema),
+  count: nonNegInt,
+  total_bytes: nonNegInt,
+});
+export const deleteMaterialsResponseSchema = z.strictObject({
+  deleted: z.array(z.string()),
+  count: nonNegInt,
+});
 export const effectiveConfigSchema = z.looseObject({ content: z.string(), format: manifestFormatSchema, revision: z.string().optional() });
 
 export const speedTierResponseSchema = z.enum(['standard', 'fast', 'ultrafast']);
@@ -144,6 +161,7 @@ export const studioJobSchema = z.strictObject({
   status: runStatusSchema,
   run_id: z.uuid().optional(),
   reason: z.string().optional(),
+  finished_at: z.string().optional(),
   agent_id: z.string(),
   agent_name: z.string().optional(),
   agent_revision: z.string(),
@@ -842,6 +860,47 @@ export const agentVariantsResponseSchema = z.strictObject({
   dry_run: z.boolean(),
   variants: z.array(agentVariantItemSchema),
 });
+export const agentMigratePreviewLegacyFieldsSchema = z.strictObject({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  harness: z.string().optional(),
+  model: z.string().optional(),
+  api: z.string().optional(),
+  base_url: z.string().optional(),
+  api_key_env: z.string().optional(),
+  speed_tier: speedTierResponseSchema.optional(),
+  reasoning_effort: z.string().optional(),
+  service_tier: z.string().optional(),
+  temperature: z.number().optional(),
+  model_family_id: z.string().optional(),
+  config_path: z.string().optional(),
+  matched_provider: z.string().optional(),
+});
+export const agentMigratePreviewSuggestedManifestSchema = z.strictObject({
+  kind: z.literal('contestreplay.dev/agent'),
+  schema_version: z.literal(1),
+  id: z.string(),
+  name: z.string().optional(),
+  vendor: z.string().optional(),
+  model: z.string(),
+  speed_tier: speedTierResponseSchema.optional(),
+  provider: z.string().optional(),
+  harness: z.strictObject({
+    kind: z.enum(['codex', 'builtin-responses']),
+    version: z.string(),
+    options: z.record(z.string(), z.unknown()),
+  }),
+});
+export const agentMigratePreviewResponseSchema = z.strictObject({
+  source_path: z.string(),
+  source_format: manifestFormatSchema,
+  legacy_fields: agentMigratePreviewLegacyFieldsSchema,
+  suggested_manifest: agentMigratePreviewSuggestedManifestSchema,
+  suggested_toml: z.string(),
+  suggested_path: z.string(),
+  warnings: z.array(z.string()),
+  can_auto_migrate: z.boolean(),
+});
 export const contestItemResponseSchema = z.strictObject({
   path: z.string(),
   document: z.unknown(),
@@ -893,5 +952,9 @@ export type RankedOmittedRun = z.infer<typeof rankedOmittedRunSchema>;
 export type RankedResultsResponse = z.infer<typeof rankedResultsResponseSchema>;
 export type ContestPreviewResponse = z.infer<typeof contestPreviewResponseSchema>;
 export type AgentItemResponse = z.infer<typeof agentItemResponseSchema>;
+export type AgentMigratePreviewResponse = z.infer<typeof agentMigratePreviewResponseSchema>;
 export type ContestItemResponse = z.infer<typeof contestItemResponseSchema>;
 export type AgentVariantsResponse = z.infer<typeof agentVariantsResponseSchema>;
+export type OrphanMaterialItem = z.infer<typeof orphanMaterialItemSchema>;
+export type OrphanMaterialsResponse = z.infer<typeof orphanMaterialsResponseSchema>;
+export type DeleteMaterialsResponse = z.infer<typeof deleteMaterialsResponseSchema>;
