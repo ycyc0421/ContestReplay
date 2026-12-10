@@ -1077,7 +1077,9 @@ export class OjAccountPool {
         signal.addEventListener('abort', onAbort, { once: true });
       }
       this.waiters.push(waiter);
-      if (free || !this.dispatching) {
+      // Only trigger dispatch when an account was actually free at enqueue time;
+      // if all candidates are busy, a subsequent release() will schedule dispatch.
+      if (free) {
         this.scheduleDispatch();
       }
     });

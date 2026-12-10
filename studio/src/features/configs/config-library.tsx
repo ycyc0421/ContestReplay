@@ -1018,6 +1018,11 @@ export function ConfigLibrary({
                             {group.invalidCount} 无效
                           </Badge>
                         )}
+                        {group.unreadyCount > 0 && (
+                          <Badge className="border-warning/35 bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning tabular-nums">
+                            {group.unreadyCount} 未就绪
+                          </Badge>
+                        )}
                         {group.legacyCount > 0 && (
                           <Badge className="bg-surface px-1.5 py-0.5 text-[10px] tabular-nums">
                             {group.legacyCount} 旧版

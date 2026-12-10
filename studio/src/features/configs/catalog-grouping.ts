@@ -132,7 +132,7 @@ export function deriveAgentModelFamily(model: string): { key: string; label: str
     .replace(/-\d{4}-\d{2}-\d{2}$/, '')
     .replace(/-\d{8}$/, '')
     .replace(/-preview(?:-\d{2}-\d{2})?$/i, '')
-    .replace(/-exp(?:-\d{4})?$/i, '')
+    .replace(/-exp(?:-\d{2}-\d{2}|-\d{4})?$/i, '')
     .replace(/-latest$/i, '');
 
   const cleanLabel = stem.trim() || trimmed;

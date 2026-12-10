@@ -192,6 +192,8 @@ test('supports configuration and theme navigation', async ({ page }) => {
   await expect(page.getByLabel('Codeforces 赛事 ID')).toBeVisible();
   await expect(page.getByLabel('Contest ID')).toHaveValue('e2e-contest');
   await page.getByRole('button', { name: '返回配置库' }).click();
+  await expect(page.getByText('放弃未保存的修改？')).toBeVisible();
+  await page.getByRole('button', { name: '放弃并返回', exact: true }).click();
   await expect(page).toHaveURL(/\/configs(\?|$)/);
   await page.getByRole('button', { name: '新建 Agent', exact: true }).click();
   await expect(page.getByText('模型系列')).toHaveCount(0);

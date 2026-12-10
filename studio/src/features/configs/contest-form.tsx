@@ -263,7 +263,10 @@ function MaterialUpload({ contestId, onUploaded }: { contestId: string; onUpload
         type="file"
         accept="application/pdf,.pdf"
         className="hidden"
-        onChange={event => choose(event.target.files?.[0])}
+        onChange={event => {
+          choose(event.target.files?.[0]);
+          event.target.value = '';
+        }}
       />
       {upload.isPending ? (
         <>
@@ -620,6 +623,7 @@ function ContestManifestForm({
   onCancel,
   onSaved,
   onSummaryChange,
+  onDirtyChange,
 }: {
   capabilities: StudioCapabilities;
   initial?: ContestItemResponse;
@@ -629,6 +633,7 @@ function ContestManifestForm({
   onCancel?: () => void;
   onSaved?: (intent?: 'save' | 'batch') => Promise<void> | void;
   onSummaryChange?: (summary: ContestSummary) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
@@ -723,7 +728,7 @@ function ContestManifestForm({
     getValues,
     setError,
     clearErrors,
-    formState: { errors, isSubmitting },
+    formState: { errors, isSubmitting, isDirty: formIsDirty },
   } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -942,11 +947,44 @@ function ContestManifestForm({
     },
   });
 
+  const initialProblemsSnapshotRef = useRef(() => JSON.stringify(initialProblemDrafts));
+  const initialProblemsJson = useMemo(() => initialProblemsSnapshotRef.current(), []);
+  const initialAttachmentsJson = useMemo(
+    () => JSON.stringify(Array.isArray(source?.materials?.attachments) ? source.materials.attachments : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const initialUploadedPath = useMemo(() => sourceEntrypoint?.path, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const hasUnsavedChanges = useMemo(
+    () =>
+      !saved &&
+      (formIsDirty ||
+        JSON.stringify(wizard.problems) !== initialProblemsJson ||
+        JSON.stringify(attachments) !== initialAttachmentsJson ||
+        Boolean(wizard.uploaded && wizard.uploaded.path !== initialUploadedPath)),
+    [saved, formIsDirty, wizard.problems, initialProblemsJson, attachments, initialAttachmentsJson, wizard.uploaded, initialUploadedPath],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedChanges);
+  }, [onDirtyChange, hasUnsavedChanges]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
   const jumpToField = (target: string) => {
-    if (target === 'languages' || target === 'problemMap') {
+    const needsAdvanced =
+      target === 'languages' ||
+      target === 'problemMap' ||
+      (target === 'baseUrl' && getValues('judge') !== 'hydro');
+    if (needsAdvanced) {
       setAdvancedJsonOpen(true);
     }
-    requestAnimationFrame(() => {
+    const focusTarget = () => {
       const root = formRef.current;
       if (!root) return;
       const el =
@@ -958,7 +996,19 @@ function ContestManifestForm({
       if (typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
       }
-      if (typeof el.focus === 'function') el.focus();
+      const focusable = el.matches('input:not([type="hidden"]):not([type="file"]), textarea, select, button, [tabindex]:not([tabindex="-1"])')
+        ? el
+        : el.querySelector<HTMLElement>(
+            'input:not([type="hidden"]):not([type="file"]), textarea, select, button, [role="combobox"], [role="button"][tabindex="0"], [tabindex]:not([tabindex="-1"])',
+          ) ?? el;
+      if (typeof focusable.focus === 'function') focusable.focus();
+    };
+    requestAnimationFrame(() => {
+      if (needsAdvanced) {
+        requestAnimationFrame(focusTarget);
+      } else {
+        focusTarget();
+      }
     });
   };
 
@@ -1270,6 +1320,7 @@ function ContestManifestForm({
               markField('pdf');
             } else if (joined.includes('base_url')) {
               setError('baseUrl', { message: issue.message });
+              if (getValues('judge') !== 'hydro') setAdvancedJsonOpen(true);
               markField('baseUrl');
             } else if (joined.includes('languages')) {
               setError('languages', { message: issue.message });
@@ -1581,7 +1632,7 @@ function ContestManifestForm({
                         setValue(
                           'timeLimitMs',
                           raw.trim() && Number.isFinite(parsed) ? Math.round(parsed * 60000) : 0,
-                          { shouldValidate: true },
+                          { shouldValidate: true, shouldDirty: true },
                         );
                       }}
                     />
@@ -1741,7 +1792,7 @@ function ContestManifestForm({
                         value={values.authMode}
                         onValueChange={mode => {
                           setAuthTouched(true);
-                          setValue('authMode', mode);
+                          setValue('authMode', mode, { shouldDirty: true });
                           clearErrors(['accountId', 'pool', 'handle']);
                         }}
                         items={[
@@ -1762,7 +1813,7 @@ function ContestManifestForm({
                                 value={values.accountId || 'none'}
                                 onValueChange={value => {
                                   setAuthTouched(true);
-                                  setValue('accountId', value === 'none' ? '' : value);
+                                  setValue('accountId', value === 'none' ? '' : value, { shouldDirty: true });
                                   clearErrors('accountId');
                                 }}
                               >
@@ -1820,7 +1871,7 @@ function ContestManifestForm({
                                   } else {
                                     mapping[language.id] = language.remote_id;
                                   }
-                                  setValue('languages', JSON.stringify(mapping));
+                                  setValue('languages', JSON.stringify(mapping), { shouldDirty: true });
                                   clearErrors('languages');
                                 }}
                                 className={
@@ -1949,10 +2000,10 @@ function ContestManifestForm({
                   <>
                     <div id="contest-field-pdf">
                       <MaterialUpload
-                        contestId={getValues('id')}
+                        contestId={values.id}
                         onUploaded={material => {
                           dispatch({ type: 'SET_UPLOADED', material });
-                          setValue('pdf', material.path, { shouldValidate: true });
+                          setValue('pdf', material.path, { shouldValidate: true, shouldDirty: true });
                           clearErrors('pdf');
                         }}
                       />
@@ -2157,6 +2208,7 @@ export function ContestForm({
   onCancel,
   onSaved,
   onSummaryChange,
+  onDirtyChange,
 }: {
   initial?: ContestItemResponse;
   cloneSource?: ContestItemResponse;
@@ -2165,6 +2217,7 @@ export function ContestForm({
   onCancel?: () => void;
   onSaved?: (intent?: 'save' | 'batch') => Promise<void> | void;
   onSummaryChange?: (summary: ContestSummary) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const capabilities = useCapabilities();
   if (capabilities.isLoading) {
@@ -2188,6 +2241,7 @@ export function ContestForm({
       onCancel={onCancel}
       onSaved={onSaved}
       onSummaryChange={onSummaryChange}
+      onDirtyChange={onDirtyChange}
     />
   );
 }

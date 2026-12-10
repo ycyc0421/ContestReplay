@@ -56,6 +56,14 @@ describe('catalog-grouping', () => {
         key: 'gemini-2.5-pro',
         label: 'gemini-2.5-pro',
       });
+      expect(deriveAgentModelFamily('google/gemini-2.5-pro-exp-03-25')).toEqual({
+        key: 'gemini-2.5-pro',
+        label: 'gemini-2.5-pro',
+      });
+      expect(deriveAgentModelFamily('gemini-2.5-pro-exp-0325')).toEqual({
+        key: 'gemini-2.5-pro',
+        label: 'gemini-2.5-pro',
+      });
       expect(deriveAgentModelFamily('accounts/fireworks/models/deepseek-r1-2025-05-28')).toEqual({
         key: 'deepseek-r1',
         label: 'deepseek-r1',

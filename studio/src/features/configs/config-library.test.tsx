@@ -308,4 +308,73 @@ describe('ConfigLibrary Wave 4 grouped catalog & multi-dimensional filtering', (
     expect(screen.getByRole('button', { name: 'Codeforces Round 2050 (Div. 2)' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'QOJ EC-Final 2025' })).not.toBeInTheDocument();
   });
+
+  it('preserves Agents-tab filters (speed, harness, status=attention, view, q) across 新建 Contest -> 返回配置库 and surfaces unready group badges', async () => {
+    const agentsWithUnready: CatalogAgent[] = [
+      ...scaleAgents,
+      {
+        id: 'codex-unready-fast',
+        name: 'GPT-5.3 Codex · Unready Fast',
+        path: 'agents/codex-unready-fast.toml',
+        model: 'gpt-5.3-codex',
+        vendor: 'openai',
+        harness: 'codex',
+        reasoning_effort: 'medium',
+        speed_tier: 'fast',
+        provider: 'openai-missing',
+        provider_mode: 'provider',
+        provider_available: false,
+        valid: true,
+        issues: [],
+      },
+    ];
+    vi.spyOn(studioApi, 'catalogAgents').mockResolvedValue({ agents: agentsWithUnready });
+
+    const { router } = renderConfigsRouter('/configs');
+
+    // Valid agent with unready provider surfaces a warning badge on the model-family group header
+    const groupedList = await screen.findByTestId('agents-grouped-list');
+    const codexGroup = within(groupedList).getByTestId('agent-group-gpt-5.3-codex');
+    expect(codexGroup).toHaveTextContent('1 未就绪');
+
+    // Apply multi-dimensional Agents filters + flat view + search query
+    const filterBar = screen.getByTestId('agent-filter-bar');
+    fireEvent.click(within(filterBar).getByRole('button', { name: /异常或旧版/ }));
+    fireEvent.click(within(filterBar).getByRole('button', { name: 'fast' }));
+    fireEvent.click(within(filterBar).getByRole('button', { name: 'codex' }));
+    fireEvent.click(screen.getByRole('button', { name: '平铺' }));
+    fireEvent.change(screen.getByLabelText('搜索已有配置'), { target: { value: 'Unready' } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'GPT-5.3 Codex · Unready Fast' })).toBeInTheDocument();
+    });
+
+    // Click 新建 Contest from the Agents tab, then click 返回配置库 without saving
+    fireEvent.click(screen.getByRole('button', { name: '新建 Contest' }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/configs/contests/new');
+      expect(router.state.location.search).toMatchObject({
+        returnTab: 'agents',
+        returnQ: 'Unready',
+        returnView: 'flat',
+        returnSpeed: 'fast',
+        returnHarness: 'codex',
+        returnStatus: 'attention',
+      });
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: '返回配置库' }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/configs');
+      expect(router.state.location.search).toMatchObject({
+        tab: 'agents',
+        q: 'Unready',
+        view: 'flat',
+        speed: 'fast',
+        harness: 'codex',
+        status: 'attention',
+      });
+    });
+    expect(screen.getByRole('button', { name: 'GPT-5.3 Codex · Unready Fast' })).toBeInTheDocument();
+  });
 });

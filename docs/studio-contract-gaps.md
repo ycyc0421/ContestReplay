@@ -4,11 +4,11 @@
 
 ## 当前实施状态
 
-当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、配置目录与 Scheme A 右侧抽屉编辑、稀疏 cells 矩阵与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、SSE 实时进度/增量日志/回放/Ghost Racing/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
+当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、按模型家族与判题平台分组折叠的配置目录与多维筛选（Agent 右侧抽屉编辑，Contest 独立全宽双栏工作台 `/configs/contests/{new,edit}` 与完整题面/附件管理）、稀疏 cells 矩阵（含覆盖率缺口补跑直达与 Step 2 原地增删浮层）与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、顶栏全局 `LiveRunCapsule` 实时状态胶囊与 SSE 实时进度/增量日志/回放/6 色 Ghost Racing/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
 
 仍待后续处理（详见 [`docs/roadmap.md`](roadmap.md)）：
 
-- Contest 附件上传、替换与孤儿材料清理的完整前端交互（后端材料删除/清理接口已就绪）。
+- 未引用孤儿材料的自动化清理前端交互（Contest 题面 PDF 与附件的上传/引用/移除已在全宽工作台就绪，后端材料删除与孤儿清理接口已就绪）。
 - 旧版 legacy Manifest 的显式一键迁移预览界面（当前以只读展示并引导新建新版 Manifest）。
 - 真实 OJ 账号与赛事的端到端写入验收（当前自动化测试使用模拟响应验证数据与安全契约，不发起真实提交）。
 - 公开静态榜单的默认展示口径与静态站发布。
