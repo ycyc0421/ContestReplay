@@ -1,0 +1,49 @@
+{
+  "is_fixture": true,
+  "label": "脱敏基线数据集（Baseline Fixture）",
+  "notice": "当前展示数据为脱敏基线样本（schema_version: 3），用于演示多赛制、多档位披露与本机自跑结果对比。正式发布时，使用 cr results export 导出的真实 results.json 直接替换 web/public/data/official-results.json 即可上线。",
+  "generated_at": "2026-04-01T00:00:00.000Z",
+  "contests": {
+    "icpc-asia-regional-2025": {
+      "subtitle": "5 小时整场 ICPC 区域赛 · 10 题（A–J）· 罚时制",
+      "duration_ms": 18000000,
+      "problem_ids": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J"
+      ],
+      "source_note": "完整含图 PDF 题面 + 受控无外网容器沙盒"
+    },
+    "cf-round-2050-div2": {
+      "subtitle": "2 小时 Codeforces Div. 2 · 6 题（A–F）· 动态衰减积分",
+      "duration_ms": 7200000,
+      "problem_ids": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F"
+      ],
+      "source_note": "逐题分值权重已知（points_known=true）"
+    },
+    "ioi-practice-2025": {
+      "subtitle": "5 小时 IOI 选拔练习赛 · 4 题（P1–P4）· 子任务部分分",
+      "duration_ms": 18000000,
+      "problem_ids": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "source_note": "每题 100 分，按各题历史最高子任务得分累计"
+    }
+  }
+}

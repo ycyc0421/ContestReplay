@@ -1,0 +1,230 @@
+import { describe, expect, it } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import {
+  deriveModelFamily,
+  MAX_IMPORT_BYTES,
+  parseResultsBundle,
+  parseResultsBundleText,
+} from './results-schema';
+
+const DIGEST_A = 'a'.repeat(64);
+const DIGEST_B = 'b'.repeat(64);
+const DIGEST_C = 'c'.repeat(64);
+const RUN_UUID_1 = '11111111-1111-4111-8111-111111111111';
+const RUN_UUID_2 = '22222222-2222-4222-8222-222222222222';
+const RUN_UUID_3 = '33333333-3333-4333-8333-333333333333';
+
+function collectSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      if (entry === 'test') continue;
+      out.push(...collectSourceFiles(full));
+    } else if (/\.(ts|tsx)$/.test(entry) && !/\.test\.(ts|tsx)$/.test(entry)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe('results-schema v1/v2/v3 parsing & normalization', () => {
+  it('parses schema_version 1, 2, and 3 bundles into unified NormalizedResult shape', () => {
+    const v1 = {
+      schema_version: 1,
+      results: [
+        {
+          run_id: RUN_UUID_1,
+          contest_id: 'demo-icpc',
+          data_version: 1,
+          contest_revision: DIGEST_A,
+          protocol_id: 'responses-pdf-mcp',
+          protocol_version: 1,
+          protocol_sha256: DIGEST_B,
+          agent_id: 'legacy-agent',
+          agent_revision: DIGEST_C,
+          harness: { kind: 'builtin-responses', version: '0.1.0' },
+          model: { requested: 'openai/gpt-4.1-2025-04-14', observed: ['gpt-4.1-2025-04-14'] },
+          score: 2,
+          max_score: 5,
+          submissions: [{ id: 's1', problem_id: 'A', elapsed_ms: 600_000, verdict: 'AC' }],
+        },
+      ],
+    };
+
+    const p1 = parseResultsBundle(v1, 'imported');
+    expect(p1.ok).toBe(true);
+    if (p1.ok) {
+      expect(p1.schema_version).toBe(1);
+      expect(p1.results[0]?.model.speed_tier).toBe('standard');
+      expect(p1.results[0]?.agent_name).toBe('legacy-agent');
+      expect(p1.results[0]?.modelFamily).toEqual({ key: 'gpt-4.1', label: 'gpt-4.1' });
+    }
+
+    const v2 = {
+      schema_version: 2,
+      results: [
+        {
+          run_id: RUN_UUID_2,
+          contest_id: 'demo-icpc',
+          contest_title: 'Demo ICPC',
+          data_version: 1,
+          contest_revision: DIGEST_A,
+          protocol_id: 'codex-pdf-pages-mcp',
+          protocol_version: 1,
+          protocol_sha256: DIGEST_B,
+          agent_id: 'codex-v2',
+          agent_revision: DIGEST_C,
+          harness: { kind: 'codex', version: '0.170.0' },
+          model: {
+            requested: 'anthropic/claude-sonnet-4-5-20250929',
+            observed: ['claude-sonnet-4-5-20250929'],
+            vendor: 'anthropic',
+            reasoning_effort: 'high',
+          },
+          score: 3,
+          max_score: 5,
+          submissions: [{ id: 's1', problem_id: 'A', elapsed_ms: 480_000, verdict: 'OK' }],
+        },
+      ],
+    };
+
+    const p2 = parseResultsBundle(v2, 'official');
+    expect(p2.ok).toBe(true);
+    if (p2.ok) {
+      expect(p2.results[0]?.model.vendor).toBe('anthropic');
+      expect(p2.results[0]?.model.speed_tier).toBe('standard');
+      expect(p2.results[0]?.modelFamily).toEqual({ key: 'claude-sonnet-4-5', label: 'claude-sonnet-4-5' });
+    }
+
+    const v3 = {
+      schema_version: 3,
+      results: [
+        {
+          run_id: RUN_UUID_3,
+          contest_id: 'demo-icpc',
+          contest_title: 'Demo ICPC',
+          data_version: 2,
+          contest_revision: DIGEST_A,
+          protocol_id: 'codex-pdf-pages-mcp',
+          protocol_version: 1,
+          protocol_sha256: DIGEST_B,
+          protocol_preset: 'icpc-5h',
+          scoring_mode: 'icpc',
+          agent_id: 'codex-v3-fast',
+          agent_name: 'GPT-5.3 Codex · High (Fast)',
+          agent_revision: DIGEST_C,
+          harness: { kind: 'codex', version: '0.170.0' },
+          model: {
+            requested: 'gpt-5.3-codex',
+            observed: ['gpt-5.3-codex-2026-02'],
+            vendor: 'openai',
+            reasoning_effort: 'high',
+            speed_tier: 'fast',
+            service_tier: 'fast',
+          },
+          score: 4,
+          max_score: 5,
+          total_problems: 5,
+          telemetry: { model_turns: 42, model_wait_ms: 120_000, wall_ms: 900_000 },
+          submissions: [{ id: 's1', problem_id: 'A', elapsed_ms: 300_000, verdict: 'AC', language: 'cpp20', score: 1, max_points: 1 }],
+        },
+      ],
+    };
+
+    const p3 = parseResultsBundle(v3, 'official');
+    expect(p3.ok).toBe(true);
+    if (p3.ok) {
+      expect(p3.results[0]?.agent_name).toBe('GPT-5.3 Codex · High (Fast)');
+      expect(p3.results[0]?.model.speed_tier).toBe('fast');
+      expect(p3.results[0]?.telemetry?.model_turns).toBe(42);
+    }
+  });
+
+  it('normalizes model family strings consistently with Studio conventions', () => {
+    expect(deriveModelFamily('gpt-5.3-codex')).toEqual({ key: 'gpt-5.3-codex', label: 'gpt-5.3-codex' });
+    expect(deriveModelFamily('openai/gpt-5.3-codex:fast')).toEqual({ key: 'gpt-5.3-codex', label: 'gpt-5.3-codex' });
+    expect(deriveModelFamily('anthropic/claude-sonnet-4-5-20250929')).toEqual({
+      key: 'claude-sonnet-4-5',
+      label: 'claude-sonnet-4-5',
+    });
+    expect(deriveModelFamily('google/gemini-2.5-pro-preview-06-05')).toEqual({
+      key: 'gemini-2.5-pro',
+      label: 'gemini-2.5-pro',
+    });
+  });
+
+  it('rejects oversized, malformed, unsupported schema versions, and extra private fields with Chinese errors', () => {
+    const oversized = parseResultsBundleText('{}', 'imported', MAX_IMPORT_BYTES + 1);
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) expect(oversized.error).toContain('16 MB');
+
+    const badJson = parseResultsBundleText('{not-json', 'imported');
+    expect(badJson.ok).toBe(false);
+    if (!badJson.ok) expect(badJson.error).toContain('JSON');
+
+    const wrongVersion = parseResultsBundle({ schema_version: 99, results: [] }, 'imported');
+    expect(wrongVersion.ok).toBe(false);
+    if (!wrongVersion.ok) expect(wrongVersion.error).toContain('schema_version');
+
+    const privateField = parseResultsBundle(
+      {
+        schema_version: 3,
+        api_key: 'sk-should-never-pass',
+        results: [],
+      },
+      'imported',
+    );
+    expect(privateField.ok).toBe(false);
+  });
+
+  it('validates bundled official-results.json and sample-import.json fixtures', () => {
+    const officialPath = resolve(import.meta.dirname, '../../public/data/official-results.json');
+    const samplePath = resolve(import.meta.dirname, '../../public/data/sample-import.json');
+
+    const official = parseResultsBundleText(readFileSync(officialPath, 'utf8'), 'official');
+    expect(official.ok).toBe(true);
+    if (official.ok) {
+      expect(official.schema_version).toBe(3);
+      expect(official.results.length).toBeGreaterThanOrEqual(20);
+      const contests = new Set(official.results.map(r => r.contest_id));
+      expect(contests).toEqual(new Set(['icpc-asia-regional-2025', 'cf-round-2050-div2', 'ioi-practice-2025']));
+    }
+
+    const sample = parseResultsBundleText(readFileSync(samplePath, 'utf8'), 'imported');
+    expect(sample.ok).toBe(true);
+    if (sample.ok) {
+      expect(sample.results.length).toBe(2);
+    }
+  });
+});
+
+describe('Zero-Runner / Zero-Secret Static Isolation Boundary', () => {
+  it('ensures ZERO non-test source files under web/src import runner, studio, node builtins, or secret modules', () => {
+    const srcDir = resolve(import.meta.dirname, '..');
+    const files = collectSourceFiles(srcDir);
+    expect(files.length).toBeGreaterThan(5);
+
+    const forbiddenPatterns = [
+      /from\s+['"][^'"]*runner\//,
+      /from\s+['"][^'"]*studio\//,
+      /from\s+['"]@studio-api['"]/,
+      /from\s+['"]node:/,
+      /['"][^'"]*(?:connections|oj-accounts|credential-redaction|\/push)['"]/,
+      /\bprocess\.env\b/,
+    ];
+
+    const violations: string[] = [];
+    for (const file of files) {
+      const content = readFileSync(file, 'utf8');
+      for (const pattern of forbiddenPatterns) {
+        if (pattern.test(content)) {
+          violations.push(`${file} matched forbidden pattern ${pattern}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+});
