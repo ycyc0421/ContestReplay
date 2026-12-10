@@ -23,6 +23,8 @@ export const queryKeys = {
   ranked: (scoring: string, groupBy: string) => ['ranked', scoring, groupBy] as const,
   race: (runIds: readonly string[], scoring: string) => ['race', runIds, scoring] as const,
   coverage: ['coverage'] as const,
+  orphanMaterials: ['orphan-materials'] as const,
+  agentMigratePreview: (path: string) => ['agent-migrate-preview', path] as const,
 };
 
 export function invalidateConfigGraph(client: QueryClient) {

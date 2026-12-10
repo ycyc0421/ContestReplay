@@ -492,22 +492,9 @@ export async function runBench(inputs: Inputs, opts: {
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
     try { await client?.close(); await mcp?.close(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'mcp_cleanup_failed'; }
-    if (isCodex) {
-      if (sandboxCleanupFailed) {
-        sessionResult = { status: 'failed', files: [] };
-        await rm(join(directory, 'session'), { recursive: true, force: true }).catch(() => {});
-      }
-      const tmp = `${runJsonPath}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tmp, credentialJson({
-          ...runMeta,
-          session_archive_status: sessionResult.status,
-          ...(sessionResult.files.length > 0 ? { session_files: sessionResult.files } : {}),
-        }, opts.key, 2) + '\n', { mode: 0o600, flag: 'wx' });
-        await rename(tmp, runJsonPath);
-      } catch {
-        await rm(tmp, { force: true }).catch(() => {});
-      }
+    if (isCodex && sandboxCleanupFailed) {
+      sessionResult = { status: 'failed', files: [] };
+      await rm(join(directory, 'session'), { recursive: true, force: true }).catch(() => {});
     }
     try { if (stage) await rm(stage, { recursive: true, force: true }); }
     catch { status = 'void'; if (reason !== 'sandbox_cleanup_failed') reason = 'staging_cleanup_failed'; }
@@ -530,6 +517,21 @@ export async function runBench(inputs: Inputs, opts: {
     ojLease?.release();
     for (const writer of writers) { writer.flush(); writer.stream.end(); }
     await Promise.allSettled(writers.map(writer => writer.closed));
+    const finishedAt = new Date().toISOString();
+    const tmpRunJson = `${runJsonPath}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmpRunJson, credentialJson({
+        ...runMeta,
+        finished_at: finishedAt,
+        ...(isCodex ? {
+          session_archive_status: sessionResult.status,
+          ...(sessionResult.files.length > 0 ? { session_files: sessionResult.files } : {}),
+        } : {}),
+      }, opts.key, 2) + '\n', { mode: 0o600, flag: 'wx' });
+      await rename(tmpRunJson, runJsonPath);
+    } catch {
+      await rm(tmpRunJson, { force: true }).catch(() => {});
+    }
     event({
       type: 'run_ended', status, reason,
       score: status === 'completed' ? contestMatch?.score() ?? contest?.score() ?? 0 : null,

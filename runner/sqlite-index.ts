@@ -549,6 +549,7 @@ const batchFileSchema = z.object({
       status: z.string().min(1),
       run_id: z.string().optional(),
       reason: z.string().optional(),
+      finished_at: z.string().optional(),
     }),
   ),
 });

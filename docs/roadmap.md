@@ -2,14 +2,15 @@
 
 本文记录 ContestReplay 在完成 CLI MVP、配置契约与本机 Studio 重写后的产品路线思考、已知问题诊断与待讨论的设计口径。已实现契约见 [Studio 配置契约](studio-contract-gaps.md)，当前用法见 [README](../README.md)。
 
-> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力与 Studio 体验升级（Wave 1–4）均已落地：
+> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力与 Studio 体验升级（Wave 1–5）均已落地：
 > - **核心评测与契约**：Agent 展示名与单一速度档位（`speed_tier`）、`agent_revision` 与 `protocol_sha256` 解耦、SSE 实时进度与完赛摘要、增量日志、时间轴回放、多口径排名、CF/Gym + QOJ + VJudge + Hydro、一体化题目表与 `judge.auth` 三选一认证、Contest 托管保存至 `contests/<id>/contest.json`、OJ 账号池（多格式 Cookie 导入与只读会话探测）、自动分组 Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。
 > - **Wave 1（全局实时态与视觉层级）**：48px 顶栏全局 `LiveRunCapsule` 实时状态胶囊、4 级 Charcoal Archive 表面层级，以及 6 色 WCAG AA 校准低饱和 Ghost Racing 数据序列色板与差异化线型/点标。
 > - **Wave 2（覆盖率闭环与矩阵原地调整）**：覆盖率缺口自动发现（未跑 / 需重跑 / 已完赛筛选）与一键稀疏补跑直达 Step 2 矩阵，以及 Step 2「+ 调整 Agent / + 调整 Contest」原地增删浮层。
 > - **Wave 3（Contest 全宽双栏工作台）**：Contest 新建/编辑/克隆升级为独立全宽双栏工作台（`/configs/contests/new`、`/configs/contests/edit`，含粘性头部、实时就绪状态带、完整题面与附件管理及旧版链接重定向），Agent 保留轻量右侧抽屉。
 > - **Wave 4（规模化分组折叠与多维筛选）**：配置库与新建批次 Step 1/Step 2 全面引入按模型家族与判题平台分组折叠、多维筛选标签（URL 持久保留）、三态分组复选框与原地浮层一键「全选本组」。
+> - **Wave 5（实时遥测硬化、工作台收口与孤儿材料治理）**：真实 `StudioJob.finished_at` 持久化与 `LiveRunCapsule` 30 分钟挂钟自动过期及错误 30s 退避降级、新建批次 Step 1 独立加载/重试与 Step 2 矩阵重算指示、Ghost Racing 焦点曲线 SVG 置顶与单样本/零时长安全夹紧、`GET /api/contests/materials?orphans=1` 孤儿材料扫描与一键清理弹窗，以及 `GET /api/agents/migrate-preview` 旧版 Agent 只读迁移预览与新建草稿流转。
 >
-> 剩余讨论主要涉及公开榜单默认展示口径、未引用孤儿材料的自动化清理、真实 OJ 账号验收与更大规模的样本积累。
+> 剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
 
 ---
 
@@ -140,9 +141,9 @@ ContestReplay 评测的是**完整限时比赛**而非无时限单题问答。Su
 除上述 CF 向导与实时进度外，Studio 配置体验仍需补齐以下高频工作流：
 
 - **已有配置的查看、编辑、克隆与删除（已落地）**：Agent 在右侧抽屉快速编辑、克隆并派生变体矩阵；Contest 在独立全宽双栏工作台（`/configs/contests/new`、`/configs/contests/edit`）中查看、编辑与 `?cloneFrom=` 克隆。
-- **Contest 托管保存与完整材料生命周期（主体已落地）**：Contest 默认托管保存到 `contests/<id>/contest.json`，全宽工作台已支持题面 PDF 与附件的添加、替换和删除；后续可补充未引用孤儿材料的自动清理机制。
+- **Contest 托管保存与完整材料生命周期（已落地）**：Contest 默认托管保存到 `contests/<id>/contest.json`，全宽工作台支持题面 PDF 与附件的添加、替换和删除，配置库 Contests 工具栏提供未引用孤儿材料扫描与一键清理弹窗（`GET /api/contests/materials?orphans=1` + `DELETE /api/contests/materials`）。
 - **表单级结构化错误映射（已落地）**：Agent 与 Contest 表单已将后端返回的 `issues[].path` 精确绑定到对应字段下方，Contest 全宽工作台额外提供实时就绪状态带与字段级错误跳转胶囊，Toast 仅作为请求级摘要反馈。
-- **常用预设与引导**：提供常见 Provider 模板（OpenAI、OpenRouter、本机兼容网关等）、OJ 语言预设，以及旧版 legacy Manifest 的显式一键迁移预览。
+- **常用预设与引导（主体已落地）**：已支持 OJ 语言预设与旧版 Agent Manifest 的只读迁移预览及一键预填新版草稿（`GET /api/agents/migrate-preview`）；后续可按需补充常见 Provider 快捷模板。
 - **规模化分组目录与多维筛选（已落地）**：配置库与新建批次支持按模型家族与判题平台折叠分组、「分组 / 平铺」切换、多维筛选标签（状态、速度档位、Harness、平台、计分）与三态分组复选框，覆盖率面板支持一键发现未跑/作废缺口并直达 Step 2 稀疏补跑，无效配置均内联说明原因并可一键跳转修复。
 
 ---

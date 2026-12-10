@@ -318,6 +318,7 @@ export type GhostRace = GhostRaceData & {
 const runMetaSchema = z.object({
   run_id: z.uuid(),
   created_at: z.string().optional(),
+  finished_at: z.string().optional(),
   contest_id: z.string().min(1),
   contest_title: z.string().optional(),
   data_version: count.default(1),
@@ -1685,6 +1686,23 @@ async function parseRunState(
       telemetry,
       sessionSummaries,
     };
+  } finally {
+    await runDir.close();
+  }
+}
+
+export async function readRunFinishedAt(root: string, runId: string): Promise<string | undefined> {
+  const validRunId = z.uuid().parse(runId);
+  const runDir = await openPinnedDir(join(root, validRunId));
+  try {
+    const raw = await readChildJson(runDir, 'run.json', 4 * 1024 * 1024);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    if (rec.run_id !== validRunId) return undefined;
+    if (typeof rec.finished_at === 'string' && rec.finished_at.trim() && Number.isFinite(Date.parse(rec.finished_at))) {
+      return rec.finished_at.trim();
+    }
+    return undefined;
   } finally {
     await runDir.close();
   }

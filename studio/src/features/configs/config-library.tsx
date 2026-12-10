@@ -9,6 +9,8 @@ import {
   ChevronsUpDown,
   Copy,
   FileCheck2,
+  FileCode2,
+  FolderX,
   Layers,
   List,
   MoreHorizontal,
@@ -55,6 +57,7 @@ import {
   type ContestReadinessFilter,
   type ContestScoringFilter,
 } from './catalog-grouping';
+import { OrphanMaterialsDialog } from './orphan-materials-dialog';
 
 interface ConfigLibraryProps {
   activeTab: 'agents' | 'contests';
@@ -79,6 +82,7 @@ interface ConfigLibraryProps {
   onResetContestFilters?: () => void;
   loadingPath?: string;
   onEditAgent: (path: string) => void;
+  onMigratePreviewAgent?: (path: string) => void;
   onEditContest: (path: string) => void;
   onDeletedAgent?: (path: string) => void;
   onDeletedContest?: (path: string) => void;
@@ -372,16 +376,19 @@ function VariantDialog({ agent, existingPaths, onClose }: { agent: CatalogAgent;
 
 function AgentMoreMenu({
   agent,
+  onMigratePreview,
   onVariants,
   onClone,
   onDelete,
 }: {
   agent: CatalogAgent;
+  onMigratePreview?: () => void;
   onVariants: () => void;
   onClone: () => void;
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const isLegacyEnv = agent.provider_mode === 'legacy_env';
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -390,6 +397,19 @@ function AgentMoreMenu({
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-60 p-1.5">
+        {isLegacyEnv && onMigratePreview && (
+          <button
+            type="button"
+            onClick={() => { setOpen(false); onMigratePreview(); }}
+            className="flex w-full items-start gap-2.5 rounded-[2px] px-2.5 py-2 text-left transition-colors hover:bg-muted"
+          >
+            <FileCode2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
+            <span className="min-w-0">
+              <span className="block text-xs font-medium text-foreground">迁移预览</span>
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">只读预览新版 v1 清单并新建草稿</span>
+            </span>
+          </button>
+        )}
         <button
           type="button"
           disabled={!agent.valid}
@@ -450,6 +470,7 @@ export function ConfigLibrary({
   onResetContestFilters,
   loadingPath,
   onEditAgent,
+  onMigratePreviewAgent,
   onEditContest,
   onDeletedAgent,
   onDeletedContest,
@@ -460,6 +481,7 @@ export function ConfigLibrary({
   const [cloning, setCloning] = useState<CatalogAgent>();
   const [variants, setVariants] = useState<CatalogAgent>();
   const [deleting, setDeleting] = useState<{ kind: 'agent' | 'contest'; path: string; label: string }>();
+  const [orphanDialogOpen, setOrphanDialogOpen] = useState(false);
 
   const [localViewMode, setLocalViewMode] = useState<CatalogViewMode | undefined>(undefined);
   const [localAgentSpeed, setLocalAgentSpeed] = useState<AgentSpeedFilter>('all');
@@ -724,6 +746,7 @@ export function ConfigLibrary({
           </Button>
           <AgentMoreMenu
             agent={agent}
+            onMigratePreview={onMigratePreviewAgent ? () => onMigratePreviewAgent(agent.path) : undefined}
             onVariants={() => setVariants(agent)}
             onClone={() => setCloning(agent)}
             onDelete={() => setDeleting({ kind: 'agent', path: agent.path, label: agent.name ?? agent.id })}
@@ -845,6 +868,19 @@ export function ConfigLibrary({
                   <span>全部折叠</span>
                 </>
               )}
+            </Button>
+          )}
+          {activeTab === 'contests' && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-9 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              aria-label="孤儿材料检查"
+              onClick={() => setOrphanDialogOpen(true)}
+            >
+              <FolderX className="size-3.5" />
+              <span>材料清理</span>
             </Button>
           )}
         </div>
@@ -1173,6 +1209,7 @@ export function ConfigLibrary({
       </AnimatedPanel>
     </Card>
 
+    <OrphanMaterialsDialog open={orphanDialogOpen} onOpenChange={setOrphanDialogOpen} />
     {cloning && <CloneAgentDialog key={cloning.path} agent={cloning} onClose={() => setCloning(undefined)} />}
     {variants && <VariantDialog key={variants.path} agent={variants} existingPaths={new Set((agents.data?.agents ?? []).map(item => item.path))} onClose={() => setVariants(undefined)} />}
     {deleting && (

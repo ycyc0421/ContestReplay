@@ -190,4 +190,83 @@ describe('NewBatchPage Wave 4 grouped selection & Step 2 grouped quick pickers',
       expect(screen.getByRole('heading', { name: '4 个 Agent × 2 场 Contest' })).toBeInTheDocument();
     });
   });
+
+  it('distinguishes independent loading skeletons and inline error+retry states in Step 1 Catalog', async () => {
+    let resolveContests!: (val: { contests: CatalogContest[] }) => void;
+    const contestsPending = new Promise<{ contests: CatalogContest[] }>(resolve => {
+      resolveContests = resolve;
+    });
+
+    const agentsSpy = vi.spyOn(studioApi, 'catalogAgents')
+      .mockRejectedValueOnce(new Error('Agent 目录读取超时'))
+      .mockResolvedValueOnce({ agents });
+    vi.spyOn(studioApi, 'catalogContests').mockReturnValueOnce(contestsPending);
+
+    renderNewBatch();
+
+    // Contests panel shows low-ink skeletons while loading (NOT falsely saying "尚未创建 Contest")
+    expect(await screen.findByTestId('batch-contests-loading')).toBeInTheDocument();
+    expect(screen.queryByText('尚未创建 Contest')).not.toBeInTheDocument();
+
+    // Agents panel independently shows inline error callout with retry button
+    const agentError = await screen.findByTestId('batch-agents-error');
+    expect(agentError).toHaveTextContent('无法加载 Agent 目录');
+    expect(agentError).toHaveTextContent('Agent 目录读取超时');
+    expect(screen.queryByText('尚未创建 Agent')).not.toBeInTheDocument();
+
+    // Clicking retry recovers Agents independently while Contests finishes loading
+    fireEvent.click(within(agentError).getByRole('button', { name: '重试' }));
+    expect(await screen.findByTestId('batch-agents-grouped-list')).toBeInTheDocument();
+    expect(agentsSpy).toHaveBeenCalledTimes(2);
+
+    resolveContests({ contests });
+    expect(await screen.findByTestId('batch-contests-grouped-list')).toBeInTheDocument();
+  });
+
+  it('renders a non-layout-shifting recalculation pill during Step 2 matrix placeholderData refetch', async () => {
+    let resolveSecondMatrix!: (val: { cells: Array<{ agent: string; contest: string; compatible: boolean }> }) => void;
+    let matrixCalls = 0;
+    vi.spyOn(studioApi, 'matrix').mockImplementation(async (agentPaths, contestPaths) => {
+      matrixCalls += 1;
+      if (matrixCalls === 2) {
+        return new Promise(resolve => {
+          resolveSecondMatrix = resolve;
+        });
+      }
+      return {
+        cells: agentPaths.flatMap(agent => contestPaths.map(contest => ({ agent, contest, compatible: true }))),
+      };
+    });
+
+    renderNewBatch();
+
+    const agentGrouped = await screen.findByTestId('batch-agents-grouped-list');
+    fireEvent.click(within(agentGrouped).getByRole('checkbox', { name: /GPT-5\.3 Codex · Low/ }));
+    const contestGrouped = screen.getByTestId('batch-contests-grouped-list');
+    fireEvent.click(within(contestGrouped).getByRole('checkbox', { name: /Codeforces Round 2050/ }));
+
+    fireEvent.click(screen.getByRole('button', { name: '调整矩阵' }));
+    await screen.findByRole('grid', { name: '批次执行矩阵' });
+    expect(screen.queryByTestId('matrix-recalculating-pill')).not.toBeInTheDocument();
+
+    // Trigger an in-place Agent addition that fires a slow /api/matrix refetch while placeholderData is displayed
+    fireEvent.click(screen.getByRole('button', { name: /调整 Agent/ }));
+    const pickerList = await screen.findByTestId('matrix-agent-picker-list');
+    fireEvent.click(within(pickerList).getByRole('checkbox', { name: /Claude Sonnet 4\.5 · Med/ }));
+
+    const pill = await screen.findByTestId('matrix-recalculating-pill');
+    expect(pill).toHaveTextContent('矩阵重算中…');
+    expect(screen.getByRole('button', { name: '核对执行计划' })).toBeDisabled();
+
+    resolveSecondMatrix({
+      cells: [
+        { agent: 'agents/codex-low.toml', contest: 'contests/cf-2050/contest.json', compatible: true },
+        { agent: 'agents/claude-med.toml', contest: 'contests/cf-2050/contest.json', compatible: true },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('matrix-recalculating-pill')).not.toBeInTheDocument();
+    });
+  });
 });

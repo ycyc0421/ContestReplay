@@ -187,4 +187,116 @@ describe('GhostRace', () => {
     expect(claudeLegend).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByTestId('ghost-curve-deepseek-r')).toHaveAttribute('data-dimmed', 'false');
   });
+
+  it('paints the hovered or pinned Agent curve <g> LAST in SVG so it is never occluded by later series', () => {
+    const ids = [
+      { run: '11111111-1111-4111-8111-111111111111', id: 'agent-first', name: 'First' },
+      { run: '22222222-2222-4222-8222-222222222222', id: 'agent-second', name: 'Second' },
+      { run: '33333333-3333-4333-8333-333333333333', id: 'agent-third', name: 'Third' },
+    ];
+    const multiRace: GhostRaceContract = {
+      ...race,
+      participants: ids.map(item => ({
+        run_id: item.run,
+        agent_id: item.id,
+        agent_name: item.name,
+        status: 'completed',
+        time_limit_ms: 120_000,
+        duration_ms: 120_000,
+        final_score: 1,
+        final_solved_count: 1,
+        final_penalty: 0,
+        submissions: [],
+      })),
+      samples: [
+        {
+          at_elapsed_ms: 0,
+          scoring_mode: 'icpc',
+          standings: ids.map((item, idx) => ({
+            rank: idx + 1, status: 'completed', provisional: false, unranked: false,
+            run_id: item.run, agent_id: item.id, agent_name: item.name,
+            score: 0, max_score: 1, solved_count: 0, penalty: 0, penalty_ms: 0, last_ac_ms: 0, submissions_used: 0, finished: false,
+            problems: [{ id: 'A', status: 'unattempted', attempts: 0, wrong_attempts: 0, score: 0, max_points: 1 }],
+          })),
+        },
+        {
+          at_elapsed_ms: 120_000,
+          scoring_mode: 'icpc',
+          standings: ids.map((item, idx) => ({
+            rank: idx + 1, status: 'completed', provisional: false, unranked: false,
+            run_id: item.run, agent_id: item.id, agent_name: item.name,
+            score: 1, max_score: 1, solved_count: 1, penalty: 0, penalty_ms: 12_000, last_ac_ms: 12_000, submissions_used: 1, finished: true,
+            problems: [{ id: 'A', status: 'accepted', attempts: 1, wrong_attempts: 0, score: 1, max_points: 1, first_ac_ms: 12_000 }],
+          })),
+        },
+      ],
+    };
+
+    const { container } = render(<GhostRace race={multiRace} />);
+    const getGroupOrder = () =>
+      [...container.querySelectorAll('svg g[data-curve-group]')].map(el => el.getAttribute('data-curve-group'));
+
+    expect(getGroupOrder()).toEqual(['agent-first', 'agent-second', 'agent-third']);
+
+    // Hovering first agent moves its <g> to the very end so SVG paints it on top
+    fireEvent.mouseEnter(screen.getByTestId('ghost-legend-agent-first'));
+    expect(getGroupOrder()).toEqual(['agent-second', 'agent-third', 'agent-first']);
+
+    // Leaving restores order; pinning second agent moves second <g> to the end
+    fireEvent.mouseLeave(screen.getByTestId('ghost-legend-agent-first'));
+    expect(getGroupOrder()).toEqual(['agent-first', 'agent-second', 'agent-third']);
+
+    fireEvent.click(screen.getByTestId('ghost-legend-agent-second'));
+    expect(getGroupOrder()).toEqual(['agent-first', 'agent-third', 'agent-second']);
+  });
+
+  it('clamps geometry to [0, 1000] and handles single-sample and duration === 0 races without step > max or NaN', () => {
+    const zeroDurationRace: GhostRaceContract = {
+      ...race,
+      timeline_end_ms: 0,
+      milestones: [],
+      samples: [
+        {
+          at_elapsed_ms: 0,
+          scoring_mode: 'icpc',
+          standings: [race.samples![0]!.standings[0]!],
+        },
+      ],
+    };
+    const { rerender, container } = render(<GhostRace race={zeroDurationRace} />);
+    const slider = screen.getByRole('slider', { name: '竞速时间轴' }) as HTMLInputElement;
+    expect(slider.disabled).toBe(true);
+    expect(slider.min).toBe('0');
+    expect(slider.max).toBe('0');
+    expect(slider.value).toBe('0');
+
+    const polyline = screen.getByTestId('ghost-curve-agent-a');
+    expect(polyline.getAttribute('points')).not.toContain('NaN');
+    const cursorLine = container.querySelector('svg line[stroke="var(--foreground)"]');
+    expect(cursorLine?.getAttribute('x1')).toBe('0');
+
+    // Short positive duration (< 1000ms) with single sample must clamp step <= max and clamp out-of-range sample x to [0, 1000]
+    const shortSingleRace: GhostRaceContract = {
+      ...race,
+      timeline_end_ms: 500,
+      samples: [
+        {
+          at_elapsed_ms: 900,
+          scoring_mode: 'icpc',
+          standings: [race.samples![1]!.standings[0]!],
+        },
+      ],
+    };
+    rerender(<GhostRace race={shortSingleRace} />);
+    const shortSlider = screen.getByRole('slider', { name: '竞速时间轴' }) as HTMLInputElement;
+    expect(shortSlider.disabled).toBe(false);
+    expect(Number(shortSlider.step)).toBeLessThanOrEqual(Number(shortSlider.max));
+    expect(Number(shortSlider.max)).toBe(500);
+
+    const clampedPoints = screen.getByTestId('ghost-curve-agent-a').getAttribute('points') ?? '';
+    expect(clampedPoints).not.toContain('NaN');
+    const [xStr] = clampedPoints.split(',');
+    expect(Number(xStr)).toBeLessThanOrEqual(1000);
+    expect(Number(xStr)).toBeGreaterThanOrEqual(0);
+  });
 });
