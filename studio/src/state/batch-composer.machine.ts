@@ -305,6 +305,7 @@ export interface BatchComposerState {
   selectedCells: string[];
   repeats: number;
   concurrency: number;
+  chunkSize: number | null;
   selectionGen: number;
   plan: PlanResponse | null;
   planGen: number | null;
@@ -317,6 +318,7 @@ export type BatchComposerEvent =
   | { type: 'SET_VIEW'; view: MatrixView }
   | { type: 'SET_REPEATS'; repeats: number }
   | { type: 'SET_CONCURRENCY'; concurrency: number }
+  | { type: 'SET_CHUNK_SIZE'; chunkSize: number | null }
   | { type: 'TOGGLE_AGENT'; path: string }
   | { type: 'TOGGLE_CONTEST'; path: string }
   | { type: 'REMOVE_AGENT'; path: string }
@@ -349,6 +351,7 @@ export function createInitialBatchComposerState(draft: BatchDraft): BatchCompose
     selectedCells: clean.cells,
     repeats: 1,
     concurrency: 1,
+    chunkSize: null,
     selectionGen: 0,
     plan: null,
     planGen: null,
@@ -389,6 +392,16 @@ export function batchComposerReducer(
 
     case 'SET_CONCURRENCY':
       return { ...state, concurrency: event.concurrency };
+
+    case 'SET_CHUNK_SIZE':
+      if (event.chunkSize === state.chunkSize) return state;
+      return {
+        ...state,
+        chunkSize: event.chunkSize,
+        selectionGen: state.selectionGen + 1,
+        plan: null,
+        planGen: null,
+      };
 
     case 'TOGGLE_AGENT': {
       const base = invalidateSelection(state);

@@ -14,6 +14,7 @@ import {
 import { revisionFor, sha256 } from './config.js';
 import { Connections, type Connection } from './connections.js';
 import { speedTierSchema } from './harnesses.js';
+import { chunkMatrixCells, DEFAULT_MAX_CELLS_PER_CHUNK, DEFAULT_MAX_JOBS_PER_CHUNK, type MatrixCell } from './plan.js';
 import { readRunProgress } from './progress.js';
 import { protocolDigestForPreset, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
 import { canonical, documentFormat, parseDocumentText } from './serialization.js';
@@ -431,7 +432,22 @@ export interface SyncStats {
 
 export interface BatchSpecV2 {
   schema_version: 2;
-  cells: Array<{ agent: string; contest: string }>;
+  cells: Array<{ agent: string; contest: string; repeats?: number }>;
+}
+
+export interface ChunkedBatchSpecEntry {
+  chunk_index: number;
+  chunk_total: number;
+  cell_count: number;
+  job_count: number;
+  spec: BatchSpecV2;
+}
+
+export interface ChunkedBatchSpecsResult {
+  total_cells: number;
+  total_jobs: number;
+  chunk_count: number;
+  chunks: ChunkedBatchSpecEntry[];
 }
 
 export function toBatchSpec(
@@ -449,6 +465,51 @@ export function toBatchSpec(
   }
   if (cells.length === 0) return null;
   return { schema_version: 2, cells };
+}
+
+export function toChunkedBatchSpecs(
+  gaps: UncoveredResult | readonly Pick<UncoveredCell, 'agent' | 'contest' | 'missing_repeats'>[],
+  opts: { chunkSize?: number; maxJobsPerChunk?: number; includeRepeats?: boolean } = {},
+): ChunkedBatchSpecsResult {
+  const list = Array.isArray(gaps) ? gaps : (gaps as UncoveredResult).cells;
+  const seen = new Set<string>();
+  const cells: MatrixCell[] = [];
+  for (const item of list) {
+    const key = JSON.stringify([item.agent, item.contest]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const repeats = opts.includeRepeats && typeof item.missing_repeats === 'number' && item.missing_repeats > 1
+      ? Math.min(20, Math.floor(item.missing_repeats))
+      : undefined;
+    cells.push({
+      agent: item.agent,
+      contest: item.contest,
+      ...(repeats !== undefined ? { repeats } : {}),
+    });
+  }
+  if (cells.length === 0) {
+    return { total_cells: 0, total_jobs: 0, chunk_count: 0, chunks: [] };
+  }
+  const chunked = chunkMatrixCells(cells, {
+    maxCellsPerChunk: opts.chunkSize ?? DEFAULT_MAX_CELLS_PER_CHUNK,
+    maxJobsPerChunk: opts.maxJobsPerChunk ?? DEFAULT_MAX_JOBS_PER_CHUNK,
+  });
+  const totalJobs = chunked.reduce((sum, c) => sum + c.job_count, 0);
+  return {
+    total_cells: cells.length,
+    total_jobs: totalJobs,
+    chunk_count: chunked.length,
+    chunks: chunked.map(c => ({
+      chunk_index: c.chunk_index,
+      chunk_total: c.chunk_total,
+      cell_count: c.cell_count,
+      job_count: c.job_count,
+      spec: {
+        schema_version: 2,
+        cells: c.cells,
+      },
+    })),
+  };
 }
 
 interface AgentRow {
@@ -2372,7 +2433,7 @@ export class WorkspaceIndex {
     this.assertOpen();
     const minRepeats = Math.max(1, Math.floor(opts.minRepeats ?? 1));
     const includeVoid = opts.includeVoid !== false;
-    const maxCells = Math.max(1, Math.min(10_000, Math.floor(opts.maxCells ?? 1000)));
+    const maxCells = Math.max(1, Math.min(50_000, Math.floor(opts.maxCells ?? 1000)));
 
     const coverage = this.queryCoverage({
       agentIds: opts.agentIds,

@@ -65,6 +65,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { AnimatedPanel, PANEL_TRANSITION, SPRING_INDICATOR } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
+import { DEFAULT_VIRTUAL_THRESHOLD, VirtualList } from '@/design-system/virtual-list';
 import { ExecutionMatrix, formatContestDuration } from './execution-matrix';
 
 interface RerunBannerState {
@@ -385,11 +386,19 @@ function AgentList({
   }
   if (viewMode === 'flat') {
     return (
-      <div className="divide-y divide-border-subtle">
-        {items.map(agent => (
-          <AgentRow key={agent.path} agent={agent} selected={selected.has(agent.path)} grouped={false} onToggle={onToggle} />
-        ))}
-      </div>
+      <VirtualList
+        items={items}
+        estimateSize={74}
+        maxHeight={360}
+        getKey={agent => agent.path}
+        renderItem={agent => (
+          <AgentRow agent={agent} selected={selected.has(agent.path)} grouped={false} onToggle={onToggle} />
+        )}
+        listClassName="divide-y divide-border-subtle"
+        testId="batch-agents-flat-list"
+        ariaLabel="Agent 选择列表"
+        itemLabel="个 Agent"
+      />
     );
   }
 
@@ -397,6 +406,7 @@ function AgentList({
     <div className="divide-y divide-border" data-testid="batch-agents-grouped-list">
       {groups.map(group => {
         const collapsed = collapsedGroups.has(group.key);
+        const isLargeGroup = group.items.length > DEFAULT_VIRTUAL_THRESHOLD;
         const summary = getGroupSelectionSummary(group.items, selected);
         const ariaChecked: boolean | 'mixed' =
           summary.state === 'checked' ? true : summary.state === 'indeterminate' ? 'mixed' : false;
@@ -453,12 +463,21 @@ function AgentList({
                 </span>
               </button>
             </div>
-            {reducedMotion ? (
+            {reducedMotion || isLargeGroup ? (
               !collapsed && (
-                <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                  {group.items.map(agent => (
-                    <AgentRow key={agent.path} agent={agent} selected={selected.has(agent.path)} grouped onToggle={onToggle} />
-                  ))}
+                <div className="border-t border-border-subtle bg-surface">
+                  <VirtualList
+                    items={group.items}
+                    estimateSize={74}
+                    maxHeight={280}
+                    getKey={agent => agent.path}
+                    renderItem={agent => (
+                      <AgentRow agent={agent} selected={selected.has(agent.path)} grouped onToggle={onToggle} />
+                    )}
+                    listClassName="divide-y divide-border-subtle"
+                    testId={`batch-agent-group-list-${group.key}`}
+                    itemLabel="个变体"
+                  />
                 </div>
               )
             ) : (
@@ -646,11 +665,19 @@ function ContestList({
   }
   if (viewMode === 'flat') {
     return (
-      <div className="divide-y divide-border-subtle">
-        {items.map(contest => (
-          <ContestRow key={contest.path} contest={contest} selected={selected.has(contest.path)} grouped={false} onToggle={onToggle} />
-        ))}
-      </div>
+      <VirtualList
+        items={items}
+        estimateSize={74}
+        maxHeight={360}
+        getKey={contest => contest.path}
+        renderItem={contest => (
+          <ContestRow contest={contest} selected={selected.has(contest.path)} grouped={false} onToggle={onToggle} />
+        )}
+        listClassName="divide-y divide-border-subtle"
+        testId="batch-contests-flat-list"
+        ariaLabel="Contest 选择列表"
+        itemLabel="场赛事"
+      />
     );
   }
 
@@ -658,6 +685,7 @@ function ContestList({
     <div className="divide-y divide-border" data-testid="batch-contests-grouped-list">
       {groups.map(group => {
         const collapsed = collapsedGroups.has(group.key);
+        const isLargeGroup = group.items.length > DEFAULT_VIRTUAL_THRESHOLD;
         const summary = getGroupSelectionSummary(group.items, selected);
         const ariaChecked: boolean | 'mixed' =
           summary.state === 'checked' ? true : summary.state === 'indeterminate' ? 'mixed' : false;
@@ -709,12 +737,21 @@ function ContestList({
                 </span>
               </button>
             </div>
-            {reducedMotion ? (
+            {reducedMotion || isLargeGroup ? (
               !collapsed && (
-                <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                  {group.items.map(contest => (
-                    <ContestRow key={contest.path} contest={contest} selected={selected.has(contest.path)} grouped onToggle={onToggle} />
-                  ))}
+                <div className="border-t border-border-subtle bg-surface">
+                  <VirtualList
+                    items={group.items}
+                    estimateSize={74}
+                    maxHeight={280}
+                    getKey={contest => contest.path}
+                    renderItem={contest => (
+                      <ContestRow contest={contest} selected={selected.has(contest.path)} grouped onToggle={onToggle} />
+                    )}
+                    listClassName="divide-y divide-border-subtle"
+                    testId={`batch-contest-group-list-${group.key}`}
+                    itemLabel="场赛事"
+                  />
                 </div>
               )
             ) : (
@@ -835,52 +872,59 @@ function MatrixAgentPicker({
                       {allGroupSelected ? '取消本组' : '全选本组'}
                     </button>
                   </div>
-                  <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                    {group.items.map(agent => {
-                      const checked = selectedAgents.has(agent.path);
-                      const display = agent.name?.trim() || agent.id;
-                      const isLegacyEnv = agent.provider_mode === 'legacy_env';
-                      const notReady = isLegacyEnv ? agent.credential_ready === false : !agent.provider_available;
-                      const localOnlyWarn = agent.harness === 'builtin-responses' && allSelectedContestsRemote;
-                      return (
-                        <button
-                          key={agent.path}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={checked}
-                          disabled={!agent.valid}
-                          onClick={() => onToggle(agent.path)}
-                          className={cn(
-                            'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
-                            checked && 'bg-surface-selected/45',
-                          )}
-                        >
-                          <span className="mt-0.5"><Mark selected={checked} /></span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-xs font-medium text-foreground">{display}</span>
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                  <div className="border-t border-border-subtle bg-surface">
+                    <VirtualList
+                      items={group.items}
+                      estimateSize={54}
+                      maxHeight={240}
+                      getKey={agent => agent.path}
+                      listClassName="divide-y divide-border-subtle"
+                      itemLabel="个变体"
+                      renderItem={agent => {
+                        const checked = selectedAgents.has(agent.path);
+                        const display = agent.name?.trim() || agent.id;
+                        const isLegacyEnv = agent.provider_mode === 'legacy_env';
+                        const notReady = isLegacyEnv ? agent.credential_ready === false : !agent.provider_available;
+                        const localOnlyWarn = agent.harness === 'builtin-responses' && allSelectedContestsRemote;
+                        return (
+                          <button
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            disabled={!agent.valid}
+                            onClick={() => onToggle(agent.path)}
+                            className={cn(
+                              'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
+                              checked && 'bg-surface-selected/45',
+                            )}
+                          >
+                            <span className="mt-0.5"><Mark selected={checked} /></span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-medium text-foreground">{display}</span>
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{agent.harness}</span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <span className="truncate font-mono text-muted-foreground">{agent.model}</span>
+                                {agent.reasoning_effort && agent.reasoning_effort !== 'default' && (
+                                  <Badge className="px-1.5 py-0 text-[9px]">{agent.reasoning_effort}</Badge>
+                                )}
+                                {agent.speed_tier && agent.speed_tier !== 'standard' && (
+                                  <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
+                                )}
+                                {!agent.valid && <span className="text-danger">配置无效</span>}
+                                {agent.valid && notReady && (
+                                  <span className="text-warning">{isLegacyEnv ? '环境变量未就绪' : 'Provider 未就绪'}</span>
+                                )}
+                                {agent.valid && localOnlyWarn && (
+                                  <span className="text-warning">仅支持本地赛</span>
+                                )}
+                              </div>
                             </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                              <span className="truncate font-mono text-muted-foreground">{agent.model}</span>
-                              {agent.reasoning_effort && agent.reasoning_effort !== 'default' && (
-                                <Badge className="px-1.5 py-0 text-[9px]">{agent.reasoning_effort}</Badge>
-                              )}
-                              {agent.speed_tier && agent.speed_tier !== 'standard' && (
-                                <Badge className="px-1.5 py-0 text-[9px]">{agent.speed_tier}</Badge>
-                              )}
-                              {!agent.valid && <span className="text-danger">配置无效</span>}
-                              {agent.valid && notReady && (
-                                <span className="text-warning">{isLegacyEnv ? '环境变量未就绪' : 'Provider 未就绪'}</span>
-                              )}
-                              {agent.valid && localOnlyWarn && (
-                                <span className="text-warning">仅支持本地赛</span>
-                              )}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                          </button>
+                        );
+                      }}
+                    />
                   </div>
                 </div>
               );
@@ -988,43 +1032,50 @@ function MatrixContestPicker({
                       {allGroupSelected ? '取消本组' : '全选本组'}
                     </button>
                   </div>
-                  <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                    {group.items.map(contest => {
-                      const checked = selectedContests.has(contest.path);
-                      const incompatibleWarn = allSelectedAgentsBuiltin && contest.judge_kind !== 'local';
-                      return (
-                        <button
-                          key={contest.path}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={checked}
-                          disabled={!contest.valid}
-                          onClick={() => onToggle(contest.path)}
-                          className={cn(
-                            'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
-                            checked && 'bg-surface-selected/45',
-                          )}
-                        >
-                          <span className="mt-0.5"><Mark selected={checked} /></span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-xs font-medium text-foreground">{contest.title}</span>
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                {formatContestDuration(contest.time_limit_ms)} · v{contest.data_version}
-                              </span>
+                  <div className="border-t border-border-subtle bg-surface">
+                    <VirtualList
+                      items={group.items}
+                      estimateSize={54}
+                      maxHeight={240}
+                      getKey={contest => contest.path}
+                      listClassName="divide-y divide-border-subtle"
+                      itemLabel="场赛事"
+                      renderItem={contest => {
+                        const checked = selectedContests.has(contest.path);
+                        const incompatibleWarn = allSelectedAgentsBuiltin && contest.judge_kind !== 'local';
+                        return (
+                          <button
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            disabled={!contest.valid}
+                            onClick={() => onToggle(contest.path)}
+                            className={cn(
+                              'flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-subtle/75 disabled:cursor-not-allowed disabled:opacity-55',
+                              checked && 'bg-surface-selected/45',
+                            )}
+                          >
+                            <span className="mt-0.5"><Mark selected={checked} /></span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-medium text-foreground">{contest.title}</span>
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                  {formatContestDuration(contest.time_limit_ms)} · v{contest.data_version}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <span className="font-mono text-muted-foreground">{contest.problem_count} 题</span>
+                                {contest.scoring_mode && (
+                                  <Badge className="px-1.5 py-0 text-[9px]">{formatScoringMode(contest.scoring_mode)}</Badge>
+                                )}
+                                {!contest.valid && <span className="text-danger">配置无效</span>}
+                                {contest.valid && incompatibleWarn && <span className="text-warning">与当前 Agent 不兼容</span>}
+                              </div>
                             </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                              <span className="font-mono text-muted-foreground">{contest.problem_count} 题</span>
-                              {contest.scoring_mode && (
-                                <Badge className="px-1.5 py-0 text-[9px]">{formatScoringMode(contest.scoring_mode)}</Badge>
-                              )}
-                              {!contest.valid && <span className="text-danger">配置无效</span>}
-                              {contest.valid && incompatibleWarn && <span className="text-warning">与当前 Agent 不兼容</span>}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                          </button>
+                        );
+                      }}
+                    />
                   </div>
                 </div>
               );
@@ -1058,6 +1109,7 @@ export function NewBatchPage() {
   const [collapsedAgentGroups, setCollapsedAgentGroups] = useState<Set<string>>(() => new Set());
   const [collapsedContestGroups, setCollapsedContestGroups] = useState<Set<string>>(() => new Set());
   const autoPreflightGenRef = useRef<number | null>(null);
+  const autoChunkPlanGenRef = useRef<number | null>(null);
   const consumedRerunTokenRef = useRef<string | null>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -1299,9 +1351,12 @@ export function NewBatchPage() {
 
   const selectedPairs = useMemo(() => composer.selectedCells.map(parseCell).map(([agent, contest]) => ({ agent, contest })), [composer.selectedCells]);
   const preview = useMutation({
-    mutationFn: async (gen: number) => {
-      const result = await studioApi.planCells(selectedPairs.map(cell => ({ ...cell, ...(composer.repeats > 1 ? { repeats: composer.repeats } : {}) })));
-      return { gen, result };
+    mutationFn: async (vars: { gen: number; chunkSize: number | null }) => {
+      const result = await studioApi.planCells(
+        selectedPairs.map(cell => ({ ...cell, ...(composer.repeats > 1 ? { repeats: composer.repeats } : {}) })),
+        vars.chunkSize ?? undefined,
+      );
+      return { gen: vars.gen, result };
     },
     onSuccess: ({ gen, result }) => dispatch({ type: 'PLAN_READY', plan: result, gen }),
     onError: (error: Error) => toast.error('计划生成失败', { description: error.message }),
@@ -1317,6 +1372,14 @@ export function NewBatchPage() {
 
   const planValid = Boolean(composer.plan && composer.planGen === composer.selectionGen);
 
+  // Re-plan automatically in Step 3 when chunk size changes.
+  useEffect(() => {
+    if (composer.stage !== 'review' || planValid || selectedPairs.length === 0) return;
+    if (autoChunkPlanGenRef.current === composer.selectionGen) return;
+    autoChunkPlanGenRef.current = composer.selectionGen;
+    preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize });
+  }, [composer.stage, composer.selectionGen, composer.chunkSize, planValid, selectedPairs.length]);
+
   // Auto-run Preflight once upon entering Step 3 for the current selection generation
   useEffect(() => {
     if (composer.stage !== 'review' || !planValid || selectedPairs.length === 0) return;
@@ -1331,11 +1394,23 @@ export function NewBatchPage() {
       if (!composer.plan || composer.planGen !== composer.selectionGen) {
         return Promise.reject(new Error('选择已变更，请重新生成执行计划'));
       }
+      if (composer.plan.chunked && (composer.plan.chunk_count ?? 1) > 1) {
+        return studioApi.startChunkedBatch({
+          token: composer.plan.token,
+          ...(composer.concurrency ? { concurrency: composer.concurrency } : {}),
+        });
+      }
       return studioApi.startBatch(composer.plan.token, composer.concurrency);
     },
     onSuccess: async result => {
       sessionStorage.removeItem(draftKey);
-      toast.success('批次已启动', { description: `批次 ${result.id.slice(0, 8)}` });
+      if (result.chunk_count && result.chunk_count > 1) {
+        toast.success(`已排队启动 ${result.chunk_count} 个分片批次`, {
+          description: `首个批次 ${result.id.slice(0, 8)} · 分片组 ${result.chunk_group_id?.slice(0, 12) ?? ''}`,
+        });
+      } else {
+        toast.success('批次已启动', { description: `批次 ${result.id.slice(0, 8)}` });
+      }
       await queryClient.invalidateQueries({ queryKey: queryKeys.batches });
       void navigate({ to: '/' });
     },
@@ -1344,7 +1419,7 @@ export function NewBatchPage() {
 
   const goReview = () => {
     if (planValid) dispatch({ type: 'SET_STAGE', stage: 'review' });
-    else preview.mutate(composer.selectionGen);
+    else preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize });
   };
   const matrixRecalculating = matrix.isFetching && Boolean(matrix.data);
   const ready =
@@ -1355,7 +1430,12 @@ export function NewBatchPage() {
   const compatibleKeys = [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key);
   const estimatedMs = composer.selectedCells.reduce((total, key) => total + (contests.find(contest => contest.path === parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats;
   const totalJobs = selectedCells.size * composer.repeats;
+  const isChunkedPlan = Boolean(composer.plan?.chunked && (composer.plan.chunk_count ?? 1) > 1);
+  const planTotalJobs = composer.plan?.total_jobs ?? composer.plan?.jobs.length ?? totalJobs;
+  const planChunkCount = composer.plan?.chunk_count ?? 1;
   const stageIndex = stages.findIndex(([id]) => id === composer.stage);
+  const agentFlatVirtualized = agentViewMode === 'flat' && filteredAgents.length > DEFAULT_VIRTUAL_THRESHOLD;
+  const contestFlatVirtualized = contestViewMode === 'flat' && filteredContests.length > DEFAULT_VIRTUAL_THRESHOLD;
 
   return <div className="pb-6">
     <Link to="/" className="mb-5 inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary"><ArrowLeft className="size-3.5" />返回运行总览</Link>
@@ -1495,7 +1575,7 @@ export function NewBatchPage() {
                 </div>
               )}
             </div>
-            <ScrollArea className="h-[360px]">
+            {agentFlatVirtualized ? (
               <AgentList
                 items={filteredAgents}
                 totalCount={agents.length}
@@ -1516,7 +1596,30 @@ export function NewBatchPage() {
                 onToggleGroup={paths => dispatch({ type: 'TOGGLE_AGENT_GROUP', paths })}
                 onResetFilters={() => { setAgentSearch(''); setVendor('all'); setHarness('all'); setSpeedTier('all'); setAgentsOnlySelected(false); }}
               />
-            </ScrollArea>
+            ) : (
+              <ScrollArea className="h-[360px]">
+                <AgentList
+                  items={filteredAgents}
+                  totalCount={agents.length}
+                  isLoading={agentsQuery.isLoading}
+                  isError={agentsQuery.isError}
+                  errorMessage={agentsQuery.error instanceof Error ? agentsQuery.error.message : undefined}
+                  onRetry={() => void agentsQuery.refetch()}
+                  selected={selectedAgents}
+                  viewMode={agentViewMode}
+                  collapsedGroups={collapsedAgentGroups}
+                  onToggleCollapse={key => setCollapsedAgentGroups(prev => {
+                    const next = new Set(prev);
+                    if (next.has(key)) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  })}
+                  onToggle={path => dispatch({ type: 'TOGGLE_AGENT', path })}
+                  onToggleGroup={paths => dispatch({ type: 'TOGGLE_AGENT_GROUP', paths })}
+                  onResetFilters={() => { setAgentSearch(''); setVendor('all'); setHarness('all'); setSpeedTier('all'); setAgentsOnlySelected(false); }}
+                />
+              </ScrollArea>
+            )}
           </Card>
 
           <Card className="overflow-hidden">
@@ -1576,7 +1679,7 @@ export function NewBatchPage() {
                 </div>
               )}
             </div>
-            <ScrollArea className="h-[360px]">
+            {contestFlatVirtualized ? (
               <ContestList
                 items={filteredContests}
                 totalCount={contests.length}
@@ -1597,7 +1700,30 @@ export function NewBatchPage() {
                 onToggleGroup={paths => dispatch({ type: 'TOGGLE_CONTEST_GROUP', paths })}
                 onResetFilters={() => { setContestSearch(''); setJudge('all'); setContestsOnlySelected(false); }}
               />
-            </ScrollArea>
+            ) : (
+              <ScrollArea className="h-[360px]">
+                <ContestList
+                  items={filteredContests}
+                  totalCount={contests.length}
+                  isLoading={contestsQuery.isLoading}
+                  isError={contestsQuery.isError}
+                  errorMessage={contestsQuery.error instanceof Error ? contestsQuery.error.message : undefined}
+                  onRetry={() => void contestsQuery.refetch()}
+                  selected={selectedContests}
+                  viewMode={contestViewMode}
+                  collapsedGroups={collapsedContestGroups}
+                  onToggleCollapse={key => setCollapsedContestGroups(prev => {
+                    const next = new Set(prev);
+                    if (next.has(key)) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  })}
+                  onToggle={path => dispatch({ type: 'TOGGLE_CONTEST', path })}
+                  onToggleGroup={paths => dispatch({ type: 'TOGGLE_CONTEST_GROUP', paths })}
+                  onResetFilters={() => { setContestSearch(''); setJudge('all'); setContestsOnlySelected(false); }}
+                />
+              </ScrollArea>
+            )}
           </Card>
         </div>
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -1710,13 +1836,20 @@ export function NewBatchPage() {
                 {composer.selectedCells.length === 0 ? (
                   <div className="p-12 text-center text-xs text-muted-foreground">尚未选择任何任务组合，可切回矩阵视图勾选。</div>
                 ) : (
-                  <div className="divide-y">
-                    {composer.selectedCells.map((key, index) => {
+                  <VirtualList
+                    items={composer.selectedCells}
+                    estimateSize={60}
+                    maxHeight={480}
+                    threshold={60}
+                    getKey={key => key}
+                    listClassName="divide-y"
+                    itemLabel="个组合"
+                    renderItem={(key, index) => {
                       const [agentPath, contestPath] = parseCell(key);
                       const agent = agents.find(item => item.path === agentPath);
                       const contest = contests.find(item => item.path === contestPath);
                       return (
-                        <div key={key} className="flex items-center gap-3 px-4 py-3">
+                        <div className="flex items-center gap-3 px-4 py-3">
                           <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-sm">{agent?.name ?? agent?.id ?? agentPath} <span className="mx-1 text-muted-foreground">×</span> {contest?.title ?? contestPath}</div>
@@ -1727,8 +1860,8 @@ export function NewBatchPage() {
                           <Button variant="ghost" size="icon" aria-label={`移除 ${agent?.id} × ${contest?.title}`} onClick={() => dispatch({ type: 'TOGGLE_CELL', agent: agentPath, contest: contestPath })}><X className="size-4" /></Button>
                         </div>
                       );
-                    })}
-                  </div>
+                    }}
+                  />
                 )}
               </div>
             )}
@@ -1737,66 +1870,157 @@ export function NewBatchPage() {
         </Card>
       )}
 
+      {composer.stage === 'review' && !composer.plan && (
+        <Card className="p-8">
+          <div className="flex items-center justify-center gap-2.5 text-xs text-muted-foreground">
+            <RefreshCw className={cn('size-4 text-primary', preview.isPending && 'animate-spin')} />
+            <span>{preview.isPending ? '正在按分片策略重新生成执行计划…' : '等待生成执行计划'}</span>
+            {!preview.isPending && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize })}
+              >
+                重新生成
+              </Button>
+            )}
+          </div>
+        </Card>
+      )}
+
       {composer.stage === 'review' && composer.plan && <>
         <Card className="overflow-hidden">
           <div className="border-b px-5 py-4">
-            <div className="text-[11px] font-medium text-primary">修订已锁定</div>
-            <h2 className="mt-0.5 text-sm font-semibold">执行计划 · {composer.plan.jobs.length} 个任务</h2>
-            <p className="mt-1 text-xs text-muted-foreground">{composer.concurrency > 1 ? `${composer.concurrency} 路受控并行` : '串行执行'} · 理论最长队列时间约 {(estimatedMs / composer.concurrency / 3_600_000).toFixed(1)} 小时</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium text-primary">修订已锁定</span>
+              {isChunkedPlan && (
+                <Badge className="border-border-subtle bg-surface-subtle font-mono text-[10px] tabular-nums text-foreground">
+                  自动分片 · {planChunkCount} 批
+                </Badge>
+              )}
+            </div>
+            <h2 className="mt-0.5 text-sm font-semibold">
+              执行计划 · {planTotalJobs} 个任务{isChunkedPlan ? `（${planChunkCount} 个分片批次）` : ''}
+            </h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {composer.concurrency > 1 ? `${composer.concurrency} 路受控并行` : '串行执行'} · 理论最长队列时间约 {(estimatedMs / composer.concurrency / 3_600_000).toFixed(1)} 小时
+            </p>
             <div className="mt-4 flex flex-wrap items-end gap-3 border-t pt-4">
-              <Field label="执行并发" hint="1–8" className="w-44">
+              <Field label="执行并发" hint="1–8" className="w-40">
                 <Select value={String(composer.concurrency)} onValueChange={value => dispatch({ type: 'SET_CONCURRENCY', concurrency: Number(value) })}>
                   {[1, 2, 4, 8].map(value => <SelectItem key={value} value={String(value)}>{value === 1 ? '1 · 串行' : `${value} 路并行`}</SelectItem>)}
                 </Select>
               </Field>
-              <div className="pb-2 text-[11px] leading-5 text-muted-foreground">同一 OJ 账号仍互斥；并行度只控制本批次的 worker 数。</div>
+              <Field label="单批分片上限" hint="按格拆分" className="w-44">
+                <Select
+                  value={composer.chunkSize === null ? 'auto' : String(composer.chunkSize)}
+                  onValueChange={value => {
+                    const nextSize = value === 'auto' ? null : Number(value);
+                    dispatch({ type: 'SET_CHUNK_SIZE', chunkSize: nextSize });
+                  }}
+                >
+                  <SelectItem value="auto">自动（≤1000 格）</SelectItem>
+                  <SelectItem value="50">50 格 / 分片</SelectItem>
+                  <SelectItem value="100">100 格 / 分片</SelectItem>
+                  <SelectItem value="250">250 格 / 分片</SelectItem>
+                  <SelectItem value="500">500 格 / 分片</SelectItem>
+                </Select>
+              </Field>
+              <div className="pb-2 text-[11px] leading-5 text-muted-foreground">同一 OJ 账号仍互斥；超出分片上限时将按序自动切分批次。</div>
               <Button type="button" variant="secondary" size="sm" loading={preflightCheck.isPending} onClick={() => preflightCheck.mutate(composer.selectionGen)}>
                 <ShieldCheck className="size-3.5" />{composer.preflight ? '重新运行 Preflight' : '运行 Preflight'}
               </Button>
             </div>
           </div>
-          <ScrollArea className="max-h-[420px]">
-            <table className="w-full min-w-[640px] text-left text-sm">
-              <thead className="bg-muted/45 text-xs font-medium text-muted-foreground">
-                <tr>
-                  <th className="w-16 px-5 py-3">序号</th>
-                  <th>Agent / 稳定修订</th>
-                  <th>Contest</th>
-                  <th className="px-5 text-right">协议 / 版本</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {composer.plan.jobs.map((job, index) => {
-                  const contestTitle = job.contest_title?.trim() || job.contest_id;
-                  const showId = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
-                  return (
-                    <tr key={`${job.agent_revision}-${job.contest_id}-${index}`}>
-                      <td className="px-5 py-3.5 font-mono text-xs text-primary">{String(index + 1).padStart(2, '0')}</td>
-                      <td className="py-3.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium">{job.agent_name ?? job.agent_id}</span>
-                          {job.speed_tier && job.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{job.speed_tier}</Badge>}
-                          {job.repeat_total && job.repeat_total > 1 && <Badge className="px-1.5 py-0.5 text-[9px]">{job.repeat_index}/{job.repeat_total}</Badge>}
-                        </div>
-                        <div className="mt-1 font-mono text-[10px] text-muted-foreground">rev {job.agent_revision.slice(0, 12)}</div>
-                      </td>
-                      <td className="py-3.5">
-                        <div>{contestTitle}</div>
-                        {showId && <div className="mt-1 font-mono text-[10px] text-muted-foreground">{job.contest_id}</div>}
-                      </td>
-                      <td className="px-5 py-3.5 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          {job.protocol_preset && <Badge className="px-1.5 py-0.5 text-[9px]">{job.protocol_preset}</Badge>}
-                          <span className="font-mono text-xs text-muted-foreground">v{job.data_version}</span>
-                        </div>
-                        {job.protocol_sha256 && <div className="mt-1 font-mono text-[10px] text-muted-foreground">proto {job.protocol_sha256.slice(0, 10)}</div>}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </ScrollArea>
+
+          {isChunkedPlan && composer.plan.chunks && composer.plan.chunks.length > 1 && (
+            <div
+              data-testid="chunked-plan-summary"
+              className="border-b border-border-subtle bg-surface-subtle/75 px-5 py-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-foreground">
+                    将自动拆分为 {planChunkCount} 个分片批次依次执行
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                    共 {composer.plan.total_cells ?? selectedCells.size} 格 · {planTotalJobs} 个任务
+                    {composer.plan.chunk_group_id ? ` · 分片组 ${composer.plan.chunk_group_id}` : ''}
+                  </div>
+                </div>
+                <span className="font-mono text-[10px] text-muted-foreground">同格重复组保持在同一分片内</span>
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {composer.plan.chunks.map(chunk => (
+                  <div
+                    key={chunk.chunk_index}
+                    data-testid={`plan-chunk-item-${chunk.chunk_index}`}
+                    className="flex items-center justify-between rounded-[2px] border border-border-subtle bg-surface px-3 py-2 text-xs"
+                  >
+                    <span className="font-mono font-medium tabular-nums text-foreground">
+                      分片 {chunk.chunk_index}/{chunk.chunk_total}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {chunk.cell_count} 格 · {chunk.job_count} 任务
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {isChunkedPlan && (
+            <div className="border-b border-border-subtle bg-surface-subtle/40 px-5 py-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+              以下预览分片 1/{planChunkCount} 的 {composer.plan.jobs.length} 个任务（完整批次共 {planTotalJobs} 个任务）
+            </div>
+          )}
+
+          <div className="bg-surface">
+            <div className="hidden grid-cols-[64px_minmax(180px,1.2fr)_minmax(180px,1.1fr)_160px] gap-4 border-b border-border-subtle bg-muted/45 px-5 py-2.5 text-xs font-medium text-muted-foreground sm:grid">
+              <span>序号</span>
+              <span>Agent / 稳定修订</span>
+              <span>Contest</span>
+              <span className="text-right">协议 / 版本</span>
+            </div>
+            <VirtualList
+              items={composer.plan.jobs}
+              estimateSize={68}
+              maxHeight={420}
+              threshold={60}
+              getKey={(job, index) => `${job.agent_revision}-${job.contest_id}-${index}`}
+              listClassName="divide-y divide-border-subtle"
+              itemLabel="个任务"
+              renderItem={(job, index) => {
+                const contestTitle = job.contest_title?.trim() || job.contest_id;
+                const showId = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
+                return (
+                  <div className="grid gap-2 px-5 py-3.5 text-sm sm:grid-cols-[64px_minmax(180px,1.2fr)_minmax(180px,1.1fr)_160px] sm:items-center sm:gap-4">
+                    <div className="font-mono text-xs text-primary">{String(index + 1).padStart(2, '0')}</div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate font-medium">{job.agent_name ?? job.agent_id}</span>
+                        {job.speed_tier && job.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{job.speed_tier}</Badge>}
+                        {job.repeat_total && job.repeat_total > 1 && <Badge className="px-1.5 py-0.5 text-[9px]">{job.repeat_index}/{job.repeat_total}</Badge>}
+                      </div>
+                      <div className="mt-1 font-mono text-[10px] text-muted-foreground">rev {job.agent_revision.slice(0, 12)}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate">{contestTitle}</div>
+                      {showId && <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">{job.contest_id}</div>}
+                    </div>
+                    <div className="sm:text-right">
+                      <div className="flex items-center gap-1.5 sm:justify-end">
+                        {job.protocol_preset && <Badge className="px-1.5 py-0.5 text-[9px]">{job.protocol_preset}</Badge>}
+                        <span className="font-mono text-xs text-muted-foreground">v{job.data_version}</span>
+                      </div>
+                      {job.protocol_sha256 && <div className="mt-1 font-mono text-[10px] text-muted-foreground">proto {job.protocol_sha256.slice(0, 10)}</div>}
+                    </div>
+                  </div>
+                );
+              }}
+            />
+          </div>
         </Card>
 
         {preflightCheck.isPending && !composer.preflight && (
@@ -1934,13 +2158,23 @@ export function NewBatchPage() {
                 )}
               </div>
             </div>
-            {composer.stage === 'review' && <span className="text-muted-foreground">{composer.concurrency > 1 ? `${composer.concurrency} 路并行` : '串行队列'}</span>}
+            {composer.stage === 'review' && (
+              <span className="text-muted-foreground">
+                {composer.concurrency > 1 ? `${composer.concurrency} 路并行` : '串行队列'}
+                {isChunkedPlan ? ` · ${planChunkCount} 个分片` : ''}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {composer.stage !== 'catalog' && <Button variant="ghost" onClick={() => dispatch({ type: 'SET_STAGE', stage: composer.stage === 'review' ? 'matrix' : 'catalog' })}><ArrowLeft className="size-4" />{composer.stage === 'review' ? '返回矩阵' : '修改配置'}</Button>}
             {composer.stage === 'catalog' && <Button disabled={!selectedAgents.size || !selectedContests.size} onClick={() => dispatch({ type: 'SET_STAGE', stage: 'matrix' })}>调整矩阵<ArrowRight className="size-4" /></Button>}
             {composer.stage === 'matrix' && <Button disabled={!ready} loading={preview.isPending} onClick={goReview}>核对执行计划<ArrowRight className="size-4" /></Button>}
-            {composer.stage === 'review' && <Button disabled={!planValid || batches.data?.busy} loading={start.isPending} onClick={() => start.mutate()}>确认并启动批次<ArrowRight className="size-4" /></Button>}
+            {composer.stage === 'review' && (
+              <Button disabled={!planValid || batches.data?.busy} loading={start.isPending} onClick={() => start.mutate()}>
+                {isChunkedPlan ? `确认并启动 ${planChunkCount} 个分片批次` : '确认并启动批次'}
+                <ArrowRight className="size-4" />
+              </Button>
+            )}
           </div>
         </div>
       </Card>

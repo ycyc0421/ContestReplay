@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
-  batchesResponseSchema, cancelResponseSchema, idResponseSchema, logsResponseSchema,
+  batchesResponseSchema, cancelResponseSchema, chunkedBatchesResponseSchema, coverageRerunPlanResponseSchema,
+  idResponseSchema, logsResponseSchema, schemaExportResponseSchema,
   connectionResponseSchema as connectionSchema, materialResponseSchema as materialSchema, effectiveConfigSchema,
   orphanMaterialsResponseSchema, deleteMaterialsResponseSchema,
   catalogAgentSchema, catalogContestSchema, matrixResponseSchema, pathResponseSchema, planResponseSchema,
@@ -55,12 +56,37 @@ const segment = (id: string) => encodeURIComponent(id);
 
 export const studioApi = {
   batches: () => api('/api/batches', batchesResponseSchema),
-  plan: (agents: string[], contests: string[]) => api('/api/plan', planResponseSchema, { schema_version: 1, agents, contests }),
-  planCells: (cells: { agent: string; contest: string; repeats?: number }[]) => api('/api/plan', planResponseSchema, { schema_version: 2, cells }),
+  plan: (agents: string[], contests: string[], chunkSize?: number) =>
+    api('/api/plan', planResponseSchema, {
+      schema_version: 1,
+      agents,
+      contests,
+      ...(chunkSize !== undefined ? { chunk_size: chunkSize } : {}),
+    }),
+  planCells: (cells: { agent: string; contest: string; repeats?: number }[], chunkSize?: number) =>
+    api('/api/plan', planResponseSchema, {
+      schema_version: 2,
+      cells,
+      ...(chunkSize !== undefined ? { chunk_size: chunkSize } : {}),
+    }),
   catalogAgents: () => api('/api/catalog/agents', z.strictObject({ agents: z.array(catalogAgentSchema) })),
   catalogContests: () => api('/api/catalog/contests', z.strictObject({ contests: z.array(catalogContestSchema) })),
   matrix: (agents: string[], contests: string[]) => api('/api/matrix', matrixResponseSchema, { agents, contests }),
-  startBatch: (token: string, concurrency?: number) => api('/api/batches', idResponseSchema, { token, ...(concurrency ? { concurrency } : {}) }),
+  startBatch: (token: string, concurrency?: number) =>
+    api('/api/batches', chunkedBatchesResponseSchema, { token, ...(concurrency ? { concurrency } : {}) }),
+  startChunkedBatch: (
+    input: { token: string; concurrency?: number } | { plans: unknown[]; chunk_group_id?: string; concurrency?: number },
+  ) => api('/api/batches/chunked', chunkedBatchesResponseSchema, input),
+  coverageRerunPlan: (input: {
+    agent_ids?: string[];
+    contest_ids?: string[];
+    min_repeats?: number;
+    include_void?: boolean;
+    chunk_size?: number;
+    cells?: { agent: string; contest: string; repeats?: number }[];
+  } = {}) => api('/api/coverage/rerun-plan', coverageRerunPlanResponseSchema, input),
+  schema: (target?: 'all' | 'agent' | 'contest' | 'batch' | 'results' | 'automation') =>
+    api(target ? `/api/schema?target=${encodeURIComponent(target)}` : '/api/schema', schemaExportResponseSchema),
   stopBatch: (id: string) => api(`/api/batches/${segment(id)}/stop`, idResponseSchema, {}),
   resumeBatch: (id: string) => api(`/api/batches/${segment(id)}/resume`, idResponseSchema, {}),
   cancelRun: (id: string) => api(`/api/runs/${segment(id)}/cancel`, cancelResponseSchema, {}),

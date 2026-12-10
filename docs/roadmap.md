@@ -2,13 +2,14 @@
 
 本文记录 ContestReplay 在完成 CLI MVP、配置契约与本机 Studio 重写后的产品路线思考、已知问题诊断与待讨论的设计口径。已实现契约见 [Studio 配置契约](studio-contract-gaps.md)，当前用法见 [README](../README.md)。
 
-> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力与 Studio 体验升级（Wave 1–5）均已落地：
+> **实施状态更新**：下文第 1、3、4、5、6、7 节的核心本机能力与 Studio 体验升级（Wave 1–6）均已落地：
 > - **核心评测与契约**：Agent 展示名与单一速度档位（`speed_tier`）、`agent_revision` 与 `protocol_sha256` 解耦、SSE 实时进度与完赛摘要、增量日志、时间轴回放、多口径排名、CF/Gym + QOJ + VJudge + Hydro、一体化题目表与 `judge.auth` 三选一认证、Contest 托管保存至 `contests/<id>/contest.json`、OJ 账号池（多格式 Cookie 导入与只读会话探测）、自动分组 Preflight、受控并行、SQLite 覆盖率索引、自动化 CLI 与窄权限 MCP。
 > - **Wave 1（全局实时态与视觉层级）**：48px 顶栏全局 `LiveRunCapsule` 实时状态胶囊、4 级 Charcoal Archive 表面层级，以及 6 色 WCAG AA 校准低饱和 Ghost Racing 数据序列色板与差异化线型/点标。
 > - **Wave 2（覆盖率闭环与矩阵原地调整）**：覆盖率缺口自动发现（未跑 / 需重跑 / 已完赛筛选）与一键稀疏补跑直达 Step 2 矩阵，以及 Step 2「+ 调整 Agent / + 调整 Contest」原地增删浮层。
 > - **Wave 3（Contest 全宽双栏工作台）**：Contest 新建/编辑/克隆升级为独立全宽双栏工作台（`/configs/contests/new`、`/configs/contests/edit`，含粘性头部、实时就绪状态带、完整题面与附件管理及旧版链接重定向），Agent 保留轻量右侧抽屉。
 > - **Wave 4（规模化分组折叠与多维筛选）**：配置库与新建批次 Step 1/Step 2 全面引入按模型家族与判题平台分组折叠、多维筛选标签（URL 持久保留）、三态分组复选框与原地浮层一键「全选本组」。
 > - **Wave 5（实时遥测硬化、工作台收口与孤儿材料治理）**：真实 `StudioJob.finished_at` 持久化与 `LiveRunCapsule` 30 分钟挂钟自动过期及错误 30s 退避降级、新建批次 Step 1 独立加载/重试与 Step 2 矩阵重算指示、Ghost Racing 焦点曲线 SVG 置顶与单样本/零时长安全夹紧、`GET /api/contests/materials?orphans=1` 孤儿材料扫描与一键清理弹窗，以及 `GET /api/agents/migrate-preview` 旧版 Agent 只读迁移预览与新建草稿流转。
+> - **Wave 6（大规模批次调度与自动化闭环深化）**：突破单计划 1,000 格 / 5,000 任务上限的确定性自动分片调度（`chunkMatrixCells` / `makeChunkedPlans`、单 `planSchema` v2 100% 兼容、批次 `chunk_group_id` / `chunk_index` / `chunk_total` 关联与 Dashboard `分片 k/N` 微标、`POST /api/plan` 与 `POST /api/batches/chunked` 及 `POST /api/coverage/rerun-plan`）、`cr coverage --emit-spec --chunk-size --out` 多分片缺口补跑导出、`GET /api/schema` + 增强 `GET /api/capabilities` 机器可读契约发现、`cr contest batch-import --if-exists bump-version` 语义摘要幂等与原子版本递增，以及 Studio 规模化窗口化目录与选择器渲染（无额外重依赖，500+ Contest / 200+ Agent 保持有界 DOM 节点与完整全选语义）。
 >
 > 剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
 

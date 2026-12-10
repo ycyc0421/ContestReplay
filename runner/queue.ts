@@ -7,7 +7,7 @@ import { z } from 'zod';
 import type { Connections } from './connections.js';
 import { removeContainer } from './docker.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
-import { checkRuntime, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
+import { checkRuntime, chunkGroupIdSchema, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
 import { readRunProgress } from './progress.js';
 import type { PushDispatcher } from './push.js';
 
@@ -26,9 +26,19 @@ const batchSchema = z.strictObject({
   id: idSchema,
   created_at: z.iso.datetime(),
   concurrency: concurrencySchema.optional(),
+  chunk_group_id: chunkGroupIdSchema.optional(),
+  chunk_index: z.number().int().min(1).max(1000).optional(),
+  chunk_total: z.number().int().min(1).max(1000).optional(),
   plan: planSchema,
   jobs: z.array(jobSchema),
-}).refine(b => b.jobs.length === b.plan.jobs.length && b.jobs.every(j => j.status !== 'running' || j.run_id));
+}).refine(b => b.jobs.length === b.plan.jobs.length && b.jobs.every(j => j.status !== 'running' || j.run_id))
+  .refine(b => {
+    const hasGroup = b.chunk_group_id !== undefined;
+    const hasIndex = b.chunk_index !== undefined;
+    const hasTotal = b.chunk_total !== undefined;
+    if (!hasGroup && !hasIndex && !hasTotal) return true;
+    return hasGroup && hasIndex && hasTotal && b.chunk_index! <= b.chunk_total!;
+  }, 'chunk_group_id, chunk_index, and chunk_total must be present together with chunk_index <= chunk_total');
 export type Batch = z.infer<typeof batchSchema>;
 export type Execute = typeof executeJob;
 export type QueueOptions = {
@@ -93,7 +103,12 @@ export async function listBatches(root: string) {
       batches.push(await getBatch(root, entry.slice(0, -5)));
     }
   }
-  return batches.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return batches.sort((a, b) => {
+    if (a.chunk_group_id && a.chunk_group_id === b.chunk_group_id) {
+      return (a.chunk_index ?? 0) - (b.chunk_index ?? 0);
+    }
+    return b.created_at.localeCompare(a.created_at);
+  });
 }
 export function summarize(batch: Batch) {
   const jobs = batch.jobs.map((job, i) => {
@@ -120,6 +135,9 @@ export function summarize(batch: Batch) {
     id: batch.id,
     created_at: batch.created_at,
     ...(batch.concurrency !== undefined ? { concurrency: batch.concurrency } : {}),
+    ...(batch.chunk_group_id !== undefined ? { chunk_group_id: batch.chunk_group_id } : {}),
+    ...(batch.chunk_index !== undefined ? { chunk_index: batch.chunk_index } : {}),
+    ...(batch.chunk_total !== undefined ? { chunk_total: batch.chunk_total } : {}),
     jobs,
   };
 }
@@ -140,21 +158,84 @@ export async function requestBatchStop(root: string, batchId: string) {
   if (!batch.jobs.some(j => j.status === 'running' || j.status === 'queued')) throw new Error('Batch has no unfinished jobs');
   await writeFile(batchStop(root, batchId), '', { mode: 0o600 });
 }
-export async function enqueue(root: string, plan: Plan, opts: { concurrency?: number } = {}) {
+export interface EnqueueOptions {
+  concurrency?: number;
+  createdAt?: string;
+  chunk_group_id?: string;
+  chunk_index?: number;
+  chunk_total?: number;
+}
+
+export async function enqueue(root: string, plan: Plan, opts: EnqueueOptions = {}) {
   const concurrency = opts.concurrency !== undefined ? concurrencySchema.parse(opts.concurrency) : undefined;
-  const batch: Batch = {
+  const parsedPlan = planSchema.parse(plan);
+  const batch: Batch = batchSchema.parse({
     schema_version: 1,
     id: randomUUID(),
-    created_at: new Date().toISOString(),
+    created_at: opts.createdAt ?? new Date().toISOString(),
     ...(concurrency !== undefined ? { concurrency } : {}),
-    plan: planSchema.parse(plan),
-    jobs: plan.jobs.map(() => ({ status: 'queued' })),
-  };
+    ...(opts.chunk_group_id !== undefined ? { chunk_group_id: opts.chunk_group_id } : {}),
+    ...(opts.chunk_index !== undefined ? { chunk_index: opts.chunk_index } : {}),
+    ...(opts.chunk_total !== undefined ? { chunk_total: opts.chunk_total } : {}),
+    plan: parsedPlan,
+    jobs: parsedPlan.jobs.map(() => ({ status: 'queued' })),
+  });
   // Validate worst-case serialized size BEFORE touching .batches/ so unreadable batches can never be published.
   serializeBatchChecked(batch);
   await mkdir(batchesDir(root), { recursive: true, mode: 0o700 });
   await persist(root, batch);
   return batch;
+}
+
+export async function enqueueChunked(
+  root: string,
+  plans: readonly Plan[],
+  opts: { concurrency?: number; chunk_group_id?: string } = {},
+): Promise<{ chunk_group_id: string; batches: Batch[] }> {
+  if (!Array.isArray(plans) || plans.length === 0) {
+    throw new Error('Expected at least one plan to enqueue');
+  }
+  if (plans.length > 1000) {
+    throw new Error('Maximum 1000 chunks per chunked batch group');
+  }
+  const concurrency = opts.concurrency !== undefined ? concurrencySchema.parse(opts.concurrency) : undefined;
+  const chunkGroupId = opts.chunk_group_id
+    ? chunkGroupIdSchema.parse(opts.chunk_group_id)
+    : `chk_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  const createdAt = new Date().toISOString();
+  const total = plans.length;
+  const prepared: Batch[] = plans.map((rawPlan, idx) => {
+    const parsedPlan = planSchema.parse(rawPlan);
+    const batch = batchSchema.parse({
+      schema_version: 1,
+      id: randomUUID(),
+      created_at: createdAt,
+      ...(concurrency !== undefined ? { concurrency } : {}),
+      chunk_group_id: chunkGroupId,
+      chunk_index: idx + 1,
+      chunk_total: total,
+      plan: parsedPlan,
+      jobs: parsedPlan.jobs.map(() => ({ status: 'queued' })),
+    });
+    // Pre-validate serialized size of every chunk BEFORE writing any file.
+    serializeBatchChecked(batch);
+    return batch;
+  });
+
+  await mkdir(batchesDir(root), { recursive: true, mode: 0o700 });
+  const written: Batch[] = [];
+  try {
+    for (const batch of prepared) {
+      await persist(root, batch);
+      written.push(batch);
+    }
+  } catch (error) {
+    for (const batch of written) {
+      await rm(batchFile(root, batch.id), { force: true }).catch(() => {});
+    }
+    throw error;
+  }
+  return { chunk_group_id: chunkGroupId, batches: written };
 }
 
 // Lock the actual open file description in the child, then keep the parent's

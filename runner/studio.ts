@@ -4,9 +4,10 @@ import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { codeforcesContest, saveAgent, saveContest } from './author.js';
+import { coverageRerunRequestSchema } from './automation.js';
 import { Connections } from './connections.js';
 import { OjAccounts, type previewContest as defaultPreviewContest, type probeOjAccountSession as defaultProbeOjAccount } from './judges/index.js';
-import { executeJob, makePlan, type Plan } from './plan.js';
+import { chunkGroupIdSchema, executeJob, makeChunkedPlans, planSchema, type Plan } from './plan.js';
 import {
   buildGhostRace,
   buildRunReplay,
@@ -31,6 +32,7 @@ import {
   concurrencySchema,
   dispatch,
   enqueue,
+  enqueueChunked,
   getBatch,
   listBatches,
   lookupRun,
@@ -41,6 +43,7 @@ import {
   type QueueOptions,
 } from './queue.js';
 import { exportBatch, exportRun, rankResults, resultBundle, type Result } from './results.js';
+import { WorkspaceIndex } from './sqlite-index.js';
 import { loadStudioContest } from './contest-author.js';
 import { configError, configRoute, isConfigRoute, loadStudioAgent } from './studio-config-api.js';
 import { coverageResponseSchema, type CoverageCell } from './studio-contract.js';
@@ -209,7 +212,7 @@ const raceRequestSchema = z.strictObject({
 
 export interface StartStudioOptions {
   base?: string;
-  getImage?: Parameters<typeof makePlan>[2];
+  getImage?: NonNullable<Parameters<typeof makeChunkedPlans>[2]>['getImage'];
   queue?: QueueOptions;
   store?: Connections;
   ojAccounts?: OjAccounts;
@@ -232,7 +235,10 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
   const pushDispatcher = opts.pushDispatcher ?? opts.queue?.pushDispatcher ?? new PushDispatcher(pushTargets);
   const ssePollMs = Math.max(50, Math.min(5_000, Math.floor(opts.ssePollMs ?? 750)));
   const sseDrainTimeoutMs = Math.max(50, Math.min(60_000, Math.floor(opts.sseDrainTimeoutMs ?? DEFAULT_SSE_DRAIN_TIMEOUT_MS)));
-  const plans = new Map<string, Plan>();
+  type StoredPlanEntry =
+    | { chunked: false; plan: Plan }
+    | { chunked: true; chunk_group_id: string; plans: Plan[] };
+  const plans = new Map<string, StoredPlanEntry>();
   const control = new AbortController();
   const sseResponses = new Set<ServerResponse>();
   let worker: Promise<unknown> | undefined;
@@ -240,10 +246,36 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
   let host = '';
   const json = (res: ServerResponse, data: unknown, status = 200) => reply(res, status, JSON.stringify(data));
 
-  const launch = async (start: () => Promise<string>, concurrency?: number) => {
+  const serializePlanJobs = (plan: Plan) =>
+    plan.jobs.map(({
+      agent_id, agent_name, agent_revision, contest_id, contest_title, contest_revision,
+      data_version, protocol_preset, protocol_sha256, speed_tier, repeat_index, repeat_total,
+    }) => ({
+      agent_id,
+      ...(agent_name ? { agent_name } : {}),
+      agent_revision,
+      contest_id,
+      contest_title: contest_title ?? contest_id,
+      ...(contest_revision ? { contest_revision } : {}),
+      data_version,
+      ...(protocol_preset ? { protocol_preset } : {}),
+      protocol_sha256: protocol_sha256 ?? plan.protocol_sha256,
+      ...(speed_tier ? { speed_tier } : {}),
+      ...(repeat_index !== undefined ? { repeat_index } : {}),
+      ...(repeat_total !== undefined ? { repeat_total } : {}),
+    }));
+
+  const storePlanEntry = (entry: StoredPlanEntry): string => {
+    while (plans.size >= 8) plans.delete(plans.keys().next().value!);
+    const token = randomUUID();
+    plans.set(token, entry);
+    return token;
+  };
+
+  const launchSequence = async (start: () => Promise<string[]>, concurrency?: number): Promise<string[]> => {
     if (worker || control.signal.aborted) throw new HttpError(409, 'Studio is already running a batch or shutting down');
     lastError = null;
-    const id = start();
+    const idsPromise = start();
     const loadStudioInputs = async (contestFile: string, agentFile: string, inputStore?: Connections) => ({
       ...await loadStudioContest(root, base, contestFile),
       ...((await loadStudioAgent(base, root, agentFile, inputStore ?? store)).loaded),
@@ -254,18 +286,28 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
       loadContest: (file: string) => loadStudioContest(root, base, file),
       loadInputs: loadStudioInputs,
     };
-    const task = id.then(batchId => dispatch(root, batchId, control.signal, {
-      ...opts.queue,
-      store,
-      ojAccounts,
-      pushDispatcher,
-      inputLoaders,
-      execute: opts.queue?.execute ?? ((plan, job, jobOpts) => executeJob(plan, job, { ...jobOpts, loadInputs: loadStudioInputs })),
-      ...(concurrency !== undefined ? { concurrency } : {}),
-    }));
+    const task = idsPromise.then(async batchIds => {
+      for (const batchId of batchIds) {
+        if (control.signal.aborted) break;
+        await dispatch(root, batchId, control.signal, {
+          ...opts.queue,
+          store,
+          ojAccounts,
+          pushDispatcher,
+          inputLoaders,
+          execute: opts.queue?.execute ?? ((plan, job, jobOpts) => executeJob(plan, job, { ...jobOpts, loadInputs: loadStudioInputs })),
+          ...(concurrency !== undefined ? { concurrency } : {}),
+        });
+      }
+    });
     worker = task.catch(error => { lastError = error instanceof Error ? error.message : 'Batch failed'; })
       .finally(() => { worker = undefined; });
-    return id;
+    return idsPromise;
+  };
+
+  const launch = async (start: () => Promise<string>, concurrency?: number) => {
+    const ids = await launchSequence(async () => [await start()], concurrency);
+    return ids[0]!;
   };
 
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (req, res) => {
@@ -299,7 +341,7 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
               previewContest: opts.previewContest,
               probeOjAccount: opts.probeOjAccount,
             },
-            () => body(req, 512 * 1024),
+            () => body(req, path === '/api/preflight' || path === '/api/matrix' ? 4 * 1024 * 1024 : 512 * 1024),
           );
           return json(res, result.data, result.status);
         } catch (error) {
@@ -437,44 +479,195 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
       if (req.method === 'POST' && path === '/api/plan') {
         const loadAgentForStudio = async (file: string, inputStore?: Connections) =>
           (await loadStudioAgent(base, root, file, inputStore ?? store)).loaded;
-        const plan = await makePlan(await body(req), base, opts.getImage, store, {
-          loadAgent: loadAgentForStudio,
-          loadContest: (file: string) => loadStudioContest(root, base, file),
+        const payload = await body(req, 8 * 1024 * 1024);
+        const result = await makeChunkedPlans(payload, base, {
+          getImage: opts.getImage,
+          store,
+          loaders: {
+            loadAgent: loadAgentForStudio,
+            loadContest: (file: string) => loadStudioContest(root, base, file),
+          },
         });
-        while (plans.size >= 8) plans.delete(plans.keys().next().value!);
-        const token = randomUUID();
-        plans.set(token, plan);
+        if (!result.chunked) {
+          const plan = result.chunks[0]!.plan;
+          const token = storePlanEntry({ chunked: false, plan });
+          return json(res, {
+            token,
+            jobs: serializePlanJobs(plan),
+          });
+        }
+        const chunkPlans = result.chunks.map(c => c.plan);
+        const token = storePlanEntry({
+          chunked: true,
+          chunk_group_id: result.chunk_group_id!,
+          plans: chunkPlans,
+        });
         return json(res, {
           token,
-          jobs: plan.jobs.map(({
-            agent_id, agent_name, agent_revision, contest_id, contest_title, contest_revision,
-            data_version, protocol_preset, protocol_sha256, speed_tier, repeat_index, repeat_total,
-          }) => ({
-            agent_id,
-            ...(agent_name ? { agent_name } : {}),
-            agent_revision,
-            contest_id,
-            contest_title: contest_title ?? contest_id,
-            ...(contest_revision ? { contest_revision } : {}),
-            data_version,
-            ...(protocol_preset ? { protocol_preset } : {}),
-            protocol_sha256: protocol_sha256 ?? plan.protocol_sha256,
-            ...(speed_tier ? { speed_tier } : {}),
-            ...(repeat_index !== undefined ? { repeat_index } : {}),
-            ...(repeat_total !== undefined ? { repeat_total } : {}),
+          jobs: serializePlanJobs(chunkPlans[0]!),
+          chunked: true,
+          chunk_group_id: result.chunk_group_id!,
+          chunk_count: result.chunk_count,
+          total_cells: result.total_cells,
+          total_jobs: result.total_jobs,
+          chunks: result.chunks.map(c => ({
+            chunk_index: c.chunk_index,
+            chunk_total: c.chunk_total,
+            cell_count: c.cell_count,
+            job_count: c.job_count,
+            jobs: serializePlanJobs(c.plan),
+            plan: c.plan,
           })),
+          plan: chunkPlans[0]!,
+          plans: chunkPlans,
         });
       }
 
-      if (req.method === 'POST' && path === '/api/batches') {
-        const payload = await body(req);
-        const { token, concurrency: rawConcurrency } = payload;
-        const plan = typeof token === 'string' ? plans.get(token) : undefined;
-        if (!plan) throw new HttpError(400, 'Preview the plan again');
+      if (req.method === 'POST' && (path === '/api/batches' || path === '/api/batches/chunked')) {
+        const payload = await body(req, 16 * 1024 * 1024);
+        const { token, plans: rawPlans, chunk_group_id: rawChunkGroupId, concurrency: rawConcurrency } = payload;
         const concurrency = rawConcurrency !== undefined ? concurrencySchema.parse(rawConcurrency) : undefined;
-        const id = await launch(async () => (await enqueue(root, plan, { concurrency })).id, concurrency);
+
+        if (rawPlans !== undefined) {
+          const parsedPlans = z.array(planSchema).min(1).max(1000).parse(rawPlans);
+          const validatedGroupId = rawChunkGroupId !== undefined ? chunkGroupIdSchema.parse(rawChunkGroupId) : undefined;
+          // Enforce Studio workspace confinement for every unique input path in submitted plans.
+          const checkedAgents = new Set<string>();
+          const checkedContests = new Set<string>();
+          for (const plan of parsedPlans) {
+            for (const job of plan.jobs) {
+              if (!checkedAgents.has(job.agent_path)) {
+                await loadStudioAgent(base, root, job.agent_path, store);
+                checkedAgents.add(job.agent_path);
+              }
+              if (!checkedContests.has(job.contest_path)) {
+                await loadStudioContest(root, base, job.contest_path);
+                checkedContests.add(job.contest_path);
+              }
+            }
+          }
+          let chunkGroupId = validatedGroupId;
+          const batchIds = await launchSequence(async () => {
+            const enqueued = await enqueueChunked(root, parsedPlans, {
+              concurrency,
+              ...(validatedGroupId ? { chunk_group_id: validatedGroupId } : {}),
+            });
+            chunkGroupId = enqueued.chunk_group_id;
+            return enqueued.batches.map(b => b.id);
+          }, concurrency);
+          return json(res, {
+            id: batchIds[0]!,
+            batch_ids: batchIds,
+            chunk_group_id: chunkGroupId,
+            chunk_count: batchIds.length,
+          }, 202);
+        }
+
+        const entry = typeof token === 'string' ? plans.get(token) : undefined;
+        if (!entry) throw new HttpError(400, 'Preview the plan again');
+
+        if (!entry.chunked) {
+          const id = await launch(async () => (await enqueue(root, entry.plan, { concurrency })).id, concurrency);
+          plans.delete(token as string);
+          if (path === '/api/batches/chunked') {
+            return json(res, { id, batch_ids: [id], chunk_count: 1 }, 202);
+          }
+          return json(res, { id }, 202);
+        }
+
+        const batchIds = await launchSequence(async () => {
+          const enqueued = await enqueueChunked(root, entry.plans, {
+            concurrency,
+            chunk_group_id: entry.chunk_group_id,
+          });
+          return enqueued.batches.map(b => b.id);
+        }, concurrency);
         plans.delete(token as string);
-        return json(res, { id }, 202);
+        return json(res, {
+          id: batchIds[0]!,
+          batch_ids: batchIds,
+          chunk_group_id: entry.chunk_group_id,
+          chunk_count: batchIds.length,
+        }, 202);
+      }
+
+      if (req.method === 'POST' && path === '/api/coverage/rerun-plan') {
+        const input = coverageRerunRequestSchema.parse(await body(req, 8 * 1024 * 1024));
+        let cells = input.cells;
+        if (!cells) {
+          const index = new WorkspaceIndex(root);
+          try {
+            await index.sync({ base, root, store });
+            const diff = index.findUncoveredCells({
+              agentIds: input.agent_ids,
+              contestIds: input.contest_ids,
+              minRepeats: input.min_repeats,
+              includeVoid: input.include_void,
+              maxCells: 50_000,
+            });
+            cells = diff.cells.map(gap => ({
+              agent: gap.agent,
+              contest: gap.contest,
+              ...(gap.missing_repeats > 1 ? { repeats: Math.min(20, gap.missing_repeats) } : {}),
+            }));
+          } finally {
+            index.close();
+          }
+        }
+        if (cells.length === 0) {
+          return json(res, {
+            empty: true,
+            chunked: false,
+            chunk_count: 0,
+            total_cells: 0,
+            total_jobs: 0,
+            chunks: [],
+          });
+        }
+        const loadAgentForStudio = async (file: string, inputStore?: Connections) =>
+          (await loadStudioAgent(base, root, file, inputStore ?? store)).loaded;
+        const result = await makeChunkedPlans(
+          {
+            schema_version: 2,
+            cells,
+            ...(input.chunk_size !== undefined ? { chunk_size: input.chunk_size } : {}),
+          },
+          base,
+          {
+            getImage: opts.getImage,
+            store,
+            loaders: {
+              loadAgent: loadAgentForStudio,
+              loadContest: (file: string) => loadStudioContest(root, base, file),
+            },
+          },
+        );
+        const chunkPlans = result.chunks.map(c => c.plan);
+        const token = storePlanEntry(
+          result.chunked
+            ? { chunked: true, chunk_group_id: result.chunk_group_id!, plans: chunkPlans }
+            : { chunked: false, plan: chunkPlans[0]! },
+        );
+        return json(res, {
+          empty: false,
+          token,
+          chunked: result.chunked,
+          ...(result.chunk_group_id ? { chunk_group_id: result.chunk_group_id } : {}),
+          chunk_count: result.chunk_count,
+          total_cells: result.total_cells,
+          total_jobs: result.total_jobs,
+          jobs: serializePlanJobs(chunkPlans[0]!),
+          chunks: result.chunks.map(c => ({
+            chunk_index: c.chunk_index,
+            chunk_total: c.chunk_total,
+            cell_count: c.cell_count,
+            job_count: c.job_count,
+            jobs: serializePlanJobs(c.plan),
+            plan: c.plan,
+          })),
+          plan: chunkPlans[0]!,
+          ...(result.chunked ? { plans: chunkPlans } : {}),
+        });
       }
 
       const batch = path.match(/^\/api\/batches\/([^/]+)\/(stop|resume)$/);

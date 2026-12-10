@@ -38,6 +38,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { EmptyState } from '@/components/empty-state';
 import { AnimatedPanel, PANEL_TRANSITION } from '@/design-system/motion';
 import { SegmentedTabs } from '@/design-system/segmented-tabs';
+import { DEFAULT_VIRTUAL_THRESHOLD, VirtualList } from '@/design-system/virtual-list';
 import {
   CANONICAL_SCORING_MODES,
   CANONICAL_SPEED_TIERS,
@@ -1016,13 +1017,22 @@ export function ConfigLibrary({
               }
             />
           ) : resolvedViewMode === 'flat' ? (
-            <div className="divide-y divide-border-subtle">
-              {filteredAgents.map(agent => renderAgentRow(agent, false))}
-            </div>
+            <VirtualList
+              items={filteredAgents}
+              estimateSize={74}
+              maxHeight={620}
+              getKey={agent => agent.path}
+              renderItem={agent => renderAgentRow(agent, false)}
+              listClassName="divide-y divide-border-subtle"
+              testId="agents-flat-list"
+              ariaLabel="Agent 配置列表"
+              itemLabel="个 Agent"
+            />
           ) : (
             <div className="divide-y divide-border" data-testid="agents-grouped-list">
               {agentGroups.map(group => {
                 const collapsed = collapsedAgentGroups.has(group.key);
+                const isLargeGroup = group.items.length > DEFAULT_VIRTUAL_THRESHOLD;
                 return (
                   <section key={group.key} data-testid={`agent-group-${group.key}`}>
                     <button
@@ -1079,10 +1089,19 @@ export function ConfigLibrary({
                       </div>
                     </button>
 
-                    {reducedMotion ? (
+                    {reducedMotion || isLargeGroup ? (
                       !collapsed && (
-                        <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                          {group.items.map(agent => renderAgentRow(agent, true))}
+                        <div className="border-t border-border-subtle bg-surface">
+                          <VirtualList
+                            items={group.items}
+                            estimateSize={74}
+                            maxHeight={480}
+                            getKey={agent => agent.path}
+                            renderItem={agent => renderAgentRow(agent, true)}
+                            listClassName="divide-y divide-border-subtle"
+                            testId={`agent-group-list-${group.key}`}
+                            itemLabel="个变体"
+                          />
                         </div>
                       )
                     ) : (
@@ -1131,13 +1150,22 @@ export function ConfigLibrary({
               }
             />
           ) : resolvedViewMode === 'flat' ? (
-            <div className="divide-y divide-border-subtle">
-              {filteredContests.map(contest => renderContestRow(contest, false))}
-            </div>
+            <VirtualList
+              items={filteredContests}
+              estimateSize={74}
+              maxHeight={620}
+              getKey={contest => contest.path}
+              renderItem={contest => renderContestRow(contest, false)}
+              listClassName="divide-y divide-border-subtle"
+              testId="contests-flat-list"
+              ariaLabel="Contest 配置列表"
+              itemLabel="场赛事"
+            />
           ) : (
             <div className="divide-y divide-border" data-testid="contests-grouped-list">
               {contestGroups.map(group => {
                 const collapsed = collapsedContestGroups.has(group.key);
+                const isLargeGroup = group.items.length > DEFAULT_VIRTUAL_THRESHOLD;
                 return (
                   <section key={group.key} data-testid={`contest-group-${group.key}`}>
                     <button
@@ -1177,10 +1205,19 @@ export function ConfigLibrary({
                       </div>
                     </button>
 
-                    {reducedMotion ? (
+                    {reducedMotion || isLargeGroup ? (
                       !collapsed && (
-                        <div className="divide-y divide-border-subtle border-t border-border-subtle bg-surface">
-                          {group.items.map(contest => renderContestRow(contest, true))}
+                        <div className="border-t border-border-subtle bg-surface">
+                          <VirtualList
+                            items={group.items}
+                            estimateSize={74}
+                            maxHeight={480}
+                            getKey={contest => contest.path}
+                            renderItem={contest => renderContestRow(contest, true)}
+                            listClassName="divide-y divide-border-subtle"
+                            testId={`contest-group-list-${group.key}`}
+                            itemLabel="场赛事"
+                          />
                         </div>
                       )
                     ) : (

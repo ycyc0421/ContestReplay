@@ -10,10 +10,12 @@ import {
   modelKey,
   resolveOjAccountPolicy,
   selectMatchingOjAccounts,
+  sha256,
   type Inputs,
   type OjAccountPolicyResolution,
   type RemoteJudgeConfig,
 } from './config.js';
+import { canonical } from './serialization.js';
 import { imageFor, inspectImage } from './docker.js';
 import type { Connections } from './connections.js';
 import { speedTierSchema } from './harnesses.js';
@@ -27,22 +29,47 @@ const path = z.string().trim().min(1).max(4096);
 const absPath = path.refine(isAbsolute, 'expected an absolute path');
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const imageRef = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const MAX_PLAN_CELLS = 1000;
 const MAX_PLAN_JOBS = 5000;
+const MAX_CHUNKED_CELLS = 50_000;
+export const DEFAULT_MAX_CELLS_PER_CHUNK = MAX_PLAN_CELLS;
+export const DEFAULT_MAX_JOBS_PER_CHUNK = MAX_PLAN_JOBS;
+export const chunkGroupIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+export const chunkSizeSchema = z.number().int().min(1).max(MAX_PLAN_CELLS);
 const axisSpecSchema = z.strictObject({ schema_version: z.literal(1),
   agents: z.array(path).min(1).max(100), contests: z.array(path).min(1).max(100),
-}).refine(s => s.agents.length * s.contests.length <= 1000, 'maximum 1000 jobs');
-const cellSchema = z.strictObject({
+}).refine(s => s.agents.length * s.contests.length <= MAX_PLAN_CELLS, `maximum ${MAX_PLAN_CELLS} jobs`);
+export const cellSchema = z.strictObject({
   agent: path,
   contest: path,
   repeats: z.number().int().min(1).max(20).optional(),
 });
+export type MatrixCell = z.infer<typeof cellSchema>;
 const cellsSpecSchema = z.strictObject({
   schema_version: z.literal(2),
-  cells: z.array(cellSchema).min(1).max(1000),
+  cells: z.array(cellSchema).min(1).max(MAX_PLAN_CELLS),
 })
   .refine(s => new Set(s.cells.map(cell => JSON.stringify([cell.agent, cell.contest]))).size === s.cells.length, 'duplicate matrix cell')
   .refine(s => s.cells.reduce((sum, cell) => sum + (cell.repeats ?? 1), 0) <= MAX_PLAN_JOBS, `maximum ${MAX_PLAN_JOBS} jobs`);
 export const specSchema = z.union([axisSpecSchema, cellsSpecSchema]);
+
+const chunkedAxisSpecSchema = z.strictObject({
+  schema_version: z.literal(1),
+  agents: z.array(path).min(1).max(1000),
+  contests: z.array(path).min(1).max(5000),
+  chunk_size: chunkSizeSchema.optional(),
+}).refine(s => s.agents.length * s.contests.length <= MAX_CHUNKED_CELLS, `maximum ${MAX_CHUNKED_CELLS} cells`);
+
+const chunkedCellsSpecSchema = z.strictObject({
+  schema_version: z.literal(2),
+  cells: z.array(cellSchema).min(1).max(MAX_CHUNKED_CELLS),
+  chunk_size: chunkSizeSchema.optional(),
+}).refine(
+  s => new Set(s.cells.map(cell => JSON.stringify([cell.agent, cell.contest]))).size === s.cells.length,
+  'duplicate matrix cell',
+);
+
+export const chunkedSpecSchema = z.union([chunkedAxisSpecSchema, chunkedCellsSpecSchema]);
 export const planJobSchema = z.strictObject({
   image: imageRef, harness: z.enum(['builtin-responses', 'codex']), model_family_id: z.string().optional(),
   agent_path: absPath, agent_id: z.string().min(1), agent_name: z.string().min(1).max(120).optional(),
@@ -219,6 +246,304 @@ export async function makePlan(
   }) : agents.flatMap(agent => contests.map(contest => buildJob(agent, contest)));
   return planSchema.parse({ schema_version: 2, protocol_sha256: protocolDigest, jobs });
 }
+export interface MatrixCellChunk {
+  chunk_index: number;
+  chunk_total: number;
+  cell_count: number;
+  job_count: number;
+  cells: MatrixCell[];
+}
+
+export interface ChunkMatrixCellsOptions {
+  maxCellsPerChunk?: number;
+  maxJobsPerChunk?: number;
+}
+
+/**
+ * Partitions an arbitrarily large list of matrix cells into deterministic bounded chunks,
+ * rejecting duplicate (agent, contest) pairs and strictly keeping each cell's entire repeat
+ * group inside a single chunk.
+ */
+export function chunkMatrixCells(
+  rawCells: ReadonlyArray<MatrixCell>,
+  opts: ChunkMatrixCellsOptions = {},
+): MatrixCellChunk[] {
+  const maxCells = opts.maxCellsPerChunk ?? DEFAULT_MAX_CELLS_PER_CHUNK;
+  const maxJobs = opts.maxJobsPerChunk ?? DEFAULT_MAX_JOBS_PER_CHUNK;
+  if (!Number.isInteger(maxCells) || maxCells < 1 || maxCells > MAX_PLAN_CELLS) {
+    throw new Error(`maxCellsPerChunk must be an integer between 1 and ${MAX_PLAN_CELLS}`);
+  }
+  if (!Number.isInteger(maxJobs) || maxJobs < 1 || maxJobs > MAX_PLAN_JOBS) {
+    throw new Error(`maxJobsPerChunk must be an integer between 1 and ${MAX_PLAN_JOBS}`);
+  }
+  if (!Array.isArray(rawCells) || rawCells.length === 0) {
+    throw new Error('Expected at least one matrix cell');
+  }
+  if (rawCells.length > MAX_CHUNKED_CELLS) {
+    throw new Error(`Maximum ${MAX_CHUNKED_CELLS} matrix cells supported per chunked schedule`);
+  }
+
+  const seen = new Set<string>();
+  const validatedCells: MatrixCell[] = [];
+  for (const rawCell of rawCells) {
+    const cell = cellSchema.parse(rawCell);
+    const key = JSON.stringify([cell.agent, cell.contest]);
+    if (seen.has(key)) {
+      throw new Error(`Duplicate matrix cell: ${cell.agent} × ${cell.contest}`);
+    }
+    seen.add(key);
+    const cellJobs = cell.repeats ?? 1;
+    if (cellJobs > maxJobs) {
+      throw new Error(`Cell repeat count (${cellJobs}) exceeds maxJobsPerChunk (${maxJobs})`);
+    }
+    validatedCells.push(cell);
+  }
+
+  const buckets: Array<{ cells: MatrixCell[]; job_count: number }> = [];
+  let currentCells: MatrixCell[] = [];
+  let currentJobs = 0;
+
+  for (const cell of validatedCells) {
+    const cellJobs = cell.repeats ?? 1;
+    if (
+      currentCells.length > 0 &&
+      (currentCells.length + 1 > maxCells || currentJobs + cellJobs > maxJobs)
+    ) {
+      buckets.push({ cells: currentCells, job_count: currentJobs });
+      currentCells = [];
+      currentJobs = 0;
+    }
+    currentCells.push(cell);
+    currentJobs += cellJobs;
+  }
+  if (currentCells.length > 0) {
+    buckets.push({ cells: currentCells, job_count: currentJobs });
+  }
+
+  const totalChunks = buckets.length;
+  return buckets.map((bucket, idx) => ({
+    chunk_index: idx + 1,
+    chunk_total: totalChunks,
+    cell_count: bucket.cells.length,
+    job_count: bucket.job_count,
+    cells: bucket.cells,
+  }));
+}
+
+export interface PlanChunk {
+  chunk_index: number;
+  chunk_total: number;
+  cell_count: number;
+  job_count: number;
+  plan: Plan;
+}
+
+export interface ChunkedPlansResult {
+  chunked: boolean;
+  chunk_group_id?: string;
+  total_cells: number;
+  total_jobs: number;
+  chunk_count: number;
+  chunks: PlanChunk[];
+}
+
+export interface MakeChunkedPlansOptions {
+  getImage?: typeof inspectImage;
+  store?: Connections;
+  loaders?: Partial<PlanInputLoaders>;
+  chunkSize?: number;
+  maxJobsPerChunk?: number;
+}
+
+export async function makeChunkedPlans(
+  raw: unknown,
+  base: string,
+  opts: MakeChunkedPlansOptions = {},
+): Promise<ChunkedPlansResult> {
+  const loadAgentImpl = opts.loaders?.loadAgent ?? loadAgent;
+  const loadContestImpl = opts.loaders?.loadContest ?? loadContest;
+  const getImage = opts.getImage ?? inspectImage;
+  const store = opts.store;
+  const spec = chunkedSpecSchema.parse(raw);
+
+  const normalizedCells: MatrixCell[] = 'cells' in spec
+    ? spec.cells
+    : spec.agents.flatMap(agent => spec.contests.map(contest => ({ agent, contest })));
+
+  // Resolve and deduplicate cell coordinates relative to base before chunking.
+  const seenResolvedCells = new Set<string>();
+  const resolvedCells: Array<MatrixCell & { agentAbs: string; contestAbs: string }> = [];
+  const uniqueAgentEntries: string[] = [];
+  const seenAgentAbs = new Map<string, string>();
+  const uniqueContestEntries: string[] = [];
+  const seenContestAbs = new Map<string, string>();
+
+  if (!('cells' in spec)) {
+    const resolvedAgents = spec.agents.map(entry => resolve(base, entry));
+    if (new Set(resolvedAgents).size !== resolvedAgents.length) {
+      throw new Error('Duplicate input paths in a matrix axis');
+    }
+    const resolvedContests = spec.contests.map(entry => resolve(base, entry));
+    if (new Set(resolvedContests).size !== resolvedContests.length) {
+      throw new Error('Duplicate input paths in a matrix axis');
+    }
+  }
+
+  for (const cell of normalizedCells) {
+    const agentAbs = resolve(base, cell.agent);
+    const contestAbs = resolve(base, cell.contest);
+    const pairKey = JSON.stringify([agentAbs, contestAbs]);
+    if (seenResolvedCells.has(pairKey)) {
+      throw new Error(`Duplicate matrix cell: ${cell.agent} × ${cell.contest}`);
+    }
+    seenResolvedCells.add(pairKey);
+    if (!seenAgentAbs.has(agentAbs)) {
+      seenAgentAbs.set(agentAbs, cell.agent);
+      uniqueAgentEntries.push(agentAbs);
+    }
+    if (!seenContestAbs.has(contestAbs)) {
+      seenContestAbs.set(contestAbs, cell.contest);
+      uniqueContestEntries.push(contestAbs);
+    }
+    resolvedCells.push({ ...cell, agentAbs, contestAbs });
+  }
+
+  const images = new Map<string, string>();
+  const agentsByPath = new Map<string, {
+    input: AgentInput;
+    entry: Pick<PlanJob, 'agent_path' | 'agent_id' | 'agent_name' | 'speed_tier' | 'credential_source' | 'agent_revision' | 'agent_sha256' | 'profile_sha256' | 'native_sha256' | 'effective_sha256' | 'image' | 'harness' | 'model_family_id'>;
+  }>();
+  const agentRevisionKeys = new Set<string>();
+
+  for (const file of uniqueAgentEntries) {
+    const input = await loadAgentImpl(file, store);
+    assertHarnessProtocolCompatible(input.profile);
+    const { harness, model_family_id } = input.profile;
+    let image: string | undefined = images.get(harness);
+    if (!image) {
+      image = await getImage(imageFor(harness));
+      images.set(harness, image);
+    }
+    const entry = {
+      agent_path: file,
+      agent_id: input.agent.agent_id,
+      ...(input.agentName ? { agent_name: input.agentName } : {}),
+      speed_tier: input.speedTier,
+      credential_source: credentialSourceFor(input),
+      agent_revision: agentRevision(input, image),
+      image,
+      harness,
+      ...(model_family_id ? { model_family_id } : {}),
+      agent_sha256: input.agentDigest,
+      profile_sha256: input.profileDigest,
+      effective_sha256: input.effectiveDigest,
+      ...(input.nativeDigest ? { native_sha256: input.nativeDigest } : {}),
+    };
+    const revKey = JSON.stringify([entry.agent_id, entry.agent_revision, entry.speed_tier ?? 'standard']);
+    if (agentRevisionKeys.has(revKey)) {
+      throw new Error('Duplicate Agent or Contest revision in a matrix axis');
+    }
+    agentRevisionKeys.add(revKey);
+    agentsByPath.set(file, { input, entry });
+  }
+
+  const contestsByPath = new Map<string, Pick<PlanJob, 'contest_path' | 'contest_id' | 'contest_title' | 'data_version' | 'contest_revision' | 'contest_sha256' | 'protocol_preset' | 'protocol_sha256'>>();
+  const compatibility = new Map<string, Inputs['contest']>();
+  const contestRevisionKeys = new Set<string>();
+
+  for (const file of uniqueContestEntries) {
+    const input = await loadContestImpl(file);
+    compatibility.set(file, input.contest);
+    const preset = resolveProtocolPreset(input.contest.rules);
+    const entry = {
+      contest_path: file,
+      contest_id: input.contest.contest_id,
+      contest_title: input.contest.title || input.contest.contest_id,
+      data_version: input.contest.data_version,
+      contest_revision: input.contestRevision,
+      contest_sha256: input.contestDigest,
+      protocol_preset: preset,
+      protocol_sha256: protocolDigestForPreset(preset),
+    };
+    const revKey = JSON.stringify([entry.contest_id, entry.data_version, entry.contest_sha256]);
+    if (contestRevisionKeys.has(revKey)) {
+      throw new Error('Duplicate Agent or Contest revision in a matrix axis');
+    }
+    contestRevisionKeys.add(revKey);
+    contestsByPath.set(file, entry);
+  }
+
+  const maxCellsPerChunk = opts.chunkSize ?? spec.chunk_size ?? DEFAULT_MAX_CELLS_PER_CHUNK;
+  const maxJobsPerChunk = opts.maxJobsPerChunk ?? DEFAULT_MAX_JOBS_PER_CHUNK;
+  const cellChunks = chunkMatrixCells(
+    resolvedCells.map(({ agentAbs, contestAbs, repeats }) => ({
+      agent: agentAbs,
+      contest: contestAbs,
+      ...(repeats !== undefined ? { repeats } : {}),
+    })),
+    { maxCellsPerChunk, maxJobsPerChunk },
+  );
+
+  const chunks: PlanChunk[] = cellChunks.map(chunk => {
+    const jobs: PlanJob[] = chunk.cells.flatMap(cell => {
+      const agent = agentsByPath.get(cell.agent);
+      const contest = contestsByPath.get(cell.contest);
+      if (!agent || !contest) throw new Error('Matrix cell references an unknown input');
+      assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
+      if (cell.repeats === undefined) {
+        return [{ ...agent.entry, ...contest }];
+      }
+      const total = cell.repeats;
+      return Array.from({ length: total }, (_, idx) => ({
+        ...agent.entry,
+        ...contest,
+        repeat_index: idx + 1,
+        repeat_total: total,
+      }));
+    });
+    const plan = planSchema.parse({
+      schema_version: 2,
+      protocol_sha256: protocolDigest,
+      jobs,
+    });
+    return {
+      chunk_index: chunk.chunk_index,
+      chunk_total: chunk.chunk_total,
+      cell_count: chunk.cell_count,
+      job_count: plan.jobs.length,
+      plan,
+    };
+  });
+
+  const totalCells = resolvedCells.length;
+  const totalJobs = chunks.reduce((sum, item) => sum + item.job_count, 0);
+  const chunked = chunks.length > 1;
+  const chunkGroupId = chunked
+    ? `chk_${sha256(canonical({
+        protocol_sha256: protocolDigest,
+        chunk_total: chunks.length,
+        chunks: chunks.map(c => c.plan.jobs.map(j => [
+          j.agent_id,
+          j.agent_revision,
+          j.contest_id,
+          j.data_version,
+          j.contest_sha256,
+          j.repeat_index ?? null,
+          j.repeat_total ?? null,
+        ])),
+      })).slice(0, 24)}`
+    : undefined;
+
+  return {
+    chunked,
+    ...(chunkGroupId ? { chunk_group_id: chunkGroupId } : {}),
+    total_cells: totalCells,
+    total_jobs: totalJobs,
+    chunk_count: chunks.length,
+    chunks,
+  };
+}
+
 export async function planFromFile(file: string) {
   return makePlan(await readJson(file), dirname(resolve(file)));
 }

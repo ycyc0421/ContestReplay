@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ConnectionError, Connections, createConnectionSchema, rotateConnectionSchema } from './connections.js';
 import { loadAgent, loadContest, modelKey } from './config.js';
@@ -15,17 +15,19 @@ import { dispatch, enqueue, getBatch, listBatches, lookupRun, readRunLog, reques
 import {
   batchApplyAgents,
   batchImportContests,
+  contestIfExistsSchema,
   exportSchemas,
   generateAgentVariants,
   ifExistsSchema,
   schemaTargetSchema,
+  type ContestIfExistsMode,
   type IfExistsMode,
   type SchemaTarget,
 } from './automation.js';
 import { OjAccountError, OjAccounts, ojPlatformSchema } from './oj-accounts.js';
 import { checkPdfLimits, inspectPdf, synthesizeTextContestPdf } from './pdf-synth.js';
 import { PushDispatcher, PushTargetError, PushTargets, pushAuthModeSchema } from './push.js';
-import { toBatchSpec, WorkspaceIndex } from './sqlite-index.js';
+import { toBatchSpec, toChunkedBatchSpecs, WorkspaceIndex } from './sqlite-index.js';
 import { serveWorkbenchMcp } from './mcp-server.js';
 
 const usage = `Usage:
@@ -33,7 +35,7 @@ const usage = `Usage:
   cr contest init <contest.json> --pdf <relative-path> --answers <relative-path> [--id <id>] [--title <title>]
   cr contest import-codeforces <contest.json> --contest <number> --pdf <path> --handle <handle> --languages <json>
   cr contest validate <contest.json>
-  cr contest batch-import <file.json> [--workspace <dir>] [--base <dir>] [--dry-run] [--if-exists skip|error|overwrite] [--json]
+  cr contest batch-import <file.json> [--workspace <dir>] [--base <dir>] [--dry-run] [--if-exists skip|error|overwrite|bump-version] [--json]
   cr contest inspect-pdf <problems.pdf> [--preset short|cf-2h|icpc-5h] [--json]
   cr contest synth-pdf <spec.json> --out <problems.pdf> [--overwrite] [--allow-ascii-fallback] [--json]
   cr agent init <agent.toml|agent.yaml|agent.json> --id <id> --harness <kind> --model <model> --provider <id> [--name <label>] [--vendor <id>] [--speed-tier <standard|fast|ultrafast>] [--reasoning-effort <level>] [--service-tier <tier>] [--temperature <value>]
@@ -41,8 +43,8 @@ const usage = `Usage:
   cr agent validate <agent.toml|agent.yaml|agent.json>
   cr agent batch-apply <file.json> [--base <dir>] [--dry-run] [--if-exists skip|error|overwrite] [--json]
   cr agent variants <spec.json> [--base <dir>] [--dry-run] [--if-exists skip|error|overwrite] [--json]
-  cr schema export [--target all|agent|contest|batch|results] [--out <file>] [--json]
-  cr coverage [--workspace <dir>] [--base <dir>] [--agent <id>] [--contest <id>] [--missing-only] [--min-repeats <n>] [--emit-spec] [--json]
+  cr schema export [--target all|agent|contest|batch|results|automation] [--out <file>] [--json]
+  cr coverage [--workspace <dir>] [--base <dir>] [--agent <id>] [--contest <id>] [--missing-only] [--min-repeats <n>] [--emit-spec] [--chunk-size <n>] [--out <dir-or-file>] [--json]
   cr batch plan <batch.json> [--out <plan.json>]
   cr batch run <plan.json> [--workspace <dir>] [--json]
   cr batch resume <batch-id> [--workspace <dir>] [--json]
@@ -153,6 +155,12 @@ function classifyCliError(error: unknown, started: boolean, structured: boolean)
 function parseIfExists(raw: string | undefined): IfExistsMode {
   const res = ifExistsSchema.safeParse(raw ?? 'error');
   if (!res.success) throw new CliError('--if-exists must be one of: skip, error, overwrite', 3, 'validation_error');
+  return res.data;
+}
+
+function parseContestIfExists(raw: string | undefined): ContestIfExistsMode {
+  const res = contestIfExistsSchema.safeParse(raw ?? 'error');
+  if (!res.success) throw new CliError('--if-exists must be one of: skip, error, overwrite, bump-version', 3, 'validation_error');
   return res.data;
 }
 
@@ -421,7 +429,7 @@ async function main(args: string[]) {
       const { positionals, values: v } = parseArgs({ args: rest, allowPositionals: true, options: { target: str, out: str, json: bool } });
       if (positionals.length) throw new CliError(usage, 3, 'validation_error');
       const targetCheck = schemaTargetSchema.safeParse(v.target ?? 'all');
-      if (!targetCheck.success) throw new CliError('--target must be one of: all, agent, contest, batch, results', 3, 'validation_error');
+      if (!targetCheck.success) throw new CliError('--target must be one of: all, agent, contest, batch, results, automation', 3, 'validation_error');
       const exported = exportSchemas(targetCheck.data as SchemaTarget);
       if (v.out) {
         await writeFile(v.out, JSON.stringify(exported, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
@@ -483,12 +491,12 @@ async function main(args: string[]) {
           root: workdir(v.workspace),
           base: resolve(v.base ?? process.cwd()),
           dryRun: v['dry-run'],
-          ifExists: parseIfExists(v['if-exists']),
+          ifExists: parseContestIfExists(v['if-exists']),
           signal,
         }),
       );
       if (v.json) print(result);
-      else if (result.ok) console.log(`created=${result.created} overwritten=${result.overwritten} skipped=${result.skipped}${result.dry_run ? ' (dry-run)' : ''}`);
+      else if (result.ok) console.log(`created=${result.created} overwritten=${result.overwritten} bumped=${result.bumped} skipped=${result.skipped}${result.dry_run ? ' (dry-run)' : ''}`);
       else for (const err of result.errors) console.error(`${err.path.join('.') || '(root)'}: ${err.message}`);
       return result.ok ? 0 : 3;
     }
@@ -552,6 +560,8 @@ async function main(args: string[]) {
           'missing-only': bool,
           'min-repeats': str,
           'emit-spec': bool,
+          'chunk-size': str,
+          out: str,
           json: bool,
         },
       });
@@ -559,6 +569,10 @@ async function main(args: string[]) {
       const minRepeats = v['min-repeats'] === undefined ? 1 : Number(v['min-repeats']);
       if (!Number.isInteger(minRepeats) || minRepeats < 1 || minRepeats > 100) {
         throw new CliError('--min-repeats must be an integer between 1 and 100', 3, 'validation_error');
+      }
+      const chunkSize = v['chunk-size'] === undefined ? 1000 : Number(v['chunk-size']);
+      if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 1000) {
+        throw new CliError('--chunk-size must be an integer between 1 and 1000', 3, 'validation_error');
       }
       const root = workdir(v.workspace);
       const base = resolve(v.base ?? process.cwd());
@@ -568,19 +582,67 @@ async function main(args: string[]) {
         const agentIds = v.agent?.length ? v.agent : undefined;
         const contestIds = v.contest?.length ? v.contest : undefined;
         if (v['emit-spec']) {
-          const diff = index.findUncoveredCells({ agentIds, contestIds, minRepeats });
-          const spec = toBatchSpec(diff);
+          const diff = index.findUncoveredCells({ agentIds, contestIds, minRepeats, maxCells: 50_000 });
+          const chunked = toChunkedBatchSpecs(diff, { chunkSize });
+          const writtenFiles: string[] = [];
+          const emittedChunks: Array<typeof chunked.chunks[number] & { file?: string }> = chunked.chunks.map(c => ({ ...c }));
+
+          if (v.out && emittedChunks.length > 0) {
+            const targetPath = resolve(v.out);
+            const targetStat = await stat(targetPath).catch(() => undefined);
+            const treatAsFile =
+              emittedChunks.length === 1 &&
+              !targetStat?.isDirectory() &&
+              extname(targetPath).toLowerCase() === '.json';
+
+            if (treatAsFile) {
+              await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
+              await writeFile(targetPath, JSON.stringify(emittedChunks[0]!.spec, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+              emittedChunks[0]!.file = targetPath;
+              writtenFiles.push(targetPath);
+            } else {
+              const padWidth = Math.max(3, String(emittedChunks.length).length);
+              const isJsonStem = !targetStat?.isDirectory() && extname(targetPath).toLowerCase() === '.json';
+              const outDir = isJsonStem ? dirname(targetPath) : targetPath;
+              const stemPrefix = isJsonStem ? `${basename(targetPath, '.json')}.` : '';
+              await mkdir(outDir, { recursive: true, mode: 0o700 });
+              for (const chunk of emittedChunks) {
+                const idxStr = String(chunk.chunk_index).padStart(padWidth, '0');
+                const totStr = String(chunk.chunk_total).padStart(padWidth, '0');
+                const filePath = join(outDir, `${stemPrefix}chunk-${idxStr}-of-${totStr}.json`);
+                await writeFile(filePath, JSON.stringify(chunk.spec, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+                chunk.file = filePath;
+                writtenFiles.push(filePath);
+              }
+            }
+          }
+
           if (v.json) {
             print({
               ok: true,
               total_gaps: diff.total_gaps,
+              total_cells: chunked.total_cells,
+              total_jobs: chunked.total_jobs,
               waves_required: diff.waves_required,
               truncated: diff.truncated,
               incompatible_skipped: diff.incompatible_skipped,
-              batch_spec: spec,
+              chunk_size: chunkSize,
+              chunk_count: chunked.chunk_count,
+              batch_spec: emittedChunks[0]?.spec ?? null,
+              chunks: emittedChunks,
+              ...(writtenFiles.length > 0 ? { files: writtenFiles } : {}),
             });
+          } else if (writtenFiles.length > 0) {
+            for (const f of writtenFiles) console.log(f);
+          } else if (emittedChunks.length <= 1 && v['chunk-size'] === undefined) {
+            print(emittedChunks[0]?.spec ?? null);
           } else {
-            print(spec);
+            print({
+              total_cells: chunked.total_cells,
+              total_jobs: chunked.total_jobs,
+              chunk_count: chunked.chunk_count,
+              chunks: emittedChunks,
+            });
           }
           return 0;
         }

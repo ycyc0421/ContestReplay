@@ -342,17 +342,24 @@ export function CoveragePanel() {
                 按 Agent 稳定修订、Contest 数据版本与协议隔离统计；勾选缺口或作废项即可一键带入补跑。
               </p>
             </div>
-            <Button
-              type="button"
-              size="sm"
-              disabled={selectedCount === 0}
-              onClick={handleRerunSelected}
-              className="shrink-0 self-start sm:self-auto"
-            >
-              <span>带入新建批次补跑</span>
-              <span className="font-mono text-[11px] tabular-nums">({selectedCount})</span>
-              <ArrowRight className="size-3.5" />
-            </Button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              {selectedCount > 1000 && (
+                <Badge className="border-border-subtle bg-surface-subtle font-mono text-[10px] tabular-nums text-muted-foreground">
+                  将自动拆分为 {Math.ceil(selectedCount / 1000)} 个分片
+                </Badge>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                disabled={selectedCount === 0}
+                onClick={handleRerunSelected}
+                className="shrink-0"
+              >
+                <span>带入新建批次补跑</span>
+                <span className="font-mono text-[11px] tabular-nums">({selectedCount})</span>
+                <ArrowRight className="size-3.5" />
+              </Button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-b bg-muted/20 px-4 py-2.5">

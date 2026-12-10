@@ -27,6 +27,7 @@ export const protocolPresetInfoSchema = z.strictObject({
 });
 export const capabilitiesSchema = z.strictObject({
   schema_version: z.literal(1),
+  schema_endpoint: z.string().optional(),
   features: z.strictObject({
     agent_vendor: z.boolean(),
     agent_manifests: z.boolean(),
@@ -42,6 +43,9 @@ export const capabilitiesSchema = z.strictObject({
     preflight_doctor: z.boolean().optional(),
     variant_builder: z.boolean().optional(),
     parallel_batches: z.boolean().optional(),
+    batch_chunks: z.boolean().optional(),
+    schema_export: z.boolean().optional(),
+    contest_bump_version: z.boolean().optional(),
   }),
   manifest_formats: z.array(manifestFormatSchema).min(1),
   harnesses: z.array(z.strictObject({ id: z.string(), label: z.string(), version: z.string(), native_format: manifestFormatSchema,
@@ -179,10 +183,14 @@ export const studioJobSchema = z.strictObject({
   live_summary: liveSummarySchema.optional(),
   final_summary: finalSummarySchema.optional(),
 });
+export const chunkGroupIdContractSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 export const batchSummarySchema = z.strictObject({
   id: z.uuid(),
   created_at: z.iso.datetime(),
   concurrency: z.number().int().min(1).max(8).optional(),
+  chunk_group_id: chunkGroupIdContractSchema.optional(),
+  chunk_index: z.number().int().min(1).max(1000).optional(),
+  chunk_total: z.number().int().min(1).max(1000).optional(),
   jobs: z.array(studioJobSchema),
 });
 export const batchesResponseSchema = z.strictObject({
@@ -190,22 +198,64 @@ export const batchesResponseSchema = z.strictObject({
   error: z.string().nullable(),
   busy: z.boolean(),
 });
+export const planJobSummarySchema = z.strictObject({
+  agent_id: z.string(),
+  agent_name: z.string().optional(),
+  agent_revision: z.string(),
+  contest_id: z.string(),
+  contest_title: z.string().optional(),
+  contest_revision: sha256Digest.optional(),
+  data_version: z.number().int().positive(),
+  protocol_preset: protocolPresetResponseSchema.optional(),
+  protocol_sha256: sha256Digest.optional(),
+  speed_tier: speedTierResponseSchema.optional(),
+  repeat_index: z.number().int().min(1).max(20).optional(),
+  repeat_total: z.number().int().min(1).max(20).optional(),
+});
+export const planChunkSummarySchema = z.strictObject({
+  chunk_index: z.number().int().min(1).max(1000),
+  chunk_total: z.number().int().min(1).max(1000),
+  cell_count: z.number().int().positive(),
+  job_count: z.number().int().positive(),
+  jobs: z.array(planJobSummarySchema).optional(),
+  plan: z.unknown().optional(),
+});
 export const planResponseSchema = z.strictObject({
   token: z.uuid(),
-  jobs: z.array(z.strictObject({
-    agent_id: z.string(),
-    agent_name: z.string().optional(),
-    agent_revision: z.string(),
-    contest_id: z.string(),
-    contest_title: z.string().optional(),
-    contest_revision: sha256Digest.optional(),
-    data_version: z.number().int().positive(),
-    protocol_preset: protocolPresetResponseSchema.optional(),
-    protocol_sha256: sha256Digest.optional(),
-    speed_tier: speedTierResponseSchema.optional(),
-    repeat_index: z.number().int().min(1).max(20).optional(),
-    repeat_total: z.number().int().min(1).max(20).optional(),
-  })),
+  jobs: z.array(planJobSummarySchema),
+  chunked: z.boolean().optional(),
+  chunk_group_id: chunkGroupIdContractSchema.optional(),
+  chunk_count: z.number().int().min(1).max(1000).optional(),
+  total_cells: z.number().int().positive().optional(),
+  total_jobs: z.number().int().positive().optional(),
+  chunks: z.array(planChunkSummarySchema).optional(),
+  plan: z.unknown().optional(),
+  plans: z.array(z.unknown()).optional(),
+});
+export const chunkedBatchesResponseSchema = z.strictObject({
+  id: z.uuid(),
+  batch_ids: z.array(z.uuid()).min(1).optional(),
+  chunk_group_id: chunkGroupIdContractSchema.optional(),
+  chunk_count: z.number().int().min(1).max(1000).optional(),
+});
+export const coverageRerunPlanResponseSchema = z.strictObject({
+  empty: z.boolean(),
+  token: z.uuid().optional(),
+  chunked: z.boolean(),
+  chunk_group_id: chunkGroupIdContractSchema.optional(),
+  chunk_count: nonNegInt,
+  total_cells: nonNegInt,
+  total_jobs: nonNegInt,
+  jobs: z.array(planJobSummarySchema).optional(),
+  chunks: z.array(planChunkSummarySchema),
+  plan: z.unknown().optional(),
+  plans: z.array(z.unknown()).optional(),
+});
+export const schemaExportResponseSchema = z.strictObject({
+  schema_version: z.literal(1),
+  target: z.enum(['all', 'agent', 'contest', 'batch', 'results', 'automation']),
+  schemas: z.record(z.string(), z.record(z.string(), z.unknown())),
+  capabilities: z.record(z.string(), z.unknown()),
 });
 export const logsResponseSchema = z.strictObject({ stdout: z.string(), stderr: z.string() });
 export const idResponseSchema = z.strictObject({ id: z.uuid() });
@@ -921,6 +971,10 @@ export type StudioJob = z.infer<typeof studioJobSchema>;
 export type BatchSummary = z.infer<typeof batchSummarySchema>;
 export type BatchesResponse = z.infer<typeof batchesResponseSchema>;
 export type PlanResponse = z.infer<typeof planResponseSchema>;
+export type PlanChunkSummary = z.infer<typeof planChunkSummarySchema>;
+export type ChunkedBatchesResponse = z.infer<typeof chunkedBatchesResponseSchema>;
+export type CoverageRerunPlanResponse = z.infer<typeof coverageRerunPlanResponseSchema>;
+export type SchemaExportResponse = z.infer<typeof schemaExportResponseSchema>;
 export type LogsResponse = z.infer<typeof logsResponseSchema>;
 export type PreflightReport = z.infer<typeof preflightReportSchema>;
 export type CoverageCell = z.infer<typeof coverageCellSchema>;

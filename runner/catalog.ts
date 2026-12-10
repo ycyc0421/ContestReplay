@@ -103,8 +103,8 @@ export async function contestCatalog(base: string) {
   return entries.sort((a, b) => a.title.localeCompare(b.title) || a.path.localeCompare(b.path));
 }
 export async function evaluateMatrix(raw: unknown, base: string, store: Connections) {
-  const input = z.strictObject({ agents: z.array(z.string().min(1)).min(1).max(100), contests: z.array(z.string().min(1)).min(1).max(100) })
-    .refine(value => value.agents.length * value.contests.length <= 1000).parse(raw);
+  const input = z.strictObject({ agents: z.array(z.string().min(1)).min(1).max(1000), contests: z.array(z.string().min(1)).min(1).max(5000) })
+    .refine(value => value.agents.length * value.contests.length <= 50_000, 'maximum 50000 matrix cells').parse(raw);
   const agents = new Map<string, Awaited<ReturnType<typeof loadAgent>>>();
   const contests = new Map<string, Awaited<ReturnType<typeof loadContest>>>();
   for (const path of input.agents) agents.set(path, await loadAgent(resolve(base, path), store));
