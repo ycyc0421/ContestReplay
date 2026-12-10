@@ -10,8 +10,9 @@
 > - **Wave 4（规模化分组折叠与多维筛选）**：配置库与新建批次 Step 1/Step 2 全面引入按模型家族与判题平台分组折叠、多维筛选标签（URL 持久保留）、三态分组复选框与原地浮层一键「全选本组」。
 > - **Wave 5（实时遥测硬化、工作台收口与孤儿材料治理）**：真实 `StudioJob.finished_at` 持久化与 `LiveRunCapsule` 30 分钟挂钟自动过期及错误 30s 退避降级、新建批次 Step 1 独立加载/重试与 Step 2 矩阵重算指示、Ghost Racing 焦点曲线 SVG 置顶与单样本/零时长安全夹紧、`GET /api/contests/materials?orphans=1` 孤儿材料扫描与一键清理弹窗，以及 `GET /api/agents/migrate-preview` 旧版 Agent 只读迁移预览与新建草稿流转。
 > - **Wave 6（大规模批次调度与自动化闭环深化）**：突破单计划 1,000 格 / 5,000 任务上限的确定性自动分片调度（`chunkMatrixCells` / `makeChunkedPlans`、单 `planSchema` v2 100% 兼容、批次 `chunk_group_id` / `chunk_index` / `chunk_total` 关联与 Dashboard `分片 k/N` 微标、`POST /api/plan` 与 `POST /api/batches/chunked` 及 `POST /api/coverage/rerun-plan`）、`cr coverage --emit-spec --chunk-size --out` 多分片缺口补跑导出、`GET /api/schema` + 增强 `GET /api/capabilities` 机器可读契约发现、`cr contest batch-import --if-exists bump-version` 语义摘要幂等与原子版本递增，以及 Studio 规模化窗口化目录与选择器渲染（无额外重依赖，500+ Contest / 200+ Agent 保持有界 DOM 节点与完整全选语义）。
+> - **Wave 7（公开静态榜单 `web/` 与统一成绩对比口径）**：落地零 Runner、零密钥、纯静态构建的公开榜单 `web/`（`dist/web/`，`base: './'`，`assetsInlineLimit: 0` 严格满足 `font-src 'self'` CSP）；正式锁定**方案 A（完整事实层披露）+ 方案 C（模型主代表 + 原位可展开变体）+ Standard / Fast 赛道筛选器**；内置纯浏览器端 `results.json`（v1/v2/v3，16 MB 上限）校验器、多赛制（ICPC / IOI / Codeforces / last_ac）重算引擎、`protocol_sha256` / `data_version` / `contest_revision` 一致性校验与不一致隔离面板，以及官方模型与自跑导入同轴对比的客户端 Ghost Racing。
 >
-> 剩余讨论主要涉及公开榜单默认展示口径、真实 OJ 账号验收与更大规模的样本积累。
+> 剩余事项主要涉及真实 OJ 账号首次端到端验收与使用真实批量跑分结果替换 `web/public/data/official-results.json` 基线样本。
 
 ---
 
@@ -49,9 +50,12 @@ ContestReplay 评测的是**完整限时比赛**而非无时限单题问答。Su
 2. **结果中结构化披露**：`run.json` 与公开导出的 `results.json` 必须结构化记录 `effort`、`speed_tier`（如 `standard` / `fast` / `ultrafast`）等参数，**绝不把不同档位的成绩无标注混成同一配置**。
 3. **只声明实测支持的能力**：延续 `max` 档位的约定，只有在锁定版本的 Harness 实测可用后才进入 capabilities，不静默忽略或降级。
 
-### 待讨论：公开榜单与对比口径
+### 已锁定：公开榜单与对比口径（Wave 7 已落地）
 
-如何跨不同 `effort` 与是否开启 `fast` / `ultrafast` 统一比较成绩，仍需结合首批真实赛事样本敲定。当前候选方案：
+公开静态榜单 `web/` 已正式采纳并实现 **方案 A + 方案 C + Standard / Fast 赛道筛选器** 组合口径：
+- **底层与事实层（方案 A）**：完整保留每个 `(model, harness, reasoning_effort, speed_tier, agent_revision)` 运行记录并显式标注，提供一键切换「全部配置」平铺视图。
+- **默认主视图（方案 C）**：按模型家族展示当前赛道下的最优主代表，标注所用 `effort` / `speed_tier` / `harness` 及变体数，点击即可在表内原位展开全部变体。
+- **赛道筛选（方案 B 能力融合）**：提供一级「全部赛道 / 仅 Standard / Fast / Ultrafast」筛选器，同时在每行遥测列展示挂钟耗时、模型等待耗时、轮次与 Token（方案 D 辅助指标）。
 
 | 口径方案 | 做法 | 优点 | 权衡 |
 | --- | --- | --- | --- |

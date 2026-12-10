@@ -1,6 +1,6 @@
 # ContestReplay (`cr`)
 
-ContestReplay 把历史竞赛当作完整的一场比赛交给 Agent，而不是逐题问模型。Agent 自行读题、解题、提交和交卷；`cr` 负责隔离、计时、判题和回放记录。支持 CLI 批处理和本机 Studio；暂不提供公开榜单网页。
+ContestReplay 把历史竞赛当作完整的一场比赛交给 Agent，而不是逐题问模型。Agent 自行读题、解题、提交和交卷；`cr` 负责隔离、计时、判题和回放记录。支持 CLI 批处理、本机 Studio 工作台，以及纯静态公开榜单 `web/`（`dist/web/`，零后端、零密钥，支持浏览器本机导入自跑 `results.json` 同口径对比与 Ghost Racing）。
 
 ## 快速开始
 
@@ -108,7 +108,21 @@ cr results merge results.json other-results.json --out combined.json
 cr results rank combined.json --vendor openai
 ```
 
-只有有效完赛结果可以导出（当前导出为 `schema_version: 2`，兼容读取 v1）。榜单按场次修订和评测协议分组，每个 Agent 修订取最好一局，默认按分数降序、最后一次首解的时间升序。不同 harness 的题面呈现协议可能不同，不自动混榜；结果可按模型厂商（`--vendor`）或旧模型族（`--family`）过滤，未跑场次不算零分。`runs/` 中的原始事件、stdout/stderr、提交源码和本机路径是私有记录，不随结果导出。历年题可能进入训练数据；成绩不代表未见题表现。
+只有有效完赛结果可以导出（当前导出为 `schema_version: 3`，兼容读取 v1 / v2）。榜单按场次修订和评测协议分组，每个 Agent 修订取最好一局，默认按赛制口径或分数降序排序。不同 harness 的题面呈现协议可能不同，不自动混榜；结果可按模型厂商（`--vendor`）或旧模型族（`--family`）过滤，未跑场次不算零分。`runs/` 中的原始事件、stdout/stderr、提交源码和本机路径是私有记录，不随结果导出。历年题可能进入训练数据；成绩不代表未见题表现。
+
+## 公开静态榜单 (`web/`)
+
+`web/` 是 100% 纯静态公开榜单前端（与 `runner/` 和任何凭据/后端零耦合），与 `cr results export` 共享同一套 `results.json`（v1 / v2 / v3）公开格式，可直接部署至 GitHub Pages 或任意静态托管子路径（`base: './'`）：
+
+```sh
+pnpm run build:web   # 类型检查并构建至 dist/web/（含于 pnpm build）
+pnpm run dev:web     # 本地静态开发预览（默认 http://127.0.0.1:5174）
+pnpm test:web        # 运行公开榜单单元测试与组件测试（含于 pnpm test）
+```
+
+- **统一对比与披露口径（方案 A + 方案 C + Standard/Fast 赛道）**：默认以**「模型主代表」**按模型家族聚合展示当前赛道下的最优配置，每行显式披露 `effort`、`speed_tier`（`standard` / `fast` / `ultrafast`）、`harness` 与短 `revision`，点击「N 个变体」可原位展开该模型全部配置；同时支持一键切换**「全部配置」**（完整事实层平铺）与**「全部赛道 / 仅 Standard / Fast / Ultrafast」**筛选器，以及**「赛制默认 / ICPC / IOI / Codeforces」**实时重算。
+- **本机导入 `results.json` 对比与 Ghost Racing**：访客可在浏览器本地导入 `cr results export` 生成的 `results.json`（单文件上限 16 MB，纯内存解析、不上传服务器）。系统严格校验 `protocol_sha256`、`data_version` 与 `contest_revision`：完全一致的运行以「自跑导入 · ✓ 协议一致」并入同口径排名并支持与官方模型同步 Ghost Racing；协议或版本不一致的运行自动隔离并列出精确差异，绝不静默混入官方名次。
+- **替换为真实公开数据**：仓库内置 `web/public/data/official-results.json`（脱敏基线样本）与 `web/public/data/sample-import.json`（示例自跑包）。正式发布时，将 `cr results export` 合并后的真实结果直接覆盖 `web/public/data/official-results.json`（并可按需更新或移除 `web/public/data/dataset-meta.json`）后重新执行 `pnpm run build:web` 即可。
 
 ## Studio 配置契约与 Provider 凭据库
 

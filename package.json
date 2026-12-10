@@ -15,10 +15,13 @@
   ],
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "pnpm clean && tsc && tsc -p studio/tsconfig.json && vite build --config studio/vite.config.ts",
+    "build": "pnpm clean && tsc && tsc -p studio/tsconfig.json && vite build --config studio/vite.config.ts && pnpm run build:web",
+    "build:web": "tsc -p web/tsconfig.json --noEmit && vite build --config web/vite.config.ts",
     "dev:studio": "vite --config studio/vite.config.ts",
-    "test": "pnpm build && pnpm test:studio && node --test test/*.test.js",
+    "dev:web": "vite --config web/vite.config.ts",
+    "test": "pnpm build && pnpm test:studio && pnpm test:web && node --test test/*.test.js",
     "test:studio": "vitest run --config studio/vite.config.ts",
+    "test:web": "vitest run --config web/vite.config.ts",
     "test:e2e": "pnpm build && playwright test",
     "test:docker": "pnpm build && CR_TEST_DOCKER=1 node --test test/docker.test.js",
     "test:codex": "pnpm build && CR_TEST_CODEX=1 node --test test/codex.test.js"
