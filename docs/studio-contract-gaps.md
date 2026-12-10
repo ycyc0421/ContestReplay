@@ -4,7 +4,7 @@
 
 ## 当前实施状态
 
-当前工作区已经实现并联调：capabilities、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、旧版 Agent 只读迁移预览与一键预填新版草稿（`GET /api/agents/migrate-preview`）、按模型家族与判题平台分组折叠的配置目录与多维筛选（Agent 右侧抽屉编辑，Contest 独立全宽双栏工作台 `/configs/contests/{new,edit}`、完整题面/附件管理以及孤儿材料扫描与一键清理 `GET /api/contests/materials?orphans=1` + `DELETE /api/contests/materials`）、稀疏 cells 矩阵（含覆盖率缺口补跑直达与 Step 2 原地增删浮层及重算指示）与 1–8 路受控并行、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、顶栏全局 `LiveRunCapsule` 实时状态胶囊（含真实 `StudioJob.finished_at` 完赛时间戳、30 分钟挂钟自动过期与错误 30s 退避降级）与 SSE 实时进度/增量日志/回放/6 色 Ghost Racing（含焦点曲线置顶与零时长/单样本几何保护）/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
+当前工作区已经实现并联调：capabilities（含 `schema_endpoint: '/api/schema'` 与 `batch_chunks` / `schema_export` / `contest_bump_version` 特性标志）、只读 `GET /api/schema` 机器可读 JSON Schema 导出（支持 `all|agent|contest|batch|results|automation` 目标，含 `agent_batch_apply` / `contest_batch_import` / `chunked_plan` / `coverage_rerun`）、三格式 Agent Manifest、展示名 `name` / 速度档位 `speed_tier` / 厂商元数据、Provider（兼容旧 Connection）引用、同源 write-only Provider CRUD 与凭据轮换、CLI 本机凭据库、OJ 账号池 CRUD 与只读会话探测（`POST /api/oj-accounts/probe`）、Push Target 与脱敏投递记录、托管 Agent 保存与编辑/克隆/变体矩阵、旧版 Agent 只读迁移预览与一键预填新版草稿（`GET /api/agents/migrate-preview`）、按模型家族与判题平台分组折叠的窗口化规模目录（500+ Contest / 200+ Agent 自动启用有界 DOM 窗口化渲染）与多维筛选（Agent 右侧抽屉编辑，Contest 独立全宽双栏工作台 `/configs/contests/{new,edit}`、完整题面/附件管理以及孤儿材料扫描与一键清理 `GET /api/contests/materials?orphans=1` + `DELETE /api/contests/materials`）、稀疏 cells 矩阵与确定性自动分片调度（`POST /api/plan` 支持 >1,000 格与可选 `chunk_size`、`POST /api/batches/chunked` 与 `POST /api/coverage/rerun-plan`、批次关联 `chunk_group_id` / `chunk_index` / `chunk_total` 与 Dashboard `分片 k/N` 微标、1–8 路受控并行）、`cr coverage --emit-spec --chunk-size --out` 多分片补跑、`cr contest batch-import --if-exists bump-version` 语义幂等与原子 `data_version + 1`、Preflight Doctor、`max` 推理档位、Harness 环境变量 allowlist、原生覆盖与 Effective Config 预览、PDF 上传、本地题目表与 judge.json 生成、多 OJ（Codeforces/Gym、QOJ、VJudge、Hydro）赛事预览与 `problem_map` 映射、顶栏全局 `LiveRunCapsule` 实时状态胶囊（含真实 `StudioJob.finished_at` 完赛时间戳、30 分钟挂钟自动过期与错误 30s 退避降级）与 SSE 实时进度/增量日志/回放/6 色 Ghost Racing（含焦点曲线置顶与零时长/单样本几何保护）/多口径排名，以及 Agent/Contest 表单级 `issues[].path` 结构化错误映射。前端「连接与凭据」页路径为 `/connections`（保留 `/providers` 兼容别名），OJ Cookie 导入器支持 `cookies.txt` / cURL / JSON / 请求头多格式本地规范化并在粘贴/导入后不可逆脱敏隐藏。
 
 仍待后续处理（详见 [`docs/roadmap.md`](roadmap.md)）：
 
@@ -133,6 +133,16 @@ harness:
 - 每个字段可以补充 `description`、`placeholder`、`min`、`max`、`group`。
 - 能力描述必须由适配器生成，并与实际 Zod/JSON Schema 校验共享来源。
 - 不支持的功能返回 `false`，前端不会伪造保存成功或静默丢弃字段。
+
+### `GET /api/schema`
+
+只读返回与 `cr schema export` 完全一致的机器可读 JSON Schema 与能力元数据（不含任何密钥或私有答案），支持可选 `?target=all|agent|contest|batch|results|automation` 查询参数。`schemas` 包含 `agent`、`agent_legacy`、`agent_batch_apply`、`contest`、`judge`、`contest_batch_import`、`batch`、`plan`、`chunked_plan`、`coverage_rerun`、`result`、`results`。`GET /api/capabilities` 同步暴露 `schema_endpoint: "/api/schema"` 以及 `features.batch_chunks`、`features.schema_export`、`features.contest_bump_version` 标志。
+
+### 自动分片批次调度与覆盖率补跑
+
+- 单份 `planSchema`（`schema_version: 2`、上限 1,000 格 / 5,000 任务）保持 100% 向后兼容；当 `cells` 超过 1,000 格、展开任务超过 5,000 个或显式传入 `chunk_size` 时，`POST /api/plan` 通过确定性分片（严格保持同格重复组位于同一分片内）返回 `{ token, jobs, chunked: true, chunk_group_id, chunk_count, total_cells, total_jobs, chunks, plan, plans }`；未触发分片时仍返回原 `{ token, jobs }` 结构。
+- `POST /api/batches/chunked`（以及携带 `plans` 或分片 `token` 的 `POST /api/batches`，受同源 + `X-CR-Studio: 1` 保护）原子入队全部关联分片并按序自动推进执行；`BatchSummary` 新增可选向后兼容字段 `chunk_group_id`、`chunk_index`、`chunk_total`。
+- `POST /api/coverage/rerun-plan` 支持基于 SQLite 覆盖率缺口直接生成可启动的单批或多分片计划；CLI `cr coverage --emit-spec [--chunk-size <n>] [--out <dir-or-file>]` 同步支持多分片 Spec 导出。
 
 ## 4. Agent 校验、预览和保存
 

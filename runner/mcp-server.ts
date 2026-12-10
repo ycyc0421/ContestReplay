@@ -8,6 +8,7 @@ import {
   assertNotInProtectedDirs,
   batchApplyAgents,
   batchImportContests,
+  contestIfExistsSchema,
   exportSchemas,
   findSecretKeyPaths,
   generateAgentVariants,
@@ -508,11 +509,11 @@ export function createWorkbenchMcpServer(opts: WorkbenchMcpOptions): McpServer {
     'cr_contest_batch_import',
     {
       description:
-        'Pre-validate and idempotently import a batch of Contest manifests under contests/ inside the workspace (supports PDF synthesis and auto problem_map inference; never accepts OJ secrets).',
+        'Pre-validate and idempotently import a batch of Contest manifests under contests/ inside the workspace (supports PDF synthesis, auto problem_map inference, and bump-version idempotency; never accepts OJ secrets).',
       inputSchema: z.strictObject({
         items: z.array(z.unknown()).min(1).max(256),
         dry_run: z.boolean().optional(),
-        if_exists: ifExistsSchema.optional(),
+        if_exists: contestIfExistsSchema.optional(),
       }),
     },
     async args => {

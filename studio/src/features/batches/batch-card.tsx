@@ -14,6 +14,7 @@ import { Card } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
 import { Tooltip } from '@/components/ui/tooltip';
+import { VirtualList } from '@/design-system/virtual-list';
 
 export function computeBatchOverallStatus(jobs: readonly StudioJob[]): DisplayStatus {
   const completed = jobs.filter(j => j.status === 'completed').length;
@@ -79,49 +80,62 @@ export function BatchCard({ batch, busy, defaultOpen = false }: { batch: BatchSu
   const queued = batch.jobs.some(j => j.status === 'queued');
   const overall = computeBatchOverallStatus(batch.jobs);
 
+  const hasChunkBadge = Boolean(batch.chunk_total && batch.chunk_total > 1 && batch.chunk_index);
+
+  const renderJobRow = (job: StudioJob, index: number) => {
+    const title = job.contest_title?.trim() || job.contest_id;
+    const showContestIdSub = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
+    return (
+      <div className="grid gap-3 px-4 py-4 transition-colors hover:bg-surface-subtle/60 sm:px-5 md:grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] md:items-center md:gap-4">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-medium">{job.agent_name ?? job.agent_id}</div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <Badge className="border-transparent bg-surface-subtle">{job.agent_revision.slice(0, 8)}</Badge>
+            {job.speed_tier && <Badge className="border-transparent bg-surface-subtle">{job.speed_tier}</Badge>}
+            {job.repeat_total && job.repeat_total > 1 && <Badge className="border-transparent bg-surface-subtle">{job.repeat_index}/{job.repeat_total}</Badge>}
+            <span className="truncate text-[11px] text-muted-foreground">{job.harness}</span>
+          </div>
+        </div>
+        <div className="min-w-0">
+          <div className="truncate text-sm">{title}</div>
+          <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
+            {showContestIdSub ? `${job.contest_id} · ` : ''}数据 v{job.data_version}
+            {job.protocol_preset ? ` · ${job.protocol_preset}` : ''}
+          </div>
+        </div>
+        <div><StatusBadge status={job.status} /></div>
+        <div className="text-xs text-muted-foreground" title={reasonLabel(job.reason)}>
+          <JobDetailCell job={job} />
+        </div>
+        <div className="md:text-right">
+          {job.run_id && (
+            <Tooltip content="查看运行详情">
+              <Button asChild variant="ghost" size="icon" aria-label={`查看 ${job.agent_id} 的运行日志`}>
+                <Link to="/runs/$runId" params={{ runId: job.run_id }}><ExternalLink className="size-4" /></Link>
+              </Button>
+            </Tooltip>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const jobRows = (
     <div className="border-t border-border-subtle">
       <div className="hidden grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] gap-4 bg-surface-subtle px-5 py-2.5 text-xs font-medium text-muted-foreground md:grid">
         <span>Agent / 修订</span><span>Contest</span><span>状态</span><span>详情</span><span />
       </div>
-      <div className="divide-y divide-border-subtle bg-surface">
-        {batch.jobs.map((job, index) => {
-          const title = job.contest_title?.trim() || job.contest_id;
-          const showContestIdSub = Boolean(job.contest_title?.trim() && job.contest_title.trim() !== job.contest_id);
-          return (
-            <div key={job.run_id ?? `${job.agent_revision}-${job.contest_id}-${index}`} className="grid gap-3 px-4 py-4 transition-colors hover:bg-surface-subtle/60 sm:px-5 md:grid-cols-[minmax(180px,1.2fr)_minmax(170px,1.1fr)_110px_minmax(190px,1fr)_36px] md:items-center md:gap-4">
-              <div className="min-w-0">
-                <div className="truncate text-sm font-medium">{job.agent_name ?? job.agent_id}</div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <Badge className="border-transparent bg-surface-subtle">{job.agent_revision.slice(0, 8)}</Badge>
-                  {job.speed_tier && <Badge className="border-transparent bg-surface-subtle">{job.speed_tier}</Badge>}
-                  {job.repeat_total && job.repeat_total > 1 && <Badge className="border-transparent bg-surface-subtle">{job.repeat_index}/{job.repeat_total}</Badge>}
-                  <span className="truncate text-[11px] text-muted-foreground">{job.harness}</span>
-                </div>
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-sm">{title}</div>
-                <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
-                  {showContestIdSub ? `${job.contest_id} · ` : ''}数据 v{job.data_version}
-                  {job.protocol_preset ? ` · ${job.protocol_preset}` : ''}
-                </div>
-              </div>
-              <div><StatusBadge status={job.status} /></div>
-              <div className="text-xs text-muted-foreground" title={reasonLabel(job.reason)}>
-                <JobDetailCell job={job} />
-              </div>
-              <div className="md:text-right">
-                {job.run_id && (
-                  <Tooltip content="查看运行详情">
-                    <Button asChild variant="ghost" size="icon" aria-label={`查看 ${job.agent_id} 的运行日志`}>
-                      <Link to="/runs/$runId" params={{ runId: job.run_id }}><ExternalLink className="size-4" /></Link>
-                    </Button>
-                  </Tooltip>
-                )}
-              </div>
-            </div>
-          );
-        })}
+      <div className="bg-surface">
+        <VirtualList
+          items={batch.jobs}
+          estimateSize={78}
+          maxHeight={480}
+          threshold={60}
+          getKey={(job, index) => job.run_id ?? `${job.agent_revision}-${job.contest_id}-${index}`}
+          renderItem={renderJobRow}
+          listClassName="divide-y divide-border-subtle"
+          itemLabel="个任务"
+        />
       </div>
     </div>
   );
@@ -134,6 +148,16 @@ export function BatchCard({ batch, busy, defaultOpen = false }: { batch: BatchSu
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-mono text-sm font-semibold tracking-tight">{shortId(batch.id)}</span>
             <StatusBadge status={overall} />
+            {hasChunkBadge && (
+              <Tooltip content={batch.chunk_group_id ? `分片组 ${batch.chunk_group_id}` : '自动分片批次'}>
+                <Badge
+                  data-testid="batch-chunk-badge"
+                  className="border-border-subtle bg-surface-subtle font-mono text-[10px] tabular-nums text-foreground"
+                >
+                  分片 {batch.chunk_index}/{batch.chunk_total}
+                </Badge>
+              </Tooltip>
+            )}
             {batch.concurrency && batch.concurrency > 1 && <Badge className="border-transparent bg-surface-subtle">{batch.concurrency} 路并行</Badge>}
           </div>
           <div className="mt-2 flex items-center gap-3">

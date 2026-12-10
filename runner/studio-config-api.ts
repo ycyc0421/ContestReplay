@@ -4,6 +4,7 @@ import type { IncomingMessage } from 'node:http';
 import { z } from 'zod';
 import { agentKind, FieldError, manifestProvider, nativeConfigSchema } from './agent-manifest.js';
 import { persistAgentManifest } from './author.js';
+import { exportSchemas, schemaTargetSchema } from './automation.js';
 import { agentCatalog, contestCatalog, evaluateMatrix } from './catalog.js';
 import {
   agentDigests,
@@ -132,12 +133,12 @@ const contestPreviewRequest = z.strictObject({
 });
 
 const preflightRequest = z.strictObject({
-  agents: z.array(z.string().min(1).max(4096)).max(100).optional(),
-  contests: z.array(z.string().min(1).max(4096)).max(100).optional(),
+  agents: z.array(z.string().min(1).max(4096)).max(1000).optional(),
+  contests: z.array(z.string().min(1).max(4096)).max(5000).optional(),
   cells: z.array(z.strictObject({
     agent: z.string().min(1).max(4096),
     contest: z.string().min(1).max(4096),
-  })).max(1000).optional(),
+  })).max(50_000).optional(),
 });
 
 const materialDeleteRequest = z.strictObject({
@@ -147,6 +148,7 @@ const materialDeleteRequest = z.strictObject({
 
 const capabilities = capabilitiesSchema.parse({
   schema_version: 1,
+  schema_endpoint: '/api/schema',
   features: {
     agent_vendor: true,
     agent_manifests: true,
@@ -162,6 +164,9 @@ const capabilities = capabilitiesSchema.parse({
     preflight_doctor: true,
     variant_builder: true,
     parallel_batches: true,
+    batch_chunks: true,
+    schema_export: true,
+    contest_bump_version: true,
   },
   manifest_formats: formatSchema.options,
   harnesses: harnessCapabilities(),
@@ -909,7 +914,7 @@ export type StudioConfigOptions = {
 };
 
 export function isConfigRoute(path: string) {
-  return /^\/api\/(?:capabilities|agents|providers|connections|contests|catalog|matrix|oj-accounts|preflight)(?:\/|$)/.test(path);
+  return /^\/api\/(?:capabilities|schema|agents|providers|connections|contests|catalog|matrix|oj-accounts|preflight)(?:\/|$)/.test(path);
 }
 
 async function resolveAgentForWrite(
@@ -1227,6 +1232,18 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
   const url = new URL(req.url ?? path, 'http://127.0.0.1');
 
   if (method === 'GET' && path === '/api/capabilities') return { data: capabilities };
+  if (method === 'GET' && path === '/api/schema') {
+    const rawTarget = url.searchParams.get('target') ?? 'all';
+    const parsedTarget = schemaTargetSchema.safeParse(rawTarget);
+    if (!parsedTarget.success) {
+      throw new FieldError(
+        ['target'],
+        `Invalid schema target "${rawTarget}"; expected one of: ${schemaTargetSchema.options.join(', ')}`,
+        400,
+      );
+    }
+    return { data: exportSchemas(parsedTarget.data) };
+  }
   if (method === 'GET' && path === '/api/catalog/agents') return { data: { agents: await agentCatalog(base, store) } };
   if (method === 'GET' && path === '/api/catalog/contests') return { data: { contests: await contestCatalog(base) } };
   if (method === 'POST' && path === '/api/matrix') return { data: await evaluateMatrix(await body(), base, store) };

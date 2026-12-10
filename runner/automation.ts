@@ -33,7 +33,7 @@ import {
   type ProblemMapInference,
 } from './judges/index.js';
 import { inspectPdf, synthesizeTextContestPdf, synthProblemSchema, type PdfInfo } from './pdf-synth.js';
-import { planSchema, specSchema } from './plan.js';
+import { cellSchema, chunkedSpecSchema, chunkSizeSchema, planSchema, specSchema } from './plan.js';
 import { protocolPresetNames, protocolPresets, resolveProtocolPreset, scoringModes } from './protocol.js';
 import { resultSchema, resultsSchema } from './results.js';
 import {
@@ -45,11 +45,23 @@ import {
   type Format,
 } from './serialization.js';
 
-export const schemaTargetSchema = z.enum(['all', 'agent', 'contest', 'batch', 'results']);
+export const schemaTargetSchema = z.enum(['all', 'agent', 'contest', 'batch', 'results', 'automation']);
 export type SchemaTarget = z.infer<typeof schemaTargetSchema>;
 
 export const ifExistsSchema = z.enum(['skip', 'error', 'overwrite']);
 export type IfExistsMode = z.infer<typeof ifExistsSchema>;
+
+export const contestIfExistsSchema = z.enum(['skip', 'error', 'overwrite', 'bump-version']);
+export type ContestIfExistsMode = z.infer<typeof contestIfExistsSchema>;
+
+export const coverageRerunRequestSchema = z.strictObject({
+  agent_ids: z.array(z.string().min(1)).max(256).optional(),
+  contest_ids: z.array(z.string().min(1)).max(1000).optional(),
+  min_repeats: z.number().int().min(1).max(100).optional(),
+  include_void: z.boolean().optional(),
+  chunk_size: chunkSizeSchema.optional(),
+  cells: z.array(cellSchema).min(1).max(50_000).optional(),
+});
 
 export interface AutomationIssue {
   index?: number;
@@ -267,10 +279,14 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
   const allSchemas = {
     agent: toInputJsonSchema(manifestSchema),
     agent_legacy: toInputJsonSchema(agentSchema),
+    agent_batch_apply: toInputJsonSchema(batchAgentApplyInputSchema),
     contest: toInputJsonSchema(contestSchema),
     judge: toInputJsonSchema(judgeSchema),
+    contest_batch_import: toInputJsonSchema(batchContestImportInputSchema),
     batch: toInputJsonSchema(specSchema),
     plan: toInputJsonSchema(planSchema),
+    chunked_plan: toInputJsonSchema(chunkedSpecSchema),
+    coverage_rerun: toInputJsonSchema(coverageRerunRequestSchema),
     result: toInputJsonSchema(resultSchema),
     results: toInputJsonSchema(resultsSchema),
   };
@@ -279,12 +295,31 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
     target === 'all'
       ? allSchemas
       : target === 'agent'
-        ? { agent: allSchemas.agent, agent_legacy: allSchemas.agent_legacy }
+        ? {
+            agent: allSchemas.agent,
+            agent_legacy: allSchemas.agent_legacy,
+            agent_batch_apply: allSchemas.agent_batch_apply,
+          }
         : target === 'contest'
-          ? { contest: allSchemas.contest, judge: allSchemas.judge }
+          ? {
+              contest: allSchemas.contest,
+              judge: allSchemas.judge,
+              contest_batch_import: allSchemas.contest_batch_import,
+            }
           : target === 'batch'
-            ? { batch: allSchemas.batch, plan: allSchemas.plan }
-            : { results: allSchemas.results, result: allSchemas.result };
+            ? {
+                batch: allSchemas.batch,
+                plan: allSchemas.plan,
+                chunked_plan: allSchemas.chunked_plan,
+              }
+            : target === 'automation'
+              ? {
+                  agent_batch_apply: allSchemas.agent_batch_apply,
+                  contest_batch_import: allSchemas.contest_batch_import,
+                  chunked_plan: allSchemas.chunked_plan,
+                  coverage_rerun: allSchemas.coverage_rerun,
+                }
+              : { results: allSchemas.results, result: allSchemas.result };
 
   const capabilities = {
     harnesses: harnessCapabilities(),
@@ -1149,10 +1184,16 @@ export interface BatchApplyAgentsResult {
   errors: AutomationIssue[];
 }
 
-const batchAgentItemSchema = z.strictObject({
+export const batchAgentItemSchema = z.strictObject({
   file: z.string().trim().min(1).max(4096).optional(),
   format: formatSchema.optional(),
   document: z.record(z.string(), z.unknown()),
+});
+
+export const batchAgentApplyInputSchema = z.strictObject({
+  items: z.array(batchAgentItemSchema).min(1).max(256),
+  dry_run: z.boolean().optional(),
+  if_exists: ifExistsSchema.optional(),
 });
 
 export async function batchApplyAgents(
@@ -1934,7 +1975,9 @@ export interface BatchContestItemResult {
   path: string;
   judge_path?: string;
   pdf_path?: string;
-  action: 'create' | 'skip' | 'overwrite';
+  action: 'create' | 'skip' | 'overwrite' | 'bump-version';
+  data_version?: number;
+  previous_data_version?: number;
   revision?: string;
   pdf_info?: Pick<PdfInfo, 'page_count' | 'size_bytes' | 'sha256' | 'problem_ids' | 'extractor'>;
   inferred_problem_map?: ProblemMapInference;
@@ -1944,7 +1987,7 @@ export interface BatchImportContestsOptions {
   root?: string;
   base: string;
   dryRun?: boolean;
-  ifExists?: IfExistsMode;
+  ifExists?: ContestIfExistsMode;
   signal?: AbortSignal;
   useExternalPdfTools?: boolean;
   allowedPrefixes?: string[];
@@ -1957,11 +2000,12 @@ export interface BatchImportContestsResult {
   created: number;
   skipped: number;
   overwritten: number;
+  bumped: number;
   items: BatchContestItemResult[];
   errors: AutomationIssue[];
 }
 
-const batchContestItemSchema = z.strictObject({
+export const batchContestItemSchema = z.strictObject({
   file: z.string().trim().min(1).max(4096).optional(),
   document: z.record(z.string(), z.unknown()),
   judge: judgeSchema.optional(),
@@ -1971,6 +2015,45 @@ const batchContestItemSchema = z.strictObject({
   allow_ascii_fallback: z.boolean().optional(),
   auto_problem_map: z.boolean().optional(),
 });
+
+export const batchContestImportInputSchema = z.strictObject({
+  items: z.array(batchContestItemSchema).min(1).max(256),
+  dry_run: z.boolean().optional(),
+  if_exists: contestIfExistsSchema.optional(),
+});
+
+function contestSemanticDigest(contest: Awaited<ReturnType<typeof resolveContest>>['contest']): string {
+  const { data_version: _dv, statement: _stmt, ...rest } = contest;
+  const normalizedMaterials = {
+    entrypoint: {
+      kind: rest.materials.entrypoint.kind,
+      sha256: rest.materials.entrypoint.sha256,
+      redistribution: rest.materials.entrypoint.redistribution,
+    },
+    attachments: rest.materials.attachments.map(att => ({
+      name: att.name,
+      sha256: att.sha256,
+      redistribution: att.redistribution,
+    })),
+  };
+  const normalizedJudge =
+    rest.judge.kind === 'local'
+      ? {
+          kind: 'local',
+          answers: {
+            sha256: rest.judge.answers.sha256,
+            redistribution: rest.judge.answers.redistribution,
+          },
+        }
+      : rest.judge;
+  return sha256(
+    canonical({
+      ...rest,
+      materials: normalizedMaterials,
+      judge: normalizedJudge,
+    }),
+  );
+}
 
 async function synthesizePdfToBuffer(
   problems: z.infer<typeof synthProblemSchema>[],
@@ -2024,7 +2107,11 @@ async function stageAndResolveContest(params: {
   attachments: Array<{ normalizedPath: string; bytes: Buffer }>;
   judgeBytes?: Buffer;
   normalizedJudgeAnswersPath?: string;
-}): Promise<{ finalManifestBytes: Buffer; revision: string }> {
+}): Promise<{
+  finalManifestBytes: Buffer;
+  revision: string;
+  resolvedContest: Awaited<ReturnType<typeof resolveContest>>['contest'];
+}> {
   const stageDir = await mkdtemp(join(tmpdir(), 'cr-contest-stage-'));
   await chmod(stageDir, 0o700);
   try {
@@ -2106,6 +2193,7 @@ async function stageAndResolveContest(params: {
     return {
       finalManifestBytes,
       revision: resolved.contestRevision,
+      resolvedContest: resolved.contest,
     };
   } finally {
     await rm(stageDir, { recursive: true, force: true });
@@ -2117,7 +2205,7 @@ export async function batchImportContests(
   opts: BatchImportContestsOptions,
 ): Promise<BatchImportContestsResult> {
   const dryRun = opts.dryRun === true;
-  const ifExists = ifExistsSchema.parse(opts.ifExists ?? 'error');
+  const ifExists = contestIfExistsSchema.parse(opts.ifExists ?? 'error');
   const baseResolved = resolve(opts.base);
   let baseReal: string;
   try {
@@ -2129,6 +2217,7 @@ export async function batchImportContests(
       created: 0,
       skipped: 0,
       overwritten: 0,
+      bumped: 0,
       items: [],
       errors: [{ path: ['base'], message: `Workspace base does not exist: ${opts.base}`, code: 'path_error' }],
     };
@@ -2141,6 +2230,7 @@ export async function batchImportContests(
       created: 0,
       skipped: 0,
       overwritten: 0,
+      bumped: 0,
       items: [],
       errors: [{ path: ['items'], message: 'Expected a non-empty array of contest items', code: 'validation' }],
     };
@@ -2152,6 +2242,7 @@ export async function batchImportContests(
       created: 0,
       skipped: 0,
       overwritten: 0,
+      bumped: 0,
       items: [],
       errors: [{ path: ['items'], message: 'Maximum 256 contest items per batch', code: 'validation' }],
     };
@@ -2206,7 +2297,9 @@ export async function batchImportContests(
       contest_id: string;
       absPath: string;
       relPath: string;
-      action: 'create' | 'skip' | 'overwrite';
+      action: 'create' | 'skip' | 'overwrite' | 'bump-version';
+      data_version: number;
+      previous_data_version?: number;
       manifestExists: boolean;
       manifestBackup?: Buffer;
       manifestBackupMode?: number;
@@ -2957,15 +3050,17 @@ export async function batchImportContests(
       }
       if (attachmentsFailed) continue;
 
-      // Handle pre-existing manifest and auxiliary (.pdf / .judge.json) files for error, skip, and overwrite!
+      // Handle pre-existing manifest and auxiliary (.pdf / .judge.json) files for error, skip, overwrite, and bump-version!
       const anyExists = manifestExists || judgeExists || synthPdfExists;
-      let action: 'create' | 'skip' | 'overwrite' = 'create';
+      let action: 'create' | 'skip' | 'overwrite' | 'bump-version' = 'create';
       let manifestBackup: Buffer | undefined;
       let manifestBackupMode: number | undefined;
       let judgeBackup: Buffer | undefined;
       let judgeBackupMode: number | undefined;
       let synthPdfBackup: Buffer | undefined;
       let synthPdfBackupMode: number | undefined;
+      let existingDocForBump: Record<string, unknown> | undefined;
+      let existingDataVersion: number | undefined;
 
       if (anyExists) {
         if (ifExists === 'error') {
@@ -2987,7 +3082,7 @@ export async function batchImportContests(
         if (ifExists === 'skip') {
           action = 'skip';
         } else {
-          // ifExists === 'overwrite': verify identity of EVERY pre-existing target file before overwriting!
+          // ifExists === 'overwrite' or 'bump-version': verify identity of EVERY pre-existing target file before overwriting!
           try {
             if (manifestExists) {
               const prev = await readExistingForOverwriteCheck(baseReal, confined.absPath, confined.relPath, 'contest', ['file']);
@@ -3004,7 +3099,31 @@ export async function batchImportContests(
               synthPdfBackup = prev.backup;
               synthPdfBackupMode = prev.mode;
             }
-            action = manifestExists ? 'overwrite' : 'create';
+
+            if (ifExists === 'bump-version') {
+              if (!manifestExists || !manifestBackup) {
+                const existingRel = judgeExists ? judgeRelPath! : synthPdfRelPath!;
+                throw new FieldError(
+                  judgeExists ? ['judge'] : ['materials'],
+                  `Cannot bump-version when auxiliary file exists without manifest: ${existingRel}`,
+                );
+              }
+              const parsedExisting = JSON.parse(manifestBackup.toString('utf8')) as Record<string, unknown>;
+              if (parsedExisting.contest_id !== contestId) {
+                throw new FieldError(
+                  ['file'],
+                  `Existing manifest belongs to contest "${String(parsedExisting.contest_id)}" instead of "${contestId}"`,
+                );
+              }
+              const dv = parsedExisting.data_version;
+              if (typeof dv !== 'number' || !Number.isInteger(dv) || dv < 1) {
+                throw new FieldError(['file'], `Existing contest manifest has invalid data_version`);
+              }
+              existingDocForBump = parsedExisting;
+              existingDataVersion = dv;
+            } else {
+              action = manifestExists ? 'overwrite' : 'create';
+            }
           } catch (error) {
             errors.push({
               index: i,
@@ -3020,7 +3139,11 @@ export async function batchImportContests(
 
       // Stage verified bytes in a private 0o700 temp directory and run resolveContest validation
       // for BOTH dryRun: true and dryRun: false (zero TOCTOU reopen, exact 1MB/4MB byte limits).
-      let stagedResolved: { finalManifestBytes: Buffer; revision: string };
+      let stagedResolved: {
+        finalManifestBytes: Buffer;
+        revision: string;
+        resolvedContest: Awaited<ReturnType<typeof resolveContest>>['contest'];
+      };
       try {
         stagedResolved = await stageAndResolveContest({
           manifestDraft,
@@ -3046,11 +3169,69 @@ export async function batchImportContests(
         continue;
       }
 
+      let effectiveDataVersion = stagedResolved.resolvedContest.data_version;
+      let previousDataVersion: number | undefined;
+
+      if (ifExists === 'bump-version' && existingDocForBump && existingDataVersion !== undefined) {
+        let existingSemanticDigest: string | undefined;
+        let existingRevision: string | undefined;
+        try {
+          const existingLoaded = await loadVerifiedContestFromDoc({
+            base: baseReal,
+            contestAbsPath: confined.absPath,
+            relPath: confined.relPath,
+            rawDoc: existingDocForBump,
+            protectedDirs,
+            fieldPrefix: ['file'],
+          });
+          existingSemanticDigest = contestSemanticDigest(existingLoaded.contest);
+          existingRevision = existingLoaded.contestRevision;
+        } catch {
+          // If the existing manifest on disk references missing/corrupt materials, treat as changed so bump-version can update it.
+          existingSemanticDigest = undefined;
+        }
+
+        const incomingSemanticDigest = contestSemanticDigest(stagedResolved.resolvedContest);
+        if (existingSemanticDigest !== undefined && incomingSemanticDigest === existingSemanticDigest) {
+          action = 'skip';
+          effectiveDataVersion = existingDataVersion;
+          if (existingRevision) {
+            stagedResolved = { ...stagedResolved, revision: existingRevision };
+          }
+        } else {
+          const nextDataVersion = existingDataVersion + 1;
+          try {
+            stagedResolved = await stageAndResolveContest({
+              manifestDraft: { ...manifestDraft, data_version: nextDataVersion },
+              entrypointBytes,
+              normalizedEntrypointPath,
+              attachments: stagedAttachments,
+              judgeBytes: judgeJsonBytes ?? externalJudgeBytes,
+              normalizedJudgeAnswersPath,
+            });
+          } catch (error) {
+            errors.push({
+              index: i,
+              id: contestId,
+              path: error instanceof FieldError ? error.path : ['document'],
+              message: error instanceof Error ? error.message : 'Contest bump-version validation failed',
+              code: 'validation',
+            });
+            continue;
+          }
+          action = 'bump-version';
+          previousDataVersion = existingDataVersion;
+          effectiveDataVersion = nextDataVersion;
+        }
+      }
+
       planned.push({
         contest_id: contestId,
         absPath: confined.absPath,
         relPath: confined.relPath,
         action,
+        data_version: effectiveDataVersion,
+        previous_data_version: previousDataVersion,
         manifestExists,
         manifestBackup,
         manifestBackupMode,
@@ -3095,6 +3276,7 @@ export async function batchImportContests(
         created: 0,
         skipped: 0,
         overwritten: 0,
+        bumped: 0,
         items: [],
         errors,
       };
@@ -3103,6 +3285,7 @@ export async function batchImportContests(
     let created = 0;
     let skipped = 0;
     let overwritten = 0;
+    let bumped = 0;
     const results: BatchContestItemResult[] = [];
     const rollbackLog: RollbackEntry[] = [];
 
@@ -3116,6 +3299,8 @@ export async function batchImportContests(
             ...(item.judgeRelPath ? { judge_path: item.judgeRelPath } : {}),
             ...(item.synthPdfRelPath ? { pdf_path: item.synthPdfRelPath } : {}),
             action: 'skip',
+            data_version: item.data_version,
+            ...(item.revision ? { revision: item.revision } : {}),
             ...(item.pdfInfo ? { pdf_info: item.pdfInfo } : {}),
             ...(item.inferredProblemMap ? { inferred_problem_map: item.inferredProblemMap } : {}),
           });
@@ -3158,6 +3343,7 @@ export async function batchImportContests(
         }
 
         if (item.action === 'create') created++;
+        else if (item.action === 'bump-version') bumped++;
         else overwritten++;
 
         results.push({
@@ -3166,6 +3352,8 @@ export async function batchImportContests(
           ...(item.judgeRelPath ? { judge_path: item.judgeRelPath } : {}),
           ...(item.synthPdfRelPath ? { pdf_path: item.synthPdfRelPath } : {}),
           action: item.action,
+          data_version: item.data_version,
+          ...(item.previous_data_version !== undefined ? { previous_data_version: item.previous_data_version } : {}),
           revision: item.revision,
           ...(item.pdfInfo ? { pdf_info: item.pdfInfo } : {}),
           ...(item.inferredProblemMap ? { inferred_problem_map: item.inferredProblemMap } : {}),
@@ -3186,6 +3374,7 @@ export async function batchImportContests(
       created,
       skipped,
       overwritten,
+      bumped,
       items: results,
       errors: [],
     };
