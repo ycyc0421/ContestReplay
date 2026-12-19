@@ -199,6 +199,45 @@ describe('results-schema v1/v2/v3 parsing & normalization', () => {
     expect(sample.ok).toBe(true);
     if (sample.ok) {
       expect(sample.results.length).toBe(2);
+      expect(sample.duplicateConflicts).toEqual([]);
+    }
+  });
+
+  it('detects within-bundle identical and conflicting duplicate run_ids explicitly', () => {
+    const baseRun = {
+      run_id: RUN_UUID_1,
+      contest_id: 'demo-icpc',
+      contest_title: 'Demo ICPC',
+      data_version: 2,
+      contest_revision: DIGEST_A,
+      protocol_id: 'codex-pdf-pages-mcp',
+      protocol_version: 1,
+      protocol_sha256: DIGEST_B,
+      agent_id: 'agent-a',
+      agent_name: 'Agent A',
+      agent_revision: DIGEST_C,
+      harness: { kind: 'codex', version: '0.170.0' },
+      model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'], vendor: 'openai', speed_tier: 'standard' as const },
+      score: 1,
+      max_score: 5,
+      submissions: [{ id: 's1', problem_id: 'A', elapsed_ms: 600_000, verdict: 'AC' }],
+    };
+
+    const identicalParsed = parseResultsBundle({ schema_version: 3, results: [baseRun, { ...baseRun }] }, 'imported');
+    expect(identicalParsed.ok).toBe(true);
+    if (identicalParsed.ok) {
+      expect(identicalParsed.duplicateConflicts).toHaveLength(1);
+      expect(identicalParsed.duplicateConflicts[0]?.kind).toBe('within_import_identical');
+    }
+
+    const conflictingParsed = parseResultsBundle(
+      { schema_version: 3, results: [baseRun, { ...baseRun, agent_name: 'Agent A Modified', score: 3 }] },
+      'imported',
+    );
+    expect(conflictingParsed.ok).toBe(true);
+    if (conflictingParsed.ok) {
+      expect(conflictingParsed.duplicateConflicts).toHaveLength(1);
+      expect(conflictingParsed.duplicateConflicts[0]?.kind).toBe('within_import_conflict');
     }
   });
 
@@ -301,6 +340,7 @@ describe('Zero-Runner / Zero-Secret Static Isolation Boundary', () => {
       /from\s+['"]node:/,
       /['"][^'"]*(?:connections|oj-accounts|credential-redaction|\/push)['"]/,
       /\bprocess\.env\b/,
+      /https?:\/\/[^\s'"]+\.(?:svg|png|jpg|jpeg|webp|woff2?|css|js)/i,
     ];
 
     const violations: string[] = [];

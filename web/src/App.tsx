@@ -1,15 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Braces,
-  Flag,
-  Moon,
-  ShieldCheck,
-  Sun,
-  Trophy,
-  Upload,
-  Users,
-  X,
-} from 'lucide-react';
+import { Flag, Moon, Search, Sun, Trophy, Upload } from 'lucide-react';
 import {
   datasetMetaSchema,
   parseResultsBundle,
@@ -18,15 +8,15 @@ import {
 } from '@web/lib/results-schema';
 import { extractContestBaselines } from '@web/lib/scoring';
 import {
-  auditImportedResults,
   buildLeaderboard,
+  inspectImportedResults,
   type LeaderboardViewMode,
   type ScoringFilter,
   type SpeedTrackFilter,
 } from '@web/lib/leaderboard';
 import { buildGhostRaceTimeline } from '@web/lib/ghost-race';
 import { cn, shortId } from '@web/lib/utils';
-import { Badge, Button, Card, SegmentedTabs } from '@web/components/ui';
+import { Button, Card, SegmentedTabs } from '@web/components/ui';
 import { StandingsView } from '@web/components/standings-table';
 import { GhostRaceView } from '@web/components/ghost-race-view';
 import { ImportDialog } from '@web/components/import-dialog';
@@ -37,6 +27,14 @@ export interface AppProps {
   initialOfficialResults?: NormalizedResult[];
   initialDatasetMeta?: DatasetMeta;
   initialSampleResults?: NormalizedResult[];
+}
+
+function shortContestLabel(title: string): string {
+  return title
+    .replace(/\s+Archive$/i, '')
+    .replace(/\s+Selection$/i, '')
+    .replace(/^Codeforces Round\s+/i, 'CF #')
+    .replace(/^Codeforces\s+(\d+)\s+\(Div\.\s*2\)/i, 'CF #$1 Div.2');
 }
 
 function ThemeToggle() {
@@ -55,21 +53,21 @@ function ThemeToggle() {
         // Ignore restricted storage
       }
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', next ? '#121314' : '#f3f3f1');
+      if (meta) meta.setAttribute('content', next ? '#0f1012' : '#f5f5f2');
       return next;
     });
   };
 
   return (
-    <Button
-      variant="ghost"
-      size="icon"
+    <button
+      type="button"
       onClick={toggle}
       aria-label={dark ? '切换浅色主题' : '切换深色主题'}
       title={dark ? '切换浅色主题' : '切换深色主题'}
+      className="inline-grid size-[28px] shrink-0 place-items-center rounded-[3px] border border-border bg-surface text-ink-secondary transition-colors hover:border-muted-foreground/60 hover:text-foreground"
     >
-      {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
-    </Button>
+      {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+    </button>
   );
 }
 
@@ -84,7 +82,6 @@ export function App({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [importedResults, setImportedResults] = useState<NormalizedResult[]>([]);
-  const [importSourceLabel, setImportSourceLabel] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [sampleLoading, setSampleLoading] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -95,11 +92,10 @@ export function App({
   const [viewMode, setViewMode] = useState<LeaderboardViewMode>('grouped');
   const [speedTrack, setSpeedTrack] = useState<SpeedTrackFilter>('all');
   const [scoringFilter, setScoringFilter] = useState<ScoringFilter>('auto');
-  const [vendor, setVendor] = useState('all');
-  const [harness, setHarness] = useState('all');
   const [search, setSearch] = useState('');
   const [includeInconsistentImports, setIncludeInconsistentImports] = useState(false);
   const [selectedRaceIds, setSelectedRaceIds] = useState<Set<string>>(new Set());
+  const [auditOpen, setAuditOpen] = useState(false);
 
   // Fetch static official-results.json (+ optional dataset-meta.json) when not injected by tests
   useEffect(() => {
@@ -126,7 +122,7 @@ export function App({
             if (!cancelled && metaParsed.success) setDatasetMeta(metaParsed.data);
           }
         } catch {
-          // Optional metadata sidecar; ignore if user replaced official-results.json standalone
+          // Optional metadata sidecar
         }
       } catch (err) {
         if (!cancelled) {
@@ -148,10 +144,14 @@ export function App({
     return baselines[0]?.contest_id ?? '';
   }, [contestId, baselines]);
 
-  const auditedImports = useMemo(
-    () => auditImportedResults(importedResults, baselines),
-    [importedResults, baselines],
+  const inspectedImports = useMemo(
+    () => inspectImportedResults(importedResults, officialResults, baselines),
+    [importedResults, officialResults, baselines],
   );
+  const auditedImports = inspectedImports.items;
+  const duplicateConflicts = inspectedImports.conflicts;
+
+  const knownProblemIds = datasetMeta?.contests?.[activeContestId]?.problem_ids;
 
   const leaderboard = useMemo(
     () =>
@@ -160,10 +160,11 @@ export function App({
         viewMode,
         speedTrack,
         scoringMode: scoringFilter,
-        vendor,
-        harness,
+        vendor: 'all',
+        harness: 'all',
         search,
         includeInconsistentImports,
+        knownProblemIds,
       }),
     [
       officialResults,
@@ -173,10 +174,9 @@ export function App({
       viewMode,
       speedTrack,
       scoringFilter,
-      vendor,
-      harness,
       search,
       includeInconsistentImports,
+      knownProblemIds,
     ],
   );
 
@@ -207,15 +207,12 @@ export function App({
 
   const ghostTimeline = useMemo(() => {
     if (activeSelectedRaceEntries.length === 0) return null;
-    const knownProblems = datasetMeta?.contests?.[activeContestId]?.problem_ids;
-    return buildGhostRaceTimeline(activeSelectedRaceEntries, leaderboard.effectiveScoringMode, knownProblems);
-  }, [activeSelectedRaceEntries, leaderboard.effectiveScoringMode, datasetMeta, activeContestId]);
+    return buildGhostRaceTimeline(activeSelectedRaceEntries, leaderboard.effectiveScoringMode, knownProblemIds);
+  }, [activeSelectedRaceEntries, leaderboard.effectiveScoringMode, knownProblemIds]);
 
   const handleSwitchContest = (nextId: string) => {
     setContestId(nextId);
     setScoringFilter('auto');
-    setVendor('all');
-    setHarness('all');
     setSearch('');
     setSelectedRaceIds(new Set());
   };
@@ -252,12 +249,10 @@ export function App({
     setSelectedRaceIds(new Set(picks));
   };
 
-  const handleImportResults = (results: NormalizedResult[], sourceLabel: string) => {
+  const handleImportResults = (results: NormalizedResult[], _sourceLabel: string) => {
     setImportedResults(results);
-    setImportSourceLabel(sourceLabel);
     setImportError(null);
     setImportErrorDetails(undefined);
-    // If none of the imported runs match the current contest, jump to the first consistent imported run's contest
     const matchesCurrent = results.some(r => r.contest_id === activeContestId);
     if (!matchesCurrent) {
       const firstMatchingBaseline = results.find(r => baselines.some(b => b.contest_id === r.contest_id));
@@ -296,7 +291,6 @@ export function App({
 
   const handleClearImports = () => {
     setImportedResults([]);
-    setImportSourceLabel(null);
     setIncludeInconsistentImports(false);
     setSelectedRaceIds(prev => {
       const next = new Set<string>();
@@ -308,262 +302,238 @@ export function App({
   };
 
   const activeBaseline = leaderboard.baseline;
-  const distinctModelCount = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of officialResults) {
-      if (r.contest_id === activeContestId) set.add(r.modelFamily.key);
-    }
-    return set.size;
-  }, [officialResults, activeContestId]);
 
   return (
     <div className="min-h-screen bg-surface-canvas text-foreground">
-      {/* 2px Charcoal Top Archive Rule */}
-      <div className="h-[2px] w-full bg-primary" aria-hidden="true" />
-
-      {/* Sticky 48px Top Header */}
-      <header className="sticky top-0 z-30 border-b border-border bg-surface/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-12 max-w-[1380px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-[3px] bg-primary text-primary-foreground">
-                <Braces className="size-4" strokeWidth={2.2} />
+      {/* Compressed 44–46px Arena Topbar */}
+      <header className="sticky top-0 z-30 border-b border-border bg-surface">
+        <div className="mx-auto flex min-h-[44px] max-w-[1440px] flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 px-4 py-1.5 sm:px-5">
+          {/* Left: Brand Mark + Title + Inline Contest Switcher */}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
+              <span
+                className="inline-grid size-[24px] shrink-0 place-items-center rounded-[3px] bg-primary font-mono text-[11px] font-bold text-primary-foreground"
+                aria-hidden="true"
+              >
+                {'{ }'}
               </span>
-              <div className="leading-none">
-                <span className="block text-sm font-semibold tracking-[-0.025em]">ContestReplay</span>
-                <span className="mt-0.5 block font-mono text-[9px] uppercase tracking-[0.18em] text-muted-foreground">
-                  PUBLIC ARCHIVE
-                </span>
-              </div>
+              <span className="text-[14px] font-bold tracking-[-0.015em] text-foreground whitespace-nowrap">
+                ContestReplay 公开榜单
+              </span>
             </div>
 
-            <span className="hidden h-4 w-px bg-border-subtle md:block" aria-hidden="true" />
-
-            <div className="hidden items-center gap-1.5 rounded-[2px] border border-border-subtle bg-surface-subtle px-2 py-1 text-[11px] text-ink-secondary md:flex">
-              <ShieldCheck className="size-3.5 text-primary" />
-              <span>纯静态 · 零后端 · 本机导入不上传</span>
-            </div>
+            {baselines.length > 0 && (
+              <>
+                <span className="hidden text-border sm:inline" aria-hidden="true">/</span>
+                <nav className="flex flex-wrap items-center gap-1" aria-label="场次切换">
+                  {baselines.map(item => {
+                    const active = item.contest_id === activeContestId;
+                    return (
+                      <button
+                        key={item.contest_id}
+                        type="button"
+                        data-testid={`contest-switch-${item.contest_id}`}
+                        aria-pressed={active}
+                        onClick={() => handleSwitchContest(item.contest_id)}
+                        className={cn(
+                          'inline-flex h-[28px] items-center gap-1.5 whitespace-nowrap rounded-[3px] border px-2 text-[12px] transition-colors',
+                          active
+                            ? 'border-primary bg-primary font-semibold text-primary-foreground'
+                            : 'border-transparent bg-transparent font-medium text-ink-secondary hover:bg-surface-subtle hover:text-foreground',
+                        )}
+                      >
+                        <span>{shortContestLabel(item.contest_title)}</span>
+                        <span
+                          className={cn(
+                            'rounded-[2px] px-1 py-[1px] font-mono text-[9.5px] uppercase leading-tight',
+                            active
+                              ? 'bg-primary-foreground/15 text-primary-foreground'
+                              : 'bg-surface-head text-ink-secondary',
+                          )}
+                        >
+                          {item.default_scoring_mode}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <Button
-              variant={importedResults.length > 0 ? 'secondary' : 'primary'}
-              size="sm"
+          {/* Right: Trust Note + Ghost Race Toggle + Import Button + Theme Toggle */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="hidden px-1 text-[12px] text-ink-secondary 2xl:inline xl:inline whitespace-nowrap">
+              纯静态 · 本机导入不上传
+            </span>
+
+            <button
+              type="button"
+              data-testid="toggle-ghost-race"
+              aria-pressed={activeTab === 'race'}
+              onClick={() => setActiveTab(curr => (curr === 'race' ? 'standings' : 'race'))}
+              className={cn(
+                'inline-flex h-[28px] items-center gap-1.5 whitespace-nowrap rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors',
+                activeTab === 'race'
+                  ? 'border-primary bg-primary text-primary-foreground'
+                  : 'border-border bg-surface text-foreground hover:border-muted-foreground/60 hover:bg-surface-subtle',
+              )}
+            >
+              {activeTab === 'race' ? <Trophy className="size-3.5" /> : <Flag className="size-3.5" />}
+              <span>
+                {activeTab === 'race'
+                  ? '返回排行榜'
+                  : `赛时竞速${activeSelectedRaceEntries.length > 0 ? ` (${activeSelectedRaceEntries.length})` : ''}`}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setImportOpen(true)}
+              className="inline-flex h-[28px] items-center gap-1.5 whitespace-nowrap rounded-[3px] border border-primary bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
             >
               <Upload className="size-3.5" />
               <span>导入自跑 results.json</span>
-              {importedResults.length > 0 && (
-                <Badge tone="teal" className="ml-0.5">
-                  {importedResults.length}
-                </Badge>
+              {auditedImports.length > 0 && (
+                <span className="rounded-[2px] bg-primary-foreground/20 px-1 font-mono text-[10px] font-semibold tabular-nums">
+                  {auditedImports.length}
+                </span>
               )}
-            </Button>
+            </button>
+
             <ThemeToggle />
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="archive-grid mx-auto max-w-[1380px] px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-        {/* Archive Title + Contest Switcher */}
-        <div className="mb-5 flex flex-col gap-4 border-b border-border pb-5 xl:flex-row xl:items-end xl:justify-between">
-          <div className="min-w-0">
+      {/* Compact Single-Strip Control Bar (Standings Mode) */}
+      {activeTab === 'standings' && !loading && !loadError && (
+        <section
+          aria-label="榜单筛选与口径控制栏"
+          className="border-b border-border bg-surface-subtle"
+        >
+          <div className="mx-auto flex min-h-[44px] max-w-[1440px] flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-1.5 sm:px-5">
+            {/* Left: School/Team Rank + Speed Track + Scoring Mode */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
-                CONTEST LEADERBOARD · SCHEMA V3
-              </span>
-              {datasetMeta?.is_fixture && (
-                <Badge tone="neutral">{datasetMeta.label}</Badge>
-              )}
-              {importSourceLabel && (
-                <Badge tone="teal">已载入 {importSourceLabel}</Badge>
-              )}
+              <SegmentedTabs
+                id="leaderboard-view-mode"
+                ariaLabel="榜单排名视角"
+                size="sm"
+                value={viewMode}
+                onValueChange={setViewMode}
+                items={[
+                  { value: 'grouped', label: '按模型合并（校排）' },
+                  { value: 'flat', label: '全部配置（队排）' },
+                ]}
+              />
+
+              <SegmentedTabs
+                id="leaderboard-speed-track"
+                ariaLabel="速度赛道筛选"
+                size="sm"
+                value={speedTrack}
+                onValueChange={setSpeedTrack}
+                items={[
+                  { value: 'all', label: '全部赛道' },
+                  { value: 'standard', label: '仅 Standard' },
+                  { value: 'accelerated', label: 'Fast / Ultrafast' },
+                ]}
+              />
+
+              <SegmentedTabs
+                id="leaderboard-scoring-mode"
+                ariaLabel="计分模式切换"
+                size="sm"
+                value={scoringFilter}
+                onValueChange={setScoringFilter}
+                items={[
+                  { value: 'auto', label: '赛制默认' },
+                  { value: 'icpc', label: 'ICPC' },
+                  { value: 'ioi', label: 'IOI' },
+                  { value: 'cf', label: 'CF' },
+                ]}
+              />
             </div>
-            <h1 className="mt-1.5 text-2xl font-semibold tracking-[-0.035em] text-foreground sm:text-[28px]">
-              公开算法竞赛评测榜单
-            </h1>
-            <p className="mt-1 max-w-xl text-xs leading-5 text-muted-foreground sm:text-[13px]">
-              完整披露模型、推理强度、速度档位与 Harness 配置，按统一口径排名并支持本机导入自跑结果同轴竞速。
-            </p>
+
+            {/* Right: Compact Metadata Summary + Search Box */}
+            <div className="flex items-center gap-2">
+              {activeBaseline && (
+                <button
+                  type="button"
+                  onClick={() => setAuditOpen(v => !v)}
+                  title="点击展开协议摘要与一致性校验基线"
+                  className="hidden items-center gap-2 font-mono text-[11.5px] tabular-nums text-ink-secondary hover:text-foreground xl:inline-flex"
+                >
+                  <span>
+                    协议 {shortId(activeBaseline.protocol_sha256)} · v{activeBaseline.data_version}
+                  </span>
+                  <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+                  <span>
+                    {leaderboard.summaryStats.distinct_models} 模型 · {leaderboard.summaryStats.total_configs} 配置
+                  </span>
+                </button>
+              )}
+
+              <div className="relative w-40 xl:w-48">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  aria-label="搜索模型、厂商或档位"
+                  placeholder="搜索模型 / 厂商 / 档位…"
+                  className="h-[28px] w-full rounded-[3px] border border-border bg-surface pl-7 pr-2 text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+              </div>
+            </div>
           </div>
+        </section>
+      )}
 
-          {/* Contest Switcher */}
-          {baselines.length > 0 && (
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5" role="group" aria-label="选择场次">
-              {baselines.map(item => {
-                const active = item.contest_id === activeContestId;
-                return (
-                  <button
-                    key={item.contest_id}
-                    type="button"
-                    data-testid={`contest-switch-${item.contest_id}`}
-                    aria-pressed={active}
-                    onClick={() => handleSwitchContest(item.contest_id)}
-                    className={cn(
-                      'flex items-center gap-1.5 whitespace-nowrap rounded-[3px] border px-2.5 py-2 text-left transition-colors',
-                      active
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border bg-surface text-foreground hover:border-muted-foreground/50 hover:bg-surface-subtle',
-                    )}
-                  >
-                    <span className="text-xs font-medium">{item.contest_title}</span>
-                    <span
-                      className={cn(
-                        'rounded-[2px] px-1.5 py-0.5 font-mono text-[9px] uppercase',
-                        active
-                          ? 'bg-primary-foreground/15 text-primary-foreground'
-                          : 'bg-surface-subtle text-muted-foreground',
-                      )}
-                    >
-                      {item.default_scoring_mode}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Single Horizontal Measurement Strip (Charcoal Archive: no flashy KPI slabs) */}
-        {activeBaseline && (
-          <Card className="mb-5 grid grid-cols-2 divide-y divide-border-subtle sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-            <div className="px-4 py-3">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">当前赛制 / 题数</div>
-              <div className="mt-1 flex items-baseline gap-2 font-mono text-sm font-semibold tabular-nums">
-                <span>{leaderboard.effectiveScoringMode.toUpperCase()}</span>
-                <span className="text-xs font-normal text-muted-foreground">
-                  {activeBaseline.total_problems ? `${activeBaseline.total_problems} 题` : '—'}
-                </span>
-              </div>
-            </div>
-
-            <div className="px-4 py-3">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">官方模型 / 配置</div>
-              <div className="mt-1 flex items-baseline gap-2 font-mono text-sm font-semibold tabular-nums">
-                <span>{distinctModelCount} 家族</span>
-                <span className="text-xs font-normal text-muted-foreground">
-                  {activeBaseline.official_run_count} 组配置
-                </span>
-              </div>
-            </div>
-
-            <div className="px-4 py-3">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">协议摘要 / 数据版</div>
-              <div className="mt-1 flex items-baseline gap-2 font-mono text-sm font-semibold tabular-nums">
-                <span>{shortId(activeBaseline.protocol_sha256)}</span>
-                <span className="text-xs font-normal text-muted-foreground">v{activeBaseline.data_version}</span>
-              </div>
-            </div>
-
-            <div className="px-4 py-3">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">已选竞速 / 自跑</div>
-              <div className="mt-1 flex items-baseline gap-2 font-mono text-sm font-semibold tabular-nums">
-                <span>{activeSelectedRaceEntries.length} / 6 条</span>
-                <span className="text-xs font-normal text-muted-foreground">
-                  {leaderboard.consistentImportCount > 0 ? `+${leaderboard.consistentImportCount} 一致自跑` : '未导入自跑'}
-                </span>
-              </div>
-            </div>
-          </Card>
-        )}
-
-        {/* Primary View Tabs + Selected Ghost Race Launch Bar */}
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <SegmentedTabs
-            id="web-main-tab"
-            panelIdPrefix="web-panel"
-            ariaLabel="主功能视图"
-            value={activeTab}
-            onValueChange={setActiveTab}
-            items={[
-              { value: 'standings', label: '排行榜', icon: Trophy },
-              {
-                value: 'race',
-                label: '赛时竞速对比',
-                icon: Users,
-                count: activeSelectedRaceEntries.length > 0 ? activeSelectedRaceEntries.length : undefined,
-              },
-            ]}
-          />
-
-          {activeSelectedRaceEntries.length > 0 && activeTab === 'standings' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[11px] text-muted-foreground">
-                已选 {activeSelectedRaceEntries.length} 条轨迹
-              </span>
-              <Button variant="ghost" size="sm" onClick={() => setSelectedRaceIds(new Set())}>
-                <X className="size-3.5" />
-                清空
-              </Button>
-              <Button size="sm" onClick={() => setActiveTab('race')}>
-                <Flag className="size-3.5" />
-                进入赛时竞速对比
-              </Button>
-            </div>
-          )}
-        </div>
-
-        {/* Loading / Error / Content */}
+      {/* Main Arena Content (75%+ viewport dedicated directly to the XCPC Board) */}
+      <main className="mx-auto max-w-[1440px] px-4 py-3 sm:px-5">
         {loading ? (
           <Card className="px-6 py-16 text-center font-mono text-xs text-muted-foreground">
-            正在加载静态榜单档案…
+            正在加载静态榜单数据…
           </Card>
         ) : loadError ? (
           <Card className="px-6 py-14 text-center">
             <p className="text-sm font-medium text-danger">无法读取静态榜单数据</p>
             <p className="mt-1 font-mono text-xs text-muted-foreground">{loadError}</p>
           </Card>
+        ) : activeTab === 'standings' ? (
+          <StandingsView
+            output={leaderboard}
+            datasetMeta={datasetMeta}
+            viewMode={viewMode}
+            includeInconsistentImports={includeInconsistentImports}
+            onIncludeInconsistentChange={setIncludeInconsistentImports}
+            selectedRaceIds={selectedRaceIds}
+            onToggleRaceRun={handleToggleRaceRun}
+            onOpenImport={() => setImportOpen(true)}
+            onClearImports={handleClearImports}
+            onSwitchContest={handleSwitchContest}
+            auditOpen={auditOpen}
+            onAuditOpenChange={setAuditOpen}
+          />
         ) : (
-          <div
-            role="tabpanel"
-            id={`web-panel-${activeTab}`}
-            aria-labelledby={`web-main-tab-tab-${activeTab}`}
-          >
-            {activeTab === 'standings' ? (
-              <StandingsView
-                output={leaderboard}
-                datasetMeta={datasetMeta}
-                viewMode={viewMode}
-                onViewModeChange={setViewMode}
-                speedTrack={speedTrack}
-                onSpeedTrackChange={setSpeedTrack}
-                scoringFilter={scoringFilter}
-                onScoringFilterChange={setScoringFilter}
-                vendor={vendor}
-                onVendorChange={setVendor}
-                harness={harness}
-                onHarnessChange={setHarness}
-                search={search}
-                onSearchChange={setSearch}
-                includeInconsistentImports={includeInconsistentImports}
-                onIncludeInconsistentChange={setIncludeInconsistentImports}
-                selectedRaceIds={selectedRaceIds}
-                onToggleRaceRun={handleToggleRaceRun}
-                onOpenImport={() => setImportOpen(true)}
-                onClearImports={handleClearImports}
-                onSwitchContest={handleSwitchContest}
-              />
-            ) : (
-              <GhostRaceView
-                timeline={ghostTimeline}
-                hasConsistentImport={leaderboard.consistentImportCount > 0}
-                onQuickSelectTop={handleQuickSelectTop}
-                onBackToStandings={() => setActiveTab('standings')}
-                onClearSelection={() => setSelectedRaceIds(new Set())}
-              />
-            )}
-          </div>
+          <GhostRaceView
+            timeline={ghostTimeline}
+            hasConsistentImport={leaderboard.consistentImportCount > 0}
+            onQuickSelectTop={handleQuickSelectTop}
+            onBackToStandings={() => setActiveTab('standings')}
+            onClearSelection={() => setSelectedRaceIds(new Set())}
+          />
         )}
 
-        {/* Quiet Archival Footer */}
-        <footer className="mt-10 flex flex-col gap-2 border-t border-border-subtle pt-5 text-[11px] text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            ContestReplay Public Leaderboard · 纯静态构建（零 Runner 依赖 · 零服务端密钥 · 兼容 <code className="font-mono">results.json</code> v1–v3）
-          </div>
-          <div className="font-mono text-[10px]">
+        {/* Quiet Single-Line Archival Footer */}
+        <footer className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3 pb-4 text-[11.5px] text-muted-foreground">
+          <span>
+            ContestReplay 公开静态榜单 · 零 Runner 依赖 · 兼容 <code className="font-mono">results.json</code> v1–v3
+          </span>
+          <span className="font-mono text-[11px]">
             官方结果与本机自跑结果共用同一公开格式与前端
-          </div>
+          </span>
         </footer>
       </main>
 
@@ -572,6 +542,7 @@ export function App({
         open={importOpen}
         onOpenChange={setImportOpen}
         auditedImports={auditedImports}
+        duplicateConflicts={duplicateConflicts}
         onImportResults={handleImportResults}
         onClearImports={handleClearImports}
         onLoadSampleImport={handleLoadSampleImport}

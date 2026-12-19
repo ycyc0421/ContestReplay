@@ -53,12 +53,57 @@ function isUnambiguouslyZeroVerdict(verdict: string): boolean {
   ].includes(verdict);
 }
 
+export function normalizeShortVerdict(verdict: string): string {
+  const v = verdict.trim();
+  if (['accepted', 'OK', 'AC'].includes(v)) return 'AC';
+  if (['wrong_answer', 'WRONG_ANSWER', 'WA'].includes(v)) return 'WA';
+  if (['time_limit_exceeded', 'TIME_LIMIT_EXCEEDED', 'TLE'].includes(v)) return 'TLE';
+  if (['memory_limit_exceeded', 'MEMORY_LIMIT_EXCEEDED', 'MLE'].includes(v)) return 'MLE';
+  if (['runtime_error', 'RUNTIME_ERROR', 'RE'].includes(v)) return 'RE';
+  if (['compilation_error', 'COMPILATION_ERROR', 'CE'].includes(v)) return 'CE';
+  if (['presentation_error', 'PE'].includes(v)) return 'PE';
+  if (['idleness_limit_exceeded', 'ILE'].includes(v)) return 'ILE';
+  if (['PARTIAL', 'partial'].includes(v)) return 'PARTIAL';
+  if (v === 'invalid_submission') return 'INV';
+  if (v === 'SKIPPED') return 'SKIP';
+  if (v === 'REJECTED') return 'REJ';
+  return v.toUpperCase().slice(0, 6);
+}
+
+export function compareProblemIds(a: string, b: string): number {
+  const numA = Number(a);
+  const numB = Number(b);
+  if (Number.isFinite(numA) && Number.isFinite(numB)) return numA - numB;
+  return a.localeCompare(b, undefined, { numeric: true });
+}
+
+export interface SubmissionAnnotation {
+  submission: ResultSubmission;
+  index: number;
+  minute: number;
+  short_verdict: string;
+  is_accepted: boolean;
+  is_non_penalized: boolean;
+  counted_for_penalty: boolean;
+  after_first_ac: boolean;
+  note: string;
+}
+
 export interface ProblemScoreBreakdown {
   solved: boolean;
   attempts_before_ac: number;
+  non_penalized_before_ac: number;
+  total_attempts: number;
   first_ac_ms?: number;
+  first_ac_minute?: number;
   penalty_minutes?: number;
   points: number;
+  max_points?: number;
+  best_score_ms?: number;
+  last_verdict?: string;
+  cf_base_points?: number;
+  cf_wrong_deduction?: number;
+  submissions: SubmissionAnnotation[];
 }
 
 export interface ScoredResult {
@@ -119,28 +164,81 @@ export function scoreResult(
 
     let firstAc: ResultSubmission | undefined;
     let wrongBeforeAc = 0;
+    let nonPenalizedBeforeAc = 0;
     let bestSubScore = 0;
     let bestSubElapsed = 0;
+    let observedMaxPoints: number | undefined;
+    const annotated: SubmissionAnnotation[] = [];
 
-    for (const s of ordered) {
-      const subPts = typeof s.score === 'number' ? s.score : isAcceptedVerdict(s.verdict) ? (s.max_points ?? 0) : 0;
-      if (subPts > bestSubScore) {
+    for (let i = 0; i < ordered.length; i++) {
+      const s = ordered[i]!;
+      const minute = Math.floor(s.elapsed_ms / 60_000);
+      const shortVerdict = normalizeShortVerdict(s.verdict);
+      const accepted = isAcceptedVerdict(s.verdict);
+      const nonPenalized = isNonPenalizedVerdict(s.verdict);
+      if (typeof s.max_points === 'number' && (observedMaxPoints === undefined || s.max_points > observedMaxPoints)) {
+        observedMaxPoints = s.max_points;
+      }
+
+      const subPts = typeof s.score === 'number' ? s.score : accepted ? (s.max_points ?? 0) : 0;
+      const improvedIoi = subPts > bestSubScore;
+      if (improvedIoi) {
         bestSubScore = subPts;
         bestSubElapsed = s.elapsed_ms;
       }
+
+      const afterFirstAc = Boolean(firstAc);
+      let countedForPenalty = false;
+      let note = '';
+
       if (!firstAc) {
-        if (isAcceptedVerdict(s.verdict)) {
+        if (accepted) {
           firstAc = s;
-        } else if (!isNonPenalizedVerdict(s.verdict)) {
+          if (mode === 'ioi') {
+            note = `满分 ${subPts}`;
+          } else if (mode === 'cf') {
+            note = `首过 ${minute}m`;
+          } else {
+            note = `首过计 ${minute}m`;
+          }
+        } else if (nonPenalized) {
+          nonPenalizedBeforeAc++;
+          note = '不计罚时';
+        } else {
           wrongBeforeAc++;
+          countedForPenalty = true;
+          if (mode === 'ioi') {
+            note = subPts > 0 ? (improvedIoi ? `提分至 ${subPts}` : `得分 ${subPts}`) : '0 分';
+          } else if (mode === 'cf') {
+            note = '错误试错';
+          } else {
+            note = '+20 min';
+          }
         }
+      } else {
+        note = mode === 'ioi' ? (subPts > 0 ? `得分 ${subPts}` : '未提分') : 'AC 后忽略';
       }
+
+      annotated.push({
+        submission: s,
+        index: i + 1,
+        minute,
+        short_verdict: shortVerdict,
+        is_accepted: accepted,
+        is_non_penalized: nonPenalized,
+        counted_for_penalty: countedForPenalty,
+        after_first_ac: afterFirstAc,
+        note,
+      });
     }
 
     if (bestSubScore > 0) {
       ioiPoints += bestSubScore;
       lastImproveMs = Math.max(lastImproveMs, bestSubElapsed);
     }
+
+    const lastSub = ordered[ordered.length - 1];
+    const lastVerdict = lastSub ? normalizeShortVerdict(lastSub.verdict) : undefined;
 
     if (firstAc) {
       solved++;
@@ -156,11 +254,20 @@ export function scoreResult(
             ? firstAc.score
             : undefined;
       let problemCf = 0;
+      let cfWrongDeduction: number | undefined;
       if (explicitCfBase !== undefined) {
-        const wrongDeduction = explicitCfBase >= 500 ? 50 : explicitCfBase * 0.1;
-        const rawCf = Math.max(0.3 * explicitCfBase, explicitCfBase * (1 - minutes / 250) - wrongDeduction * wrongBeforeAc);
+        cfWrongDeduction = explicitCfBase >= 500 ? 50 : explicitCfBase * 0.1;
+        const rawCf = Math.max(0.3 * explicitCfBase, explicitCfBase * (1 - minutes / 250) - cfWrongDeduction * wrongBeforeAc);
         problemCf = explicitCfBase >= 100 ? Math.round(rawCf) : Math.round(rawCf * 100) / 100;
         cfPoints += problemCf;
+        // Backfill CF wrong deduction notes
+        if (mode === 'cf') {
+          for (const ann of annotated) {
+            if (ann.counted_for_penalty) {
+              ann.note = `-${cfWrongDeduction} 分`;
+            }
+          }
+        }
       } else {
         missingCfWeight = true;
       }
@@ -168,15 +275,38 @@ export function scoreResult(
       per_problem[problemId] = {
         solved: true,
         attempts_before_ac: wrongBeforeAc,
+        non_penalized_before_ac: nonPenalizedBeforeAc,
+        total_attempts: ordered.length,
         first_ac_ms: firstAc.elapsed_ms,
-        ...(mode === 'icpc' ? { penalty_minutes: icpcPen } : {}),
+        first_ac_minute: minutes,
+        penalty_minutes: icpcPen,
         points: mode === 'cf' ? problemCf : mode === 'ioi' ? bestSubScore : (firstAc.score ?? firstAc.max_points ?? 1),
+        ...(observedMaxPoints !== undefined ? { max_points: observedMaxPoints } : {}),
+        ...(bestSubScore > 0 ? { best_score_ms: bestSubElapsed } : {}),
+        ...(lastVerdict ? { last_verdict: lastVerdict } : {}),
+        ...(explicitCfBase !== undefined ? { cf_base_points: explicitCfBase } : {}),
+        ...(cfWrongDeduction !== undefined ? { cf_wrong_deduction: cfWrongDeduction } : {}),
+        submissions: annotated,
       };
     } else {
+      // For unsolved problems in ICPC, wrong attempts do not incur total penalty
+      if (mode === 'icpc') {
+        for (const ann of annotated) {
+          if (ann.counted_for_penalty) {
+            ann.note = '未过不计罚';
+          }
+        }
+      }
       per_problem[problemId] = {
         solved: false,
         attempts_before_ac: wrongBeforeAc,
+        non_penalized_before_ac: nonPenalizedBeforeAc,
+        total_attempts: ordered.length,
         points: mode === 'ioi' ? bestSubScore : 0,
+        ...(observedMaxPoints !== undefined ? { max_points: observedMaxPoints } : {}),
+        ...(bestSubScore > 0 ? { best_score_ms: bestSubElapsed } : {}),
+        ...(lastVerdict ? { last_verdict: lastVerdict } : {}),
+        submissions: annotated,
       };
     }
   }

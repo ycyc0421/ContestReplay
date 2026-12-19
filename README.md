@@ -120,8 +120,10 @@ pnpm run dev:web     # 本地静态开发预览（默认 http://127.0.0.1:5174�
 pnpm test:web        # 运行公开榜单单元测试与组件测试（含于 pnpm test）
 ```
 
-- **统一对比与披露口径（方案 A + 方案 C + Standard/Fast 赛道）**：默认以**「模型主代表」**按模型家族聚合展示当前赛道下的最优配置，每行显式披露 `effort`、`speed_tier`（`standard` / `fast` / `ultrafast`）、`harness` 与短 `revision`，点击「N 个变体」可原位展开该模型全部配置；同时支持一键切换**「全部配置」**（完整事实层平铺）与**「全部赛道 / 仅 Standard / Fast / Ultrafast」**筛选器，以及**「赛制默认 / ICPC / IOI / Codeforces」**实时重算。
-- **本机导入 `results.json` 对比与 Ghost Racing**：访客可在浏览器本地导入 `cr results export` 生成的 `results.json`（单文件上限 16 MB，纯内存解析、不上传服务器）。系统严格校验 `protocol_sha256`、`data_version` 与 `contest_revision`：完全一致的运行以「自跑导入 · ✓ 协议一致」并入同口径排名并支持与官方模型同步 Ghost Racing；协议或版本不一致的运行自动隔离并列出精确差异，绝不静默混入官方名次。
+- **经典 XCPCIO 精密赛场板与两层聚合（方案 A）**：采用紧凑 44px 赛场顶栏 + 单条控制带，将 75%+ 桌面视口直接留给带完整逐题网格（`A–J` / `A–F` / `P1–P4`）、一血高亮、点击题格罚时/提交明细浮层与底部 `Σ` 全场通过/提交汇总行的 XCPC 榜单，并内置纯本地 SVG 厂商/模型品牌图标与明暗双主题。
+  - **第一层（重复运行聚合）**：同一 `(source, contest_id, agent_revision, consistency_bucket)` 的多次运行自动聚合为一条配置，默认展示最佳局（Best Run），并附 `×N` 胶囊；点击 `×N` 或模型名可展开遥测与单局切换浮层，实时切换查看任意单局的逐题状态与耗时。
+  - **第二层（校排 / 队排与赛道筛选）**：默认**「按模型合并（校排）」**每模型占 1 个正式名次，点击 `▸ N` 在表内原位展开同模型其余配置（标为 `*`、与逐题列严格对齐）；支持一键切换**「全部配置（队排）」**、**「全部赛道 / 仅 Standard / Fast / Ultrafast」**筛选器以及**「赛制默认 / ICPC / IOI / CF」**实时重算。
+- **本机导入 `results.json` 对比、重号冲突检测与 Ghost Racing**：访客可在浏览器本地导入 `cr results export` 生成的 `results.json`（单文件上限 16 MB，纯内存解析、不上传服务器）。系统严格校验 `protocol_sha256`、`data_version`、`contest_revision` 并显式报告重复/冲突 `run_id`（区分内容一致去重与内容冲突）：完全一致的运行以「自跑 ✓一致」并入同口径排名并支持与官方模型同步 Ghost Racing；协议或版本不一致的运行自动隔离并列出精确差异，绝不静默混入官方名次。
 - **替换为真实公开数据**：仓库内置 `web/public/data/official-results.json`（脱敏基线样本）与 `web/public/data/sample-import.json`（示例自跑包）。正式发布时，将 `cr results export` 合并后的真实结果直接覆盖 `web/public/data/official-results.json`（并可按需更新或移除 `web/public/data/dataset-meta.json`）后重新执行 `pnpm run build:web` 即可。
 
 ## Studio 配置契约与 Provider 凭据库

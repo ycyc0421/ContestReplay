@@ -120,6 +120,14 @@
           "language": "cpp20",
           "score": 1,
           "max_points": 1
+        },
+        {
+          "id": "imp1-s10",
+          "problem_id": "I",
+          "elapsed_ms": 16200000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
         }
       ]
     },
