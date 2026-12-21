@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { realpath, writeFile } from 'node:fs/promises';
+import { relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { codeforcesContest, saveAgent, saveContest } from './author.js';
+import { FieldError } from './agent-manifest.js';
+import { saveAgent } from './author.js';
 import { coverageRerunRequestSchema } from './automation.js';
+import { importCodeforces } from './codeforces.js';
 import { Connections } from './connections.js';
 import { OjAccounts, type previewContest as defaultPreviewContest, type probeOjAccountSession as defaultProbeOjAccount } from './judges/index.js';
 import { chunkGroupIdSchema, executeJob, makeChunkedPlans, planSchema, type Plan } from './plan.js';
@@ -44,7 +46,13 @@ import {
 } from './queue.js';
 import { exportBatch, exportRun, rankResults, resultBundle, type Result } from './results.js';
 import { WorkspaceIndex } from './sqlite-index.js';
-import { loadStudioContest } from './contest-author.js';
+import {
+  loadStudioContest,
+  outputPath,
+  resolveStudioContestFromParsed,
+  sanitizeStudioIssue,
+  withWorkspaceLock,
+} from './contest-author.js';
 import { configError, configRoute, isConfigRoute, loadStudioAgent } from './studio-config-api.js';
 import { coverageResponseSchema, type CoverageCell } from './studio-contract.js';
 import { serveStudioStatic, studioCsp } from './studio-static.js';
@@ -451,15 +459,84 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
       }
 
       if (req.method === 'POST' && ['/api/config/agent', '/api/config/contest', '/api/config/codeforces'].includes(path)) {
-        const { file, config } = await body(req);
+        const rawBody = await body(req);
+        if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+          throw new HttpError(400, 'Expected JSON object');
+        }
+        const { file, config } = rawBody as { file?: unknown; config?: unknown };
         if (typeof file !== 'string' || !file.trim()) throw new HttpError(400, 'Expected local output path');
-        const target = resolve(opts.base ?? process.cwd(), file);
-        const saved = path.endsWith('/agent')
-          ? await saveAgent(target, config)
-          : path.endsWith('/codeforces')
-            ? await codeforcesContest(target, config, control.signal)
-            : await saveContest(target, config);
-        return json(res, { path: saved }, 201);
+        try {
+          const isAgent = path.endsWith('/agent');
+          const isCodeforces = path.endsWith('/codeforces');
+          const target = await outputPath(base, file, root);
+          if (isAgent) {
+            if (!target.endsWith('.toml')) {
+              throw new FieldError(['file'], 'Agent output must end in .toml');
+            }
+            await withWorkspaceLock(base, root, async () => {
+              await saveAgent(target, config);
+            });
+          } else {
+            if (!target.endsWith('.json')) {
+              throw new FieldError(['file'], 'Contest output must end in .json');
+            }
+            let rawContest: unknown = config;
+            if (isCodeforces) {
+              const input = z.strictObject({
+                contest: z.number().int().positive(),
+                id: z.string().min(1),
+                pdf: z.string().min(1),
+                handle: z.string().min(1),
+                languages: z.record(z.string(), z.number().int().positive()),
+              }).parse(config);
+              const result = await importCodeforces(input.contest, control.signal);
+              const pointsKnown = result.problems.every(
+                p => typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1,
+              );
+              rawContest = {
+                schema_version: 2,
+                contest_id: input.id,
+                data_version: 1,
+                title: result.contest.name,
+                source: { name: 'Codeforces', url: `https://codeforces.com/contest/${input.contest}` },
+                materials: { entrypoint: { kind: 'pdf', path: input.pdf } },
+                problems: result.problems.map(p => {
+                  const verified = typeof p.points === 'number' && Number.isFinite(p.points) && p.points >= 1;
+                  return { id: p.index, max_points: verified ? Math.round(p.points!) : 1, points_verified: verified };
+                }),
+                judge: {
+                  kind: 'codeforces',
+                  contest_id: input.contest,
+                  handle: input.handle,
+                  languages: input.languages,
+                  points_known: pointsKnown,
+                },
+              };
+            }
+            await withWorkspaceLock(base, root, async () => {
+              const { contest } = await resolveStudioContestFromParsed(root, base, target, rawContest, 'config');
+              const { statement: _legacy, ...manifest } = contest;
+              await writeFile(target, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+            });
+          }
+          const realBase = await realpath(base);
+          return json(res, { path: relative(realBase, target) }, 201);
+        } catch (error) {
+          const err = configError(error);
+          const realBase = await realpath(base).catch(() => base);
+          const sensitive = [base, realBase, root];
+          return json(
+            res,
+            {
+              error: sanitizeStudioIssue(err.error, sensitive),
+              issues: err.issues.map(item => ({
+                ...item,
+                message: sanitizeStudioIssue(item.message, sensitive),
+              })),
+            },
+            err.status,
+          );
+        }
       }
 
       const exported = path.match(/^\/api\/batches\/([^/]+)\/results$/);

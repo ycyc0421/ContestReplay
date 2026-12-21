@@ -122,11 +122,16 @@ export const catalogAgentSchema = z.strictObject({
   speed_tier: speedTierResponseSchema.optional(),
   reasoning_effort: z.string().optional(),
   harness: z.string(), provider: z.string().optional(), provider_mode: providerModeSchema.optional(),
-  provider_available: z.boolean(), credential_ready: z.boolean().optional(), valid: z.boolean(), issues: z.array(z.string()),
+  provider_available: z.boolean(), credential_ready: z.boolean().optional(),
+  profile_sha256: sha256Digest.optional(),
+  effective_sha256: sha256Digest.optional(),
+  valid: z.boolean(), issues: z.array(z.string()),
 });
 export const catalogContestSchema = z.strictObject({
   id: z.string(), path: z.string(), title: z.string(), data_version: z.number(),
   judge_kind: z.string(), problem_count: z.number().int().nonnegative(), time_limit_ms: z.number().int().positive(),
+  attachment_count: z.number().int().nonnegative().optional(),
+  contest_revision: sha256Digest.optional(),
   protocol_preset: protocolPresetResponseSchema.optional(), scoring_mode: scoringModeResponseSchema.optional(),
   valid: z.boolean(), issues: z.array(z.string()),
 });

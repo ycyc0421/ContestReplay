@@ -13,15 +13,19 @@ import {
   legacyAgentSchema,
   legacyContestSchema,
   resolveContest,
+  resolveLoadedAgent,
   sha256,
   validated,
+  type AgentExternalFileReader,
   type ContestArtifactReader,
 } from './config.js';
+import type { Connections } from './connections.js';
 import { managedMaterial } from './materials.js';
 import { FieldError, manifestSchema } from './agent-manifest.js';
 import { importCodeforces } from './codeforces.js';
 import { inspectPdf } from './pdf-synth.js';
 import { protocolPresets, resolveProtocolPreset } from './protocol.js';
+import { documentFormat, parseDocumentText } from './serialization.js';
 
 export const FORBIDDEN_WORKSPACE_DIRS = new Set(['node_modules', 'dist', 'coverage', 'runs']);
 const MANAGED_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -120,9 +124,74 @@ export async function resolveRealPathOrAncestor(targetPath: string): Promise<str
   }
 }
 
-function isWithinOrEqual(candidate: string, boundary: string): boolean {
+export function isWithinOrEqual(candidate: string, boundary: string): boolean {
   const rel = relative(boundary, candidate);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export function sanitizeStudioIssue(
+  error: unknown,
+  sensitivePaths: readonly (string | undefined)[],
+  fallback = 'Invalid configuration',
+): string {
+  const raw = typeof error === 'string' ? error : error instanceof Error ? error.message : fallback;
+  let cleaned = raw;
+  const uniquePaths = [...new Set(sensitivePaths.filter((p): p is string => Boolean(p)))].sort((a, b) => b.length - a.length);
+  for (const p of uniquePaths) {
+    if (cleaned.includes(p)) {
+      cleaned = cleaned.replaceAll(p, '<workspace>');
+    }
+  }
+  // Redact any remaining absolute Unix/Windows host paths while preserving http(s):// URLs.
+  cleaned = cleaned.replace(/(^|[\s'"(=])(?:\/[^\s'"(),;]+|[A-Za-z]:\\[^\s'"(),;]+)/g, '$1<path>');
+  return cleaned;
+}
+
+export function makeStudioExternalReader(
+  base: string,
+  root: string,
+  target: string,
+  fieldName: string,
+): AgentExternalFileReader {
+  return async (refPath, expectedSha256, limit) => {
+    if (!refPath || refPath.includes('\0')) {
+      throw new FieldError([fieldName], 'Referenced file path is invalid');
+    }
+    const realBase = await realpath(base);
+    const candidate = isAbsolute(refPath) ? resolve(refPath) : resolve(dirname(target), refPath);
+    const relFromBase = relative(realBase, candidate);
+    if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${sep}`) || isAbsolute(relFromBase)) {
+      throw new FieldError([fieldName], 'Referenced file must be inside the Studio workspace');
+    }
+    const verified = await existingWorkspaceFile(base, relFromBase, fieldName, root);
+    const bytes = await readWorkspaceFileNoFollow(verified, limit, fieldName);
+    if (expectedSha256 && sha256(bytes) !== expectedSha256) {
+      throw new FieldError([fieldName], 'Referenced file SHA-256 mismatch');
+    }
+    return bytes;
+  };
+}
+
+export async function readStudioAgentFile(base: string, root: string, relPath: string, fieldName = 'path') {
+  const target = await existingWorkspaceFile(base, relPath, fieldName, root);
+  let format;
+  try { format = documentFormat(target); } catch { throw new FieldError([fieldName], 'Unsupported Agent manifest extension'); }
+  const bytes = await readWorkspaceFileNoFollow(target, 1_000_000, fieldName);
+  const parsed = parseDocumentText(bytes.toString('utf8'), format);
+  assertAgentDocument(target, parsed, fieldName);
+  return { target, format, bytes, parsed };
+}
+
+export async function loadStudioAgent(base: string, root: string, relPath: string, store: Connections, fieldName = 'path') {
+  const { target, format, bytes, parsed } = await readStudioAgentFile(base, root, relPath, fieldName);
+  const loaded = await resolveLoadedAgent(
+    parsed,
+    bytes,
+    target,
+    store,
+    makeStudioExternalReader(base, root, target, fieldName),
+  );
+  return { target, format, parsed, loaded };
 }
 
 async function assertNoSymlinkSegments(rootDir: string, relParts: string[], fieldName: string): Promise<void> {
@@ -674,7 +743,13 @@ export async function resolveStudioContestFromParsed(
     return { path: nextAtt.fullPath, bytes: nextAtt.bytes, hash: nextAtt.sha256 };
   };
 
-  return resolveContest(v, target, memoryReader);
+  const resolved = await resolveContest(v, target, memoryReader);
+  const artifactPaths = [
+    verifiedEntrypoint.fullPath,
+    ...(verifiedAnswers ? [verifiedAnswers.fullPath] : []),
+    ...verifiedAttachments.map(a => a.fullPath),
+  ];
+  return { ...resolved, artifactPaths };
 }
 
 export async function loadStudioContest(root: string, base: string, relPath: string, fieldName = 'path') {

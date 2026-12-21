@@ -17,7 +17,6 @@ import {
   resolveLoadedAgent,
   revisionFor,
   sha256,
-  type AgentExternalFileReader,
 } from './config.js';
 import { connectionId, ConnectionError, createConnectionSchema, endpoint, patchConnectionSchema, rotateConnectionSchema, type Connections } from './connections.js';
 import {
@@ -28,18 +27,24 @@ import {
   FORBIDDEN_WORKSPACE_DIRS,
   isForbiddenWorkspaceRelPath,
   isReservedNonManifestFilename,
+  isWithinOrEqual,
   inspectStudioPdfBytes,
+  loadStudioAgent,
   loadStudioContest,
+  makeStudioExternalReader,
   outputPath,
+  readStudioAgentFile,
   readWorkspaceFileNoFollow,
   resolveRealPathOrAncestor,
   resolveStudioContestFromParsed,
   resolveStudioPreviewPdf,
+  sanitizeStudioIssue,
   updateContestDocument,
   verifyManagedMaterialFile,
   verifyManagedMaterialsRoot,
   withWorkspaceLock,
 } from './contest-author.js';
+export { loadStudioAgent };
 import { imageFor, inspectImage } from './docker.js';
 import { builtinModel, codexModel, efforts, harnessCapabilities, serviceTierSchema, speedTierSchema } from './harnesses.js';
 import {
@@ -224,83 +229,13 @@ export function configError(error: unknown) {
   if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
     return { status: 404, error: 'Resource not found', issues: [] };
   }
-  return { status: 400, error: error instanceof Error ? error.message : 'Could not process configuration', issues: [] };
+  return { status: 400, error: sanitizeStudioIssue(error, [], 'Could not process configuration'), issues: [] };
 }
 const ZodError = z.ZodError;
 const safeIssue = (code: string) => code === 'unrecognized_keys' ? 'Contains unsupported fields' : 'Invalid or missing value';
 
 const MANAGED_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MANAGED_ASSET_EXT = /^\.[A-Za-z0-9]{1,12}$/;
-
-function isWithinOrEqual(candidate: string, boundary: string): boolean {
-  const rel = relative(boundary, candidate);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-function sanitizeStudioIssue(
-  error: unknown,
-  sensitivePaths: readonly (string | undefined)[],
-  fallback = 'Invalid configuration',
-): string {
-  const raw = error instanceof Error ? error.message : fallback;
-  let cleaned = raw;
-  const uniquePaths = [...new Set(sensitivePaths.filter((p): p is string => Boolean(p)))].sort((a, b) => b.length - a.length);
-  for (const p of uniquePaths) {
-    if (cleaned.includes(p)) {
-      cleaned = cleaned.replaceAll(p, '<workspace>');
-    }
-  }
-  // Redact any remaining absolute Unix/Windows host paths while preserving http(s):// URLs.
-  cleaned = cleaned.replace(/(^|[\s'"(=])(?:\/[^\s'"(),;]+|[A-Za-z]:\\[^\s'"(),;]+)/g, '$1<path>');
-  return cleaned;
-}
-
-function makeStudioExternalReader(
-  base: string,
-  root: string,
-  target: string,
-  fieldName: string,
-): AgentExternalFileReader {
-  return async (refPath, expectedSha256, limit) => {
-    if (!refPath || refPath.includes('\0')) {
-      throw new FieldError([fieldName], 'Referenced file path is invalid');
-    }
-    const realBase = await realpath(base);
-    const candidate = isAbsolute(refPath) ? resolve(refPath) : resolve(dirname(target), refPath);
-    const relFromBase = relative(realBase, candidate);
-    if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${sep}`) || isAbsolute(relFromBase)) {
-      throw new FieldError([fieldName], 'Referenced file must be inside the Studio workspace');
-    }
-    const verified = await existingWorkspaceFile(base, relFromBase, fieldName, root);
-    const bytes = await readWorkspaceFileNoFollow(verified, limit, fieldName);
-    if (expectedSha256 && sha256(bytes) !== expectedSha256) {
-      throw new FieldError([fieldName], 'Referenced file SHA-256 mismatch');
-    }
-    return bytes;
-  };
-}
-
-async function readStudioAgentFile(base: string, root: string, relPath: string, fieldName = 'path') {
-  const target = await existingWorkspaceFile(base, relPath, fieldName, root);
-  let format;
-  try { format = documentFormat(target); } catch { throw new FieldError([fieldName], 'Unsupported Agent manifest extension'); }
-  const bytes = await readWorkspaceFileNoFollow(target, 1_000_000, fieldName);
-  const parsed = parseDocumentText(bytes.toString('utf8'), format);
-  assertAgentDocument(target, parsed, fieldName);
-  return { target, format, bytes, parsed };
-}
-
-export async function loadStudioAgent(base: string, root: string, relPath: string, store: Connections, fieldName = 'path') {
-  const { target, format, bytes, parsed } = await readStudioAgentFile(base, root, relPath, fieldName);
-  const loaded = await resolveLoadedAgent(
-    parsed,
-    bytes,
-    target,
-    store,
-    makeStudioExternalReader(base, root, target, fieldName),
-  );
-  return { target, format, parsed, loaded };
-}
 
 async function scanWorkspaceConfigFiles(base: string, root: string, extensions: RegExp, limitError: () => Error) {
   const realBase = await realpath(base);
@@ -1244,9 +1179,9 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
     }
     return { data: exportSchemas(parsedTarget.data) };
   }
-  if (method === 'GET' && path === '/api/catalog/agents') return { data: { agents: await agentCatalog(base, store) } };
-  if (method === 'GET' && path === '/api/catalog/contests') return { data: { contests: await contestCatalog(base) } };
-  if (method === 'POST' && path === '/api/matrix') return { data: await evaluateMatrix(await body(), base, store) };
+  if (method === 'GET' && path === '/api/catalog/agents') return { data: { agents: await agentCatalog(base, store, root) } };
+  if (method === 'GET' && path === '/api/catalog/contests') return { data: { contests: await contestCatalog(base, root) } };
+  if (method === 'POST' && path === '/api/matrix') return { data: await evaluateMatrix(await body(), base, store, root) };
 
   // Providers / legacy Connections CRUD
   const match = path.match(/^\/api\/(providers|connections)(?:\/([^/]+)(\/rotate)?)?$/);
