@@ -539,6 +539,7 @@ async function resolveWorkspaceArtifactWithRootFallback(
   rawPath: string,
   fieldPath: string[],
   fieldName: string,
+  allowWorkspaceRootFallback = false,
 ): Promise<string> {
   const realBase = await realpath(base);
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(dirname(target), rawPath);
@@ -549,6 +550,7 @@ async function resolveWorkspaceArtifactWithRootFallback(
   try {
     return await existingWorkspaceFile(base, relFromBase, fieldName, root);
   } catch (error) {
+    if (!allowWorkspaceRootFallback) throw error;
     const canTryWorkspaceRoot =
       error instanceof FieldError &&
       error.status === 404 &&
@@ -645,6 +647,7 @@ async function resolveStudioArtifact(opts: {
   forbiddenAnswers?: { fullPath?: string; sha256?: string };
   cloneContext?: CloneSourceContext;
   clonedManagedOut?: string[];
+  allowWorkspaceRootFallback?: boolean;
 }): Promise<{ fullPath: string; relativePath: string; sha256: string; bytes: Buffer }> {
   const {
     root,
@@ -659,6 +662,7 @@ async function resolveStudioArtifact(opts: {
     forbiddenAnswers,
     cloneContext,
     clonedManagedOut,
+    allowWorkspaceRootFallback = false,
   } = opts;
   const fieldName = fieldPath.join('.');
   if (!rawPath || rawPath.includes('\0')) {
@@ -727,7 +731,15 @@ async function resolveStudioArtifact(opts: {
       }
     } else {
       // Must be a regular, non-symlink, workspace-confined file (excluding hidden dirs, forbidden roots, and run root).
-      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(base, root, target, rawPath, fieldPath, fieldName);
+      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(
+        base,
+        root,
+        target,
+        rawPath,
+        fieldPath,
+        fieldName,
+        allowWorkspaceRootFallback,
+      );
     }
   }
 
@@ -800,7 +812,9 @@ export async function resolveStudioContestFromParsed(
   target: string,
   parsed: unknown,
   fieldName = 'path',
+  opts?: { allowWorkspaceRootFallback?: boolean; normalizeRelativePaths?: boolean },
 ) {
+  const allowWorkspaceRootFallback = opts?.allowWorkspaceRootFallback ?? false;
   assertContestDocument(target, parsed, fieldName);
   const old = legacyContestSchema.safeParse(parsed);
   const candidate = old.success
@@ -838,6 +852,7 @@ export async function resolveStudioContestFromParsed(
       contestId: v.contest_id,
       limit: 4_000_000,
       fieldPath: ['judge', 'answers', 'path'],
+      allowWorkspaceRootFallback,
     });
   }
 
@@ -851,6 +866,7 @@ export async function resolveStudioContestFromParsed(
     contestId: v.contest_id,
     limit: pdfLimit,
     fieldPath: ['materials', 'entrypoint', 'path'],
+    allowWorkspaceRootFallback,
   });
 
   const verifiedAttachments: Array<Awaited<ReturnType<typeof resolveStudioArtifact>>> = [];
@@ -875,12 +891,23 @@ export async function resolveStudioContestFromParsed(
       forbiddenAnswers: verifiedAnswers
         ? { fullPath: verifiedAnswers.fullPath, sha256: verifiedAnswers.sha256 }
         : undefined,
+      allowWorkspaceRootFallback,
     });
     totalAttachmentBytes += resolved.bytes.length;
     if (totalAttachmentBytes > 32_000_000) {
       throw new FieldError(['materials', 'attachments'], 'Attachments exceed 32 MB');
     }
     verifiedAttachments.push(resolved);
+  }
+
+  if (opts?.normalizeRelativePaths) {
+    v.materials.entrypoint.path = verifiedEntrypoint.relativePath;
+    for (let idx = 0; idx < verifiedAttachments.length; idx++) {
+      v.materials.attachments[idx]!.path = verifiedAttachments[idx]!.relativePath;
+    }
+    if (v.judge.kind === 'local' && verifiedAnswers) {
+      v.judge.answers.path = verifiedAnswers.relativePath;
+    }
   }
 
   let attIndex = 0;
@@ -1011,7 +1038,15 @@ export async function resolveStudioPreviewPdf(opts: {
       verifiedPath = managed.fullPath;
       displayPath = managedRef;
     } else {
-      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(base, root, target, pdfPath, ['pdf_path'], 'pdf_path');
+      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(
+        base,
+        root,
+        target,
+        pdfPath,
+        ['pdf_path'],
+        'pdf_path',
+        true,
+      );
       if (isJudgeAnswerFilename(verifiedPath)) {
         throw new FieldError(['pdf_path'], 'Answer files cannot be used as contest entrypoint');
       }
@@ -1100,6 +1135,7 @@ async function prepareContestWrite(
       contestId,
       limit: 4_000_000,
       fieldPath: ['judge', 'answers', 'path'],
+      allowWorkspaceRootFallback: true,
     });
     sourceAnswersFullPath = verifiedAnswers.fullPath;
     answersBytes = verifiedAnswers.bytes;
@@ -1169,6 +1205,7 @@ async function prepareContestWrite(
     fieldPath: ['materials', 'entrypoint', 'path'],
     cloneContext,
     clonedManagedOut,
+    allowWorkspaceRootFallback: true,
   });
 
   const verifiedAttachments: Array<{
@@ -1195,6 +1232,7 @@ async function prepareContestWrite(
       forbiddenAnswers: answersHash ? { fullPath: sourceAnswersFullPath, sha256: answersHash } : undefined,
       cloneContext,
       clonedManagedOut,
+      allowWorkspaceRootFallback: true,
     });
     totalAttachmentBytes += resolved.bytes.length;
     if (totalAttachmentBytes > 32_000_000) {

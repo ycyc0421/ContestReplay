@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startStudio } from '../dist/studio.js';
 import { Connections } from '../dist/connections.js';
-import { loadAgent } from '../dist/config.js';
+import { loadAgent, loadContest } from '../dist/config.js';
+import { loadStudioContest } from '../dist/contest-author.js';
 import { makePlan } from '../dist/plan.js';
 import { catalogAgentSchema, catalogContestSchema } from '../dist/studio-contract.js';
 
@@ -365,4 +366,196 @@ test('Catalog excludes custom workspace root and non-manifests, confines /api/ma
   assert.deepEqual(validMatrix.value.cells, [
     { agent: 'agents/f02-agent.toml', contest: 'demo/contest.json', compatible: true },
   ]);
+});
+
+test('R2-03: loadStudioContest rejects missing subdir artifacts without root fallback and POST /api/config/{contest,codeforces} writes portable relative paths', async t => {
+  const outer = await mkdtemp(join(tmpdir(), 'cr-r203-'));
+  const base = join(outer, 'workspace');
+  const root = join(base, 'runs');
+  await mkdir(join(base, 'contests', 'sub'), { recursive: true });
+  await mkdir(join(base, 'contests', 'sub-local'), { recursive: true });
+  await mkdir(join(base, 'contests', 'sub-abs'), { recursive: true });
+  await mkdir(join(base, 'contests', 'cf-managed'), { recursive: true });
+  await mkdir(join(base, 'contests', 'cf-root'), { recursive: true });
+  await mkdir(join(base, 'shared'), { recursive: true });
+
+  const pdfBytes = await readFile(resolve('examples/demo/problems.pdf'));
+  const judgeBytes = await readFile(resolve('examples/demo/judge.json'));
+  const judgeProblems = JSON.parse(judgeBytes.toString('utf8')).problems.map(({ id, max_points }) => ({ id, max_points }));
+
+  // Place root-level problems.pdf & judge.json that must NOT be silently matched by contests/sub/contest.json
+  await writeFile(join(base, 'problems.pdf'), pdfBytes);
+  await writeFile(join(base, 'judge.json'), judgeBytes);
+  await writeFile(join(base, 'shared', 'problems.pdf'), pdfBytes);
+  await writeFile(join(base, 'shared', 'judge.json'), judgeBytes);
+  await writeFile(join(base, 'shared', 'notes.txt'), 'attachment-body\n');
+
+  // Saved manifest in contests/sub/ references "problems.pdf" and "judge.json" which do NOT exist in contests/sub/
+  const brokenSubManifest = {
+    schema_version: 2,
+    contest_id: 'broken-sub-contest',
+    data_version: 1,
+    title: 'Broken Sub Contest',
+    source: { name: 'Synthetic' },
+    materials: { entrypoint: { kind: 'pdf', path: 'problems.pdf' }, attachments: [] },
+    problems: judgeProblems,
+    judge: { kind: 'local', answers: { path: 'judge.json' } },
+  };
+  await writeFile(join(base, 'contests', 'sub', 'contest.json'), JSON.stringify(brokenSubManifest, null, 2));
+
+  // 1a. Missing entrypoint in contests/sub/ must fail with 404 even though <base>/problems.pdf exists
+  await assert.rejects(
+    loadStudioContest(root, base, 'contests/sub/contest.json'),
+    err => err && err.status === 404,
+  );
+  await assert.rejects(loadContest(join(base, 'contests', 'sub', 'contest.json')), /ENOENT/);
+
+  // 1b. Entrypoint present in contests/sub/, but judge.json still missing in contests/sub/ -> must still fail with 404
+  await writeFile(join(base, 'contests', 'sub', 'problems.pdf'), pdfBytes);
+  await assert.rejects(
+    loadStudioContest(root, base, 'contests/sub/contest.json'),
+    err => err && err.status === 404,
+  );
+
+  // Start Studio and verify catalog marks contests/sub/contest.json invalid (consistent with CLI loadContest)
+  const store = new Connections(join(outer, '.connections'));
+  const app = await startStudio(root, 0, { base, store, getImage: async () => 'sha256:' + 'a'.repeat(64) });
+  const originalFetch = globalThis.fetch;
+  t.after(async () => {
+    globalThis.fetch = originalFetch;
+    await app.close();
+    await rm(outer, { recursive: true, force: true });
+  });
+
+  const catBefore = await (await originalFetch(app.url + '/api/catalog/contests')).json();
+  const brokenEntry = catBefore.contests.find(c => c.path === 'contests/sub/contest.json');
+  assert.ok(brokenEntry, 'broken subdir contest should appear in catalog');
+  assert.equal(brokenEntry.valid, false, 'broken subdir contest must not silently bind workspace-root judge.json');
+
+  const post = async (path, payload) => {
+    const response = await originalFetch(app.url + path, {
+      method: 'POST',
+      headers: { Origin: app.url, 'X-CR-Studio': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const text = await response.text();
+    return { status: response.status, text, value: JSON.parse(text) };
+  };
+
+  // 2. POST /api/config/contest with workspace-root-relative paths & attachments writes dirname(target)-relative paths
+  const localSave = await post('/api/config/contest', {
+    file: 'contests/sub-local/contest.json',
+    config: {
+      schema_version: 2,
+      contest_id: 'sub-local-rel',
+      data_version: 1,
+      title: 'Sub Local Relativized',
+      source: { name: 'Synthetic' },
+      materials: {
+        entrypoint: { kind: 'pdf', path: 'shared/problems.pdf' },
+        attachments: [{ path: 'shared/notes.txt', name: 'notes.txt' }],
+      },
+      problems: judgeProblems,
+      judge: { kind: 'local', answers: { path: 'shared/judge.json' } },
+    },
+  });
+  assert.equal(localSave.status, 201, localSave.text);
+  const localOnDisk = JSON.parse(await readFile(join(base, 'contests', 'sub-local', 'contest.json'), 'utf8'));
+  assert.equal(localOnDisk.materials.entrypoint.path, '../../shared/problems.pdf');
+  assert.equal(localOnDisk.materials.attachments[0].path, '../../shared/notes.txt');
+  assert.equal(localOnDisk.judge.answers.path, '../../shared/judge.json');
+  assert.ok(!JSON.stringify(localOnDisk).includes(base), 'saved manifest must not persist host absolute paths');
+  const cliLoadedLocal = await loadContest(join(base, 'contests', 'sub-local', 'contest.json'));
+  assert.equal(cliLoadedLocal.contest.contest_id, 'sub-local-rel');
+  const studioLoadedLocal = await loadStudioContest(root, base, 'contests/sub-local/contest.json');
+  assert.equal(studioLoadedLocal.contest.contest_id, 'sub-local-rel');
+
+  // 2b. POST /api/config/contest with an in-workspace absolute path also relativizes cleanly
+  const absSave = await post('/api/config/contest', {
+    file: 'contests/sub-abs/contest.json',
+    config: {
+      schema_version: 2,
+      contest_id: 'sub-abs-rel',
+      data_version: 1,
+      title: 'Sub Abs Relativized',
+      source: { name: 'Synthetic' },
+      materials: {
+        entrypoint: { kind: 'pdf', path: join(base, 'shared', 'problems.pdf') },
+        attachments: [],
+      },
+      problems: judgeProblems,
+      judge: { kind: 'local', answers: { path: join(base, 'shared', 'judge.json') } },
+    },
+  });
+  assert.equal(absSave.status, 201, absSave.text);
+  const absOnDisk = JSON.parse(await readFile(join(base, 'contests', 'sub-abs', 'contest.json'), 'utf8'));
+  assert.equal(absOnDisk.materials.entrypoint.path, '../../shared/problems.pdf');
+  assert.equal(absOnDisk.judge.answers.path, '../../shared/judge.json');
+  assert.ok(!JSON.stringify(absOnDisk).includes(base), 'absolute in-workspace path must be relativized');
+  assert.equal((await loadContest(join(base, 'contests', 'sub-abs', 'contest.json'))).contest.contest_id, 'sub-abs-rel');
+
+  // 3. POST /api/config/codeforces with managed/... and workspace-root-relative paths writes portable relative paths
+  const uploadForm = new FormData();
+  uploadForm.append('file', new Blob([pdfBytes]), 'cf.pdf');
+  uploadForm.append('contest_id', 'cf-managed-rel');
+  uploadForm.append('kind', 'entrypoint');
+  const uploaded = await originalFetch(app.url + '/api/contests/materials', {
+    method: 'POST',
+    headers: { Origin: app.url, 'X-CR-Studio': '1' },
+    body: uploadForm,
+  });
+  assert.equal(uploaded.status, 201);
+  const uploadedPayload = await uploaded.json();
+  assert.match(uploadedPayload.path, /^managed\/cf-managed-rel\/entrypoint\//);
+
+  // Mock Codeforces contest.standings API deterministically
+  globalThis.fetch = async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://codeforces.com/api/contest.standings')) {
+      return new Response(
+        JSON.stringify({
+          status: 'OK',
+          result: {
+            contest: { name: 'Codeforces Round 999', phase: 'FINISHED' },
+            problems: [{ index: 'A', points: 500 }, { index: 'B', points: 1000 }],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  const cfManagedSave = await post('/api/config/codeforces', {
+    file: 'contests/cf-managed/contest.json',
+    config: {
+      contest: 999,
+      id: 'cf-managed-rel',
+      pdf: uploadedPayload.path,
+      handle: 'tourist',
+      languages: { cpp17: 54 },
+    },
+  });
+  assert.equal(cfManagedSave.status, 201, cfManagedSave.text);
+  const cfManagedDisk = JSON.parse(await readFile(join(base, 'contests', 'cf-managed', 'contest.json'), 'utf8'));
+  assert.ok(!cfManagedDisk.materials.entrypoint.path.startsWith('managed/'), 'managed/ path must be rewritten relative to manifest dir');
+  assert.match(cfManagedDisk.materials.entrypoint.path, /^\.\.\/\.\.\/runs\/\.materials\/cf-managed-rel\/entrypoint\//);
+  assert.equal((await loadContest(join(base, 'contests', 'cf-managed', 'contest.json'))).contest.contest_id, 'cf-managed-rel');
+  assert.equal((await loadStudioContest(root, base, 'contests/cf-managed/contest.json')).contest.contest_id, 'cf-managed-rel');
+
+  const cfRootSave = await post('/api/config/codeforces', {
+    file: 'contests/cf-root/contest.json',
+    config: {
+      contest: 999,
+      id: 'cf-root-rel',
+      pdf: 'shared/problems.pdf',
+      handle: 'tourist',
+      languages: { cpp17: 54 },
+    },
+  });
+  assert.equal(cfRootSave.status, 201, cfRootSave.text);
+  const cfRootDisk = JSON.parse(await readFile(join(base, 'contests', 'cf-root', 'contest.json'), 'utf8'));
+  assert.equal(cfRootDisk.materials.entrypoint.path, '../../shared/problems.pdf');
+  assert.equal((await loadContest(join(base, 'contests', 'cf-root', 'contest.json'))).contest.contest_id, 'cf-root-rel');
+  assert.equal((await loadStudioContest(root, base, 'contests/cf-root/contest.json')).contest.contest_id, 'cf-root-rel');
 });

@@ -3529,3 +3529,203 @@ test('Wave 2B F-12 backend: stat-keyed caches for listBatches, lookupRun, /api/b
   assert.equal(c3.value.cells[0].solved_count, 0);
   assert.equal(r3.value.groups[0][0].result.score, 0);
 });
+
+test('R2-01: GET /api/coverage emits profile_sha256 & effective_sha256 matching GET /api/catalog/agents and diverging on model/temperature or native_config edits', async t => {
+  const outer = await mkdtemp(join(tmpdir(), 'cr-r201-coverage-'));
+  const base = join(outer, 'workspace');
+  const root = join(base, 'runs');
+  await mkdir(join(base, 'contests', 'r201-round'), { recursive: true });
+  const prevStorage = process.env.CR_CREDENTIAL_STORAGE;
+  process.env.CR_CREDENTIAL_STORAGE = 'file';
+  t.after(async () => {
+    if (prevStorage === undefined) delete process.env.CR_CREDENTIAL_STORAGE;
+    else process.env.CR_CREDENTIAL_STORAGE = prevStorage;
+    await rm(outer, { recursive: true, force: true });
+  });
+
+  const store = new Connections(join(outer, '.connections'));
+  await store.create({
+    id: 'r201-provider',
+    label: 'R201 Provider',
+    protocol: 'responses',
+    base_url: 'https://api.openai.com/v1',
+    secret: 'r201-secret',
+  });
+  const ojAccounts = new OjAccounts(join(outer, '.oj'));
+
+  const execute = async (_plan, job, opts) => {
+    const runDir = join(opts.out, opts.runId);
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      join(runDir, 'run.json'),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: opts.runId,
+        created_at: '2026-06-01T10:00:00.000Z',
+        finished_at: '2026-06-01T10:05:00.000Z',
+        agent_id: job.agent_id,
+        agent_name: job.agent_name ?? job.agent_id,
+        agent_revision: job.agent_revision,
+        harness: { kind: job.harness, version: job.harness === 'codex' ? '0.170.0' : '0.1.0' },
+        model: { model: job.harness === 'codex' ? 'gpt-5.3-codex' : 'gpt-4.1-2025-04-14', vendor: 'openai', speed_tier: 'standard' },
+        contest_id: job.contest_id,
+        contest_title: job.contest_title ?? 'R201 Round',
+        contest_revision: job.contest_revision,
+        input_sha256: { contest: job.contest_sha256 },
+        data_version: job.data_version,
+        protocol_id: 'codex-pdf-pages-mcp',
+        protocol_version: 2,
+        protocol_sha256: job.protocol_sha256,
+        protocol_preset: job.protocol_preset ?? 'short',
+        scoring_mode: 'icpc',
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+      }),
+    );
+    await writeFile(
+      join(runDir, 'events.jsonl'),
+      [
+        JSON.stringify({ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started', started_at: '2026-06-01T10:00:00.000Z' }),
+        JSON.stringify({ schema_version: 1, seq: 2, elapsed_ms: 10_000, type: 'submission_received', submission_id: 's1', problem_id: 'A' }),
+        JSON.stringify({ schema_version: 1, seq: 3, elapsed_ms: 11_000, type: 'submission_judged', submission_id: 's1', problem_id: 'A', verdict: 'AC', score: 1, max_points: 1 }),
+        JSON.stringify({ schema_version: 1, seq: 4, elapsed_ms: 12_000, type: 'run_ended', status: 'completed', reason: 'finished', score: 1, max_score: 1 }),
+      ].join('\n') + '\n',
+    );
+    return { runId: opts.runId, directory: runDir, status: 'completed', reason: 'finished' };
+  };
+
+  const studio = await startStudio(root, 0, {
+    base,
+    store,
+    ojAccounts,
+    getImage,
+    queue: { preflight: async () => {}, execute },
+  });
+  t.after(() => studio.close());
+
+  const req = makeRequester(studio.url);
+
+  await writeFile(join(base, 'contests', 'r201-round', 'problems.pdf'), Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n'));
+  const savedBuiltin = await req('/api/agents', {
+    body: {
+      document: {
+        kind: 'contestreplay.dev/agent',
+        schema_version: 1,
+        id: 'r201-builtin',
+        model: 'gpt-4.1-2025-04-14',
+        provider: 'r201-provider',
+        harness: { kind: 'builtin-responses', version: '0.1.0', options: { temperature: 0.2 } },
+      },
+    },
+  });
+  assert.equal(savedBuiltin.status, 201, savedBuiltin.text);
+
+  const savedCodex = await req('/api/agents', {
+    body: {
+      document: {
+        kind: 'contestreplay.dev/agent',
+        schema_version: 1,
+        id: 'r201-codex',
+        model: 'gpt-5.3-codex',
+        provider: 'r201-provider',
+        harness: {
+          kind: 'codex',
+          version: '0.170.0',
+          options: { reasoning_effort: 'medium' },
+          native_config: { format: 'toml', content: 'model_verbosity = "low"' },
+        },
+      },
+    },
+  });
+  assert.equal(savedCodex.status, 201, savedCodex.text);
+
+  const savedContest = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'r201-round',
+        data_version: 1,
+        title: 'R201 Round',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: 'problems.pdf', redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(savedContest.status, 201, savedContest.text);
+
+  const planned = await req('/api/plan', {
+    body: {
+      schema_version: 2,
+      cells: [
+        { agent: 'agents/r201-builtin.toml', contest: 'contests/r201-round/contest.json' },
+        { agent: 'agents/r201-codex.toml', contest: 'contests/r201-round/contest.json' },
+      ],
+    },
+  });
+  assert.equal(planned.status, 200, planned.text);
+  const started = await req('/api/batches', { body: { token: planned.value.token } });
+  assert.equal(started.status, 202, started.text);
+
+  let settled = false;
+  for (let i = 0; i < 80; i++) {
+    const res = await req('/api/batches');
+    const batch = res.value.batches[0];
+    if (!res.value.busy && batch?.jobs.every(j => j.status === 'completed')) {
+      settled = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(settled, 'Batch did not complete');
+
+  const [catAgentsBefore, catContestsBefore, coverageRes] = await Promise.all([
+    req('/api/catalog/agents'),
+    req('/api/catalog/contests'),
+    req('/api/coverage'),
+  ]);
+  const parsedCoverage = coverageResponseSchema.parse(coverageRes.value);
+  assert.equal(parsedCoverage.cells.length, 2);
+
+  const contestCat = catContestsBefore.value.contests.find(c => c.id === 'r201-round');
+  for (const agentId of ['r201-builtin', 'r201-codex']) {
+    const agentCat = catAgentsBefore.value.agents.find(a => a.id === agentId);
+    const cell = parsedCoverage.cells.find(c => c.agent_id === agentId);
+    assert.ok(agentCat && cell, `missing catalog/coverage for ${agentId}`);
+    // Real planJob.agent_revision is revisionFor(...) != profile_sha256 / effective_sha256
+    assert.notEqual(cell.agent_revision, agentCat.profile_sha256);
+    assert.notEqual(cell.agent_revision, agentCat.effective_sha256);
+    // CoverageCell carries exact profile_sha256, effective_sha256, and contest_revision matching catalog
+    assert.equal(cell.profile_sha256, agentCat.profile_sha256);
+    assert.equal(cell.effective_sha256, agentCat.effective_sha256);
+    assert.equal(cell.contest_revision, contestCat.contest_revision);
+  }
+
+  // Edit builtin-responses speed_tier -> profile_sha256 diverges while effective_sha256 remains identical
+  const builtinPath = join(base, 'agents', 'r201-builtin.toml');
+  const builtinToml = await readFile(builtinPath, 'utf8');
+  const updatedBuiltinToml = builtinToml.replace('model = "gpt-4.1-2025-04-14"', 'model = "gpt-4.1-2025-04-14"\nspeed_tier = "fast"');
+  assert.notEqual(updatedBuiltinToml, builtinToml, 'builtin manifest edit must modify file');
+  await writeFile(builtinPath, updatedBuiltinToml);
+
+  // Edit codex native_config -> effective_sha256 diverges
+  const codexPath = join(base, 'agents', 'r201-codex.toml');
+  const codexToml = await readFile(codexPath, 'utf8');
+  const updatedCodexToml = codexToml.replace('low', 'high');
+  assert.notEqual(updatedCodexToml, codexToml, 'codex manifest edit must modify file');
+  await writeFile(codexPath, updatedCodexToml);
+
+  const catAgentsAfter = await req('/api/catalog/agents');
+  const builtinAfter = catAgentsAfter.value.agents.find(a => a.id === 'r201-builtin');
+  const codexAfter = catAgentsAfter.value.agents.find(a => a.id === 'r201-codex');
+  const builtinCell = parsedCoverage.cells.find(c => c.agent_id === 'r201-builtin');
+  const codexCell = parsedCoverage.cells.find(c => c.agent_id === 'r201-codex');
+
+  assert.equal(builtinAfter.valid, true, JSON.stringify(builtinAfter));
+  assert.equal(codexAfter.valid, true, JSON.stringify(codexAfter));
+  assert.notEqual(builtinAfter.profile_sha256, builtinCell.profile_sha256, 'builtin speed_tier edit must diverge profile_sha256');
+  assert.equal(builtinAfter.effective_sha256, builtinCell.effective_sha256, 'builtin effective_sha256 stays identical on speed_tier edit');
+  assert.notEqual(codexAfter.effective_sha256, codexCell.effective_sha256, 'codex native_config edit must diverge effective_sha256');
+});

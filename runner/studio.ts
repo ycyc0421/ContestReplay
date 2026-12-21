@@ -638,7 +638,10 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
               };
             }
             await withWorkspaceLock(base, root, async () => {
-              const { contest } = await resolveStudioContestFromParsed(root, base, target, rawContest, 'config');
+              const { contest } = await resolveStudioContestFromParsed(root, base, target, rawContest, 'config', {
+                allowWorkspaceRootFallback: true,
+                normalizeRelativePaths: true,
+              });
               const { statement: _legacy, ...manifest } = contest;
               await writeFile(target, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
             });
@@ -940,6 +943,8 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
             const key = JSON.stringify([
               planJob.agent_id,
               planJob.agent_revision,
+              planJob.profile_sha256,
+              planJob.effective_sha256 ?? '',
               planJob.contest_id,
               planJob.data_version,
               effectiveContestRev,
@@ -970,9 +975,11 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
                 agent_id: planJob.agent_id,
                 ...(resolvedAgentName ? { agent_name: resolvedAgentName } : {}),
                 agent_revision: planJob.agent_revision,
+                profile_sha256: planJob.profile_sha256,
+                ...(planJob.effective_sha256 ? { effective_sha256: planJob.effective_sha256 } : {}),
                 contest_id: planJob.contest_id,
                 contest_title: resolvedContestTitle,
-                ...(planJob.contest_revision ? { contest_revision: planJob.contest_revision } : {}),
+                ...(effectiveContestRev ? { contest_revision: effectiveContestRev } : {}),
                 data_version: planJob.data_version,
                 ...(planJob.protocol_preset ? { protocol_preset: planJob.protocol_preset } : {}),
                 protocol_sha256: effectiveProtocolSha,

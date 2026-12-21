@@ -51,9 +51,25 @@ export function isKnownIncompatible(agent: CatalogAgent, contest: CatalogContest
   return contest.judge_kind !== 'local' || (contest.attachment_count ?? 0) > 0;
 }
 
-function matchesCellRevisions(agent: CatalogAgent, contest: CatalogContest, cell: CoverageCell): boolean {
+function agentMatchesCoverageCell(agent: CatalogAgent, cell: CoverageCell): boolean {
+  if (cell.profile_sha256 || cell.effective_sha256) {
+    if (agent.profile_sha256 && cell.profile_sha256 && agent.profile_sha256 !== cell.profile_sha256) {
+      return false;
+    }
+    if (agent.effective_sha256 && cell.effective_sha256 && agent.effective_sha256 !== cell.effective_sha256) {
+      return false;
+    }
+    return true;
+  }
   const expectedAgentRev = agent.effective_sha256 ?? agent.profile_sha256;
   if (expectedAgentRev && cell.agent_revision && cell.agent_revision !== expectedAgentRev) {
+    return false;
+  }
+  return true;
+}
+
+function matchesCellRevisions(agent: CatalogAgent, contest: CatalogContest, cell: CoverageCell): boolean {
+  if (!agentMatchesCoverageCell(agent, cell)) {
     return false;
   }
   if (contest.contest_revision && cell.contest_revision && cell.contest_revision !== contest.contest_revision) {
@@ -67,7 +83,7 @@ function coverageTripletKey(agentId: string, contestId: string, dataVersion: num
 }
 
 function trackedRowKey(cell: CoverageCell): string {
-  return `tracked:${cell.agent_id}:${cell.agent_revision}:${cell.contest_id}:${cell.data_version}:${cell.contest_revision ?? ''}:${cell.protocol_sha256 ?? ''}`;
+  return `tracked:${cell.agent_id}:${cell.agent_revision}:${cell.profile_sha256 ?? ''}:${cell.effective_sha256 ?? ''}:${cell.contest_id}:${cell.data_version}:${cell.contest_revision ?? ''}:${cell.protocol_sha256 ?? ''}`;
 }
 
 export function buildCoverageRows(
@@ -102,10 +118,7 @@ export function buildCoverageRows(
   const trackedRows: CoverageRow[] = cells.map(cell => {
     const agentCandidates = agentsById.get(cell.agent_id);
     const matchedAgent =
-      agentCandidates?.find(agent => {
-        const expectedRev = agent.effective_sha256 ?? agent.profile_sha256;
-        return Boolean(expectedRev && cell.agent_revision && expectedRev === cell.agent_revision);
-      }) ?? agentCandidates?.[0];
+      agentCandidates?.find(agent => agentMatchesCoverageCell(agent, cell)) ?? agentCandidates?.[0];
     const contestCandidates = contestsById.get(cell.contest_id);
     const matchedContest =
       contestCandidates?.find(
@@ -632,7 +645,7 @@ export function CoveragePanel() {
                 <button
                   type="button"
                   disabled={currentPage <= 0}
-                  onClick={() => setPage(p => Math.max(0, p - 1))}
+                  onClick={() => setPage(Math.max(0, currentPage - 1))}
                   className="inline-flex h-7 items-center rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   上一页
@@ -643,7 +656,7 @@ export function CoveragePanel() {
                 <button
                   type="button"
                   disabled={currentPage >= totalPages - 1}
-                  onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))}
+                  onClick={() => setPage(Math.min(totalPages - 1, currentPage + 1))}
                   className="inline-flex h-7 items-center rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   下一页

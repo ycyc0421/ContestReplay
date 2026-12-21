@@ -316,6 +316,8 @@ export const coverageCellSchema = z.strictObject({
   agent_id: z.string(),
   agent_name: z.string().optional(),
   agent_revision: z.string(),
+  profile_sha256: sha256Digest.optional(),
+  effective_sha256: sha256Digest.optional(),
   contest_id: z.string(),
   contest_title: z.string().optional(),
   contest_revision: sha256Digest.optional(),

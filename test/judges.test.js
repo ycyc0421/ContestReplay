@@ -1682,4 +1682,32 @@ setInterval(() => {}, 1000);
     defaultExecFile(spamScript, [], { timeout: 5_000, killGraceMs: 200, maxBuffer: 1024 }),
     /maxBuffer/i,
   );
+
+  // (d) R2-02: wrapper spawns background descendant inheriting stdout/stderr and exits 0 BEFORE timeout
+  const earlyDescendantPidFile = join(dir, 'early-descendant.pid');
+  const earlyExitScript = join(dir, 'early-exit-submitter.sh');
+  await writeFile(
+    earlyExitScript,
+    `#!/bin/sh
+sleep 60 &
+echo $! > ${JSON.stringify(earlyDescendantPidFile)}
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  await chmod(earlyExitScript, 0o755);
+
+  const earlyStart = Date.now();
+  await assert.rejects(
+    defaultExecFile(earlyExitScript, [], { timeout: 250, killGraceMs: 250, maxBuffer: 4096 }),
+    /timed out/i,
+  );
+  const earlyElapsed = Date.now() - earlyStart;
+  assert.ok(earlyElapsed < 3_000, `expected early-exit wrapper with stdio-holding child to settle promptly, took ${earlyElapsed}ms`);
+  const earlyDescendantPid = Number((await readFile(earlyDescendantPidFile, 'utf8')).trim());
+  assert.ok(Number.isInteger(earlyDescendantPid) && earlyDescendantPid > 0);
+  for (let i = 0; i < 10 && isAlive(earlyDescendantPid); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(isAlive(earlyDescendantPid), false, 'background descendant holding stdio must be killed after timeout');
 });

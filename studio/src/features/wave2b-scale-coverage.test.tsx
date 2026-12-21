@@ -291,4 +291,150 @@ describe('Wave 2B F-12: revision-aware coverage, compatibility, and ~1,000-conte
       expect(reviewBtn).not.toBeDisabled();
     });
   });
+
+  it('R2-01: matches real CoverageCells where agent_revision != profile_sha256/effective_sha256, and flags profile_sha256, effective_sha256, or contest_revision edits as uncovered', () => {
+    const revForHash = 'f'.repeat(64);
+    const profBuiltin1 = '1'.repeat(64);
+    const profBuiltin2 = '2'.repeat(64);
+    const effBuiltin = '3'.repeat(64);
+    const profCodex1 = '4'.repeat(64);
+    const effCodex1 = '5'.repeat(64);
+    const effCodex2 = '6'.repeat(64);
+    const contestRev1 = '7'.repeat(64);
+    const contestRev2 = '8'.repeat(64);
+
+    const builtinAgent = makeAgent('builtin-a', {
+      harness: 'builtin-responses',
+      profile_sha256: profBuiltin1,
+      effective_sha256: effBuiltin,
+    });
+    const codexAgent = makeAgent('codex-a', {
+      harness: 'codex',
+      profile_sha256: profCodex1,
+      effective_sha256: effCodex1,
+    });
+    const contest1 = makeContest('round-real', { contest_revision: contestRev1 });
+
+    // Realistic CoverageCells from GET /api/coverage: agent_revision is revisionFor(...) != profile/effective digests
+    const cells: CoverageCell[] = [
+      {
+        agent_id: 'builtin-a',
+        agent_revision: revForHash,
+        profile_sha256: profBuiltin1,
+        effective_sha256: effBuiltin,
+        contest_id: 'round-real',
+        contest_revision: contestRev1,
+        data_version: 1,
+        protocol_preset: 'short',
+        completed_count: 1,
+        void_count: 0,
+        latest_status: 'completed',
+        solved_count: 3,
+        total_problems: 3,
+      },
+      {
+        agent_id: 'codex-a',
+        agent_revision: revForHash,
+        profile_sha256: profCodex1,
+        effective_sha256: effCodex1,
+        contest_id: 'round-real',
+        contest_revision: contestRev1,
+        data_version: 1,
+        protocol_preset: 'short',
+        completed_count: 1,
+        void_count: 0,
+        latest_status: 'completed',
+        solved_count: 2,
+        total_problems: 3,
+      },
+    ];
+
+    // 1. Unedited agents & contest MUST be recognized as covered in both ExecutionMatrix and CoveragePanel
+    expect(summarizeCellCoverage(builtinAgent, contest1, cells).completedCount).toBe(1);
+    expect(summarizeCellCoverage(codexAgent, contest1, cells).completedCount).toBe(1);
+    const rowsMatched = buildCoverageRows(cells, [builtinAgent, codexAgent], [contest1]);
+    expect(rowsMatched.filter(r => r.kind === 'uncovered')).toHaveLength(0);
+    expect(rowsMatched.find(r => r.agent_id === 'builtin-a')?.agent_path).toBe(builtinAgent.path);
+    expect(rowsMatched.find(r => r.agent_id === 'codex-a')?.agent_path).toBe(codexAgent.path);
+
+    // 2. Editing builtin-responses model/temperature changes profile_sha256 while effective_sha256 stays identical -> MUST become uncovered
+    const builtinModelEdited = makeAgent('builtin-a', {
+      harness: 'builtin-responses',
+      profile_sha256: profBuiltin2,
+      effective_sha256: effBuiltin,
+    });
+    expect(summarizeCellCoverage(builtinModelEdited, contest1, cells).completedCount).toBe(0);
+    const rowsBuiltinEdited = buildCoverageRows(cells, [builtinModelEdited, codexAgent], [contest1]);
+    expect(rowsBuiltinEdited.filter(r => r.kind === 'uncovered').map(r => `${r.agent_id}×${r.contest_id}`)).toEqual([
+      'builtin-a×round-real',
+    ]);
+
+    // 3. Editing codex native_config changes effective_sha256 -> MUST become uncovered
+    const codexEffectiveEdited = makeAgent('codex-a', {
+      harness: 'codex',
+      profile_sha256: profCodex1,
+      effective_sha256: effCodex2,
+    });
+    expect(summarizeCellCoverage(codexEffectiveEdited, contest1, cells).completedCount).toBe(0);
+    const rowsCodexEdited = buildCoverageRows(cells, [builtinAgent, codexEffectiveEdited], [contest1]);
+    expect(rowsCodexEdited.filter(r => r.kind === 'uncovered').map(r => `${r.agent_id}×${r.contest_id}`)).toEqual([
+      'codex-a×round-real',
+    ]);
+
+    // 4. Editing contest changes contest_revision -> MUST become uncovered for both agents
+    const contestEdited = makeContest('round-real', { contest_revision: contestRev2 });
+    expect(summarizeCellCoverage(builtinAgent, contestEdited, cells).completedCount).toBe(0);
+    expect(summarizeCellCoverage(codexAgent, contestEdited, cells).completedCount).toBe(0);
+    const rowsContestEdited = buildCoverageRows(cells, [builtinAgent, codexAgent], [contestEdited]);
+    expect(rowsContestEdited.filter(r => r.kind === 'uncovered').map(r => `${r.agent_id}×${r.contest_id}`).sort()).toEqual([
+      'builtin-a×round-real',
+      'codex-a×round-real',
+    ]);
+  });
+
+  it('steps CoveragePanel pagination from clamped currentPage after filter shrinks total pages', async () => {
+    const agents = Array.from({ length: 10 }, (_, i) => makeAgent(`pa-${i}`));
+    const contests = Array.from({ length: 60 }, (_, i) => makeContest(`pc-${i}`));
+    // 250 completed cells + 350 uncovered rows = 600 total rows (6 pages in 'all', 3 pages in 'completed')
+    const cells: CoverageCell[] = Array.from({ length: 250 }, (_, i) => ({
+      agent_id: `pa-${i % 10}`,
+      agent_revision: 'f'.repeat(64),
+      contest_id: `pc-${Math.floor(i / 10)}`,
+      data_version: 1,
+      protocol_preset: 'short',
+      completed_count: 1,
+      void_count: 0,
+      latest_status: 'completed',
+    }));
+
+    vi.spyOn(studioApi, 'coverage').mockResolvedValue({ cells });
+    vi.spyOn(studioApi, 'catalogAgents').mockResolvedValue({ agents });
+    vi.spyOn(studioApi, 'catalogContests').mockResolvedValue({ contests });
+
+    renderWithRouter('/results', [
+      { path: '/results', component: CoveragePanel },
+      { path: '/batches/new', component: () => <div>Batch</div> },
+      { path: '/runs/$runId', component: () => <div>Run</div> },
+    ]);
+
+    await waitFor(() => {
+      expect(screen.getByText('1 / 6')).toBeInTheDocument();
+    });
+
+    // Advance to page 6 / 6 (raw page = 5)
+    for (let i = 0; i < 5; i++) {
+      fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+    }
+    expect(screen.getByText('6 / 6')).toBeInTheDocument();
+
+    // Filter to 'completed' (250 rows -> 3 pages, currentPage clamped to 2 => '3 / 3')
+    fireEvent.click(screen.getByRole('button', { name: /已完赛/ }));
+    await waitFor(() => {
+      expect(screen.getByText('3 / 3')).toBeInTheDocument();
+    });
+
+    // Single click on '上一页' must immediately move from 3 / 3 to 2 / 3 (not silently decrement raw 5 -> 4)
+    fireEvent.click(screen.getByRole('button', { name: '上一页' }));
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+  });
 });

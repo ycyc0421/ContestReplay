@@ -234,9 +234,10 @@ export const defaultExecFile: ExecFileLike = (file, args, options) => {
     });
 
     // When terminating due to timeout/abort/maxBuffer, settle ONLY after the child process exits
-    // (and SIGKILL any remaining process-group members) so submission locks are never released early.
-    child.once('exit', (code, signal) => {
-      if (!terminationReason) return;
+    // (or closes if the direct wrapper exited before a stdio-holding descendant was killed),
+    // and SIGKILL any remaining process-group members so submission locks are never released early.
+    const settleTerminated = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (!terminationReason || settled) return;
       // Ensure no lingering process-group children survive holding open stdio descriptors.
       signalProcessGroup(child, 'SIGKILL');
       if (terminationReason === 'abort') {
@@ -258,11 +259,18 @@ export const defaultExecFile: ExecFileLike = (file, args, options) => {
         },
       );
       fail(err);
+    };
+
+    child.once('exit', (code, signal) => {
+      if (terminationReason) settleTerminated(code, signal);
     });
 
     child.once('close', (code, signal) => {
       if (settled) return;
-      if (terminationReason) return;
+      if (terminationReason) {
+        settleTerminated(code, signal);
+        return;
+      }
       if (code === 0 && !signal) {
         succeed();
         return;

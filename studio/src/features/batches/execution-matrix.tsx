@@ -91,6 +91,23 @@ export function indexCoverageCells(
   return index;
 }
 
+function agentMatchesCoverageCell(agent: CatalogAgent, cell: CoverageCell): boolean {
+  if (cell.profile_sha256 || cell.effective_sha256) {
+    if (agent.profile_sha256 && cell.profile_sha256 && agent.profile_sha256 !== cell.profile_sha256) {
+      return false;
+    }
+    if (agent.effective_sha256 && cell.effective_sha256 && agent.effective_sha256 !== cell.effective_sha256) {
+      return false;
+    }
+    return true;
+  }
+  const expectedAgentRev = agent.effective_sha256 ?? agent.profile_sha256;
+  if (expectedAgentRev && cell.agent_revision && cell.agent_revision !== expectedAgentRev) {
+    return false;
+  }
+  return true;
+}
+
 export function summarizeCellCoverage(
   agent: CatalogAgent,
   contest: CatalogContest,
@@ -99,7 +116,6 @@ export function summarizeCellCoverage(
   if (!coverageCells?.length) {
     return { completedCount: 0, voidCount: 0 };
   }
-  const expectedAgentRev = agent.effective_sha256 ?? agent.profile_sha256;
   let completedCount = 0;
   let voidCount = 0;
   let bestCell: CoverageCell | undefined;
@@ -109,7 +125,7 @@ export function summarizeCellCoverage(
     if (cell.contest_id !== contest.id) continue;
     if (cell.data_version !== contest.data_version) continue;
     if (contest.protocol_preset && cell.protocol_preset && cell.protocol_preset !== contest.protocol_preset) continue;
-    if (expectedAgentRev && cell.agent_revision && cell.agent_revision !== expectedAgentRev) continue;
+    if (!agentMatchesCoverageCell(agent, cell)) continue;
     if (contest.contest_revision && cell.contest_revision && cell.contest_revision !== contest.contest_revision) continue;
 
     completedCount += cell.completed_count;
@@ -537,7 +553,7 @@ export function ExecutionMatrix({
                 <button
                   type="button"
                   disabled={activeRowPage <= 0}
-                  onClick={() => setRowPage(p => Math.max(0, p - 1))}
+                  onClick={() => setRowPage(Math.max(0, activeRowPage - 1))}
                   className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   上页行
@@ -545,7 +561,7 @@ export function ExecutionMatrix({
                 <button
                   type="button"
                   disabled={activeRowPage >= totalRowPages - 1}
-                  onClick={() => setRowPage(p => Math.min(totalRowPages - 1, p + 1))}
+                  onClick={() => setRowPage(Math.min(totalRowPages - 1, activeRowPage + 1))}
                   className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   下页行
@@ -560,7 +576,7 @@ export function ExecutionMatrix({
                 <button
                   type="button"
                   disabled={activeColPage <= 0}
-                  onClick={() => setColPage(p => Math.max(0, p - 1))}
+                  onClick={() => setColPage(Math.max(0, activeColPage - 1))}
                   className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   上页列
@@ -568,7 +584,7 @@ export function ExecutionMatrix({
                 <button
                   type="button"
                   disabled={activeColPage >= totalColPages - 1}
-                  onClick={() => setColPage(p => Math.min(totalColPages - 1, p + 1))}
+                  onClick={() => setColPage(Math.min(totalColPages - 1, activeColPage + 1))}
                   className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   下页列
