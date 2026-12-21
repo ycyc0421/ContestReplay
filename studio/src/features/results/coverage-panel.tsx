@@ -43,8 +43,27 @@ export interface CoverageRow {
   hasCompleted: boolean;
 }
 
-function isKnownIncompatible(agent: CatalogAgent, contest: CatalogContest): boolean {
-  return agent.harness === 'builtin-responses' && contest.judge_kind !== 'local';
+export const COVERAGE_PAGINATION_THRESHOLD = 200;
+export const COVERAGE_PAGE_SIZE = 100;
+
+export function isKnownIncompatible(agent: CatalogAgent, contest: CatalogContest): boolean {
+  if (agent.harness !== 'builtin-responses') return false;
+  return contest.judge_kind !== 'local' || (contest.attachment_count ?? 0) > 0;
+}
+
+function matchesCellRevisions(agent: CatalogAgent, contest: CatalogContest, cell: CoverageCell): boolean {
+  const expectedAgentRev = agent.effective_sha256 ?? agent.profile_sha256;
+  if (expectedAgentRev && cell.agent_revision && cell.agent_revision !== expectedAgentRev) {
+    return false;
+  }
+  if (contest.contest_revision && cell.contest_revision && cell.contest_revision !== contest.contest_revision) {
+    return false;
+  }
+  return true;
+}
+
+function coverageTripletKey(agentId: string, contestId: string, dataVersion: number): string {
+  return `${agentId}\0${contestId}\0${dataVersion}`;
 }
 
 function trackedRowKey(cell: CoverageCell): string {
@@ -59,15 +78,48 @@ export function buildCoverageRows(
   const validAgents = (catalogAgents ?? []).filter(agent => agent.valid);
   const validContests = (catalogContests ?? []).filter(contest => contest.valid);
 
+  // Pre-index catalog entries and coverage cells in O(|A| + |C| + |K|) so lookup per pair is O(1).
+  const agentsById = new Map<string, CatalogAgent[]>();
+  for (const agent of validAgents) {
+    const list = agentsById.get(agent.id);
+    if (list) list.push(agent);
+    else agentsById.set(agent.id, [agent]);
+  }
+  const contestsById = new Map<string, CatalogContest[]>();
+  for (const contest of validContests) {
+    const list = contestsById.get(contest.id);
+    if (list) list.push(contest);
+    else contestsById.set(contest.id, [contest]);
+  }
+  const cellsByTriplet = new Map<string, CoverageCell[]>();
+  for (const cell of cells) {
+    const key = coverageTripletKey(cell.agent_id, cell.contest_id, cell.data_version);
+    const list = cellsByTriplet.get(key);
+    if (list) list.push(cell);
+    else cellsByTriplet.set(key, [cell]);
+  }
+
   const trackedRows: CoverageRow[] = cells.map(cell => {
-    const matchedAgent = validAgents.find(agent => agent.id === cell.agent_id);
+    const agentCandidates = agentsById.get(cell.agent_id);
+    const matchedAgent =
+      agentCandidates?.find(agent => {
+        const expectedRev = agent.effective_sha256 ?? agent.profile_sha256;
+        return Boolean(expectedRev && cell.agent_revision && expectedRev === cell.agent_revision);
+      }) ?? agentCandidates?.[0];
+    const contestCandidates = contestsById.get(cell.contest_id);
     const matchedContest =
-      validContests.find(
+      contestCandidates?.find(
         contest =>
-          contest.id === cell.contest_id &&
+          contest.data_version === cell.data_version &&
+          (!contest.protocol_preset || !cell.protocol_preset || contest.protocol_preset === cell.protocol_preset) &&
+          (!contest.contest_revision || !cell.contest_revision || contest.contest_revision === cell.contest_revision),
+      ) ??
+      contestCandidates?.find(
+        contest =>
           contest.data_version === cell.data_version &&
           (!contest.protocol_preset || !cell.protocol_preset || contest.protocol_preset === cell.protocol_preset),
-      ) ?? validContests.find(contest => contest.id === cell.contest_id);
+      ) ??
+      contestCandidates?.[0];
 
     const needsAttention =
       cell.void_count > 0 ||
@@ -110,12 +162,13 @@ export function buildCoverageRows(
     for (const agent of validAgents) {
       for (const contest of validContests) {
         if (isKnownIncompatible(agent, contest)) continue;
-        const hasAnyRun = cells.some(
-          cell =>
-            cell.agent_id === agent.id &&
-            cell.contest_id === contest.id &&
-            cell.data_version === contest.data_version &&
-            (!contest.protocol_preset || !cell.protocol_preset || cell.protocol_preset === contest.protocol_preset),
+        const bucket = cellsByTriplet.get(coverageTripletKey(agent.id, contest.id, contest.data_version));
+        const hasAnyRun = Boolean(
+          bucket?.some(
+            cell =>
+              (!contest.protocol_preset || !cell.protocol_preset || cell.protocol_preset === contest.protocol_preset) &&
+              matchesCellRevisions(agent, contest, cell),
+          ),
         );
         if (hasAnyRun) continue;
 
@@ -179,6 +232,7 @@ export function CoveragePanel() {
   const navigate = useNavigate();
   const [filter, setFilter] = useState<CoverageFilter>('all');
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [page, setPage] = useState(0);
 
   const query = useQuery({ queryKey: queryKeys.coverage, queryFn: studioApi.coverage, refetchInterval: 5_000 });
   const agentsQuery = useQuery({ queryKey: queryKeys.catalogAgents, queryFn: studioApi.catalogAgents });
@@ -227,6 +281,14 @@ export function CoveragePanel() {
   const visibleSelectedCount = useMemo(
     () => visibleRows.filter(row => selectedKeys.has(row.key)).length,
     [visibleRows, selectedKeys],
+  );
+  const isPaginated = visibleRows.length > COVERAGE_PAGINATION_THRESHOLD;
+  const totalPages = isPaginated ? Math.max(1, Math.ceil(visibleRows.length / COVERAGE_PAGE_SIZE)) : 1;
+  const currentPage = isPaginated ? Math.min(page, totalPages - 1) : 0;
+  const pageStart = currentPage * COVERAGE_PAGE_SIZE;
+  const renderedRows = useMemo(
+    () => (isPaginated ? visibleRows.slice(pageStart, pageStart + COVERAGE_PAGE_SIZE) : visibleRows),
+    [isPaginated, visibleRows, pageStart],
   );
   const headerCheckState: 'checked' | 'indeterminate' | 'unchecked' =
     visibleRows.length > 0 && visibleSelectedCount === visibleRows.length
@@ -453,7 +515,7 @@ export function CoveragePanel() {
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {visibleRows.map(row => {
+                  {renderedRows.map(row => {
                     const agentDisplay = row.agent_name?.trim() || row.agent_id;
                     const contestDisplay = row.contest_title?.trim() || row.contest_id;
                     const isSelected = selectedKeys.has(row.key);
@@ -559,6 +621,34 @@ export function CoveragePanel() {
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+          {isPaginated && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-4 py-2.5 font-mono text-xs text-muted-foreground">
+              <span>
+                显示第 {formatNumber(pageStart + 1)}–{formatNumber(Math.min(pageStart + COVERAGE_PAGE_SIZE, visibleRows.length))} / 共 {formatNumber(visibleRows.length)} 条
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={currentPage <= 0}
+                  onClick={() => setPage(p => Math.max(0, p - 1))}
+                  className="inline-flex h-7 items-center rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  上一页
+                </button>
+                <span className="px-2 tabular-nums">
+                  {currentPage + 1} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= totalPages - 1}
+                  onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))}
+                  className="inline-flex h-7 items-center rounded-[2px] border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  下一页
+                </button>
+              </div>
             </div>
           )}
         </Card>

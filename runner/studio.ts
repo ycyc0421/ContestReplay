@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { realpath, writeFile } from 'node:fs/promises';
-import { relative, resolve } from 'node:path';
+import { realpath, stat, writeFile } from 'node:fs/promises';
+import { join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { FieldError } from './agent-manifest.js';
 import { saveAgent } from './author.js';
@@ -19,6 +19,7 @@ import {
   scoringModeSchema,
   summarizeCompletedRun,
   summarizeLiveRun,
+  type RunProgress,
 } from './progress.js';
 import { protocolDigestForPreset } from './protocol.js';
 import {
@@ -217,6 +218,127 @@ const raceRequestSchema = z.strictObject({
   scoring_mode: scoringModeSchema.optional(),
   sample_step_ms: z.number().int().positive().max(3_600_000).optional(),
 });
+
+const MAX_STUDIO_RUN_CACHE_ENTRIES = 16_384;
+
+interface RunStatSignature {
+  runKey: string;
+  eventsKey: string;
+}
+
+interface CachedProgressSummary {
+  runKey: string;
+  eventsKey: string;
+  progress: RunProgress;
+}
+
+interface CachedFinishedAt {
+  runKey: string;
+  finishedAt: string | undefined;
+}
+
+interface CachedExportedRun {
+  runKey: string;
+  eventsKey: string;
+  result: Result;
+}
+
+const runProgressSummaryCache = new Map<string, CachedProgressSummary>();
+const runFinishedAtCache = new Map<string, CachedFinishedAt>();
+const exportedRunCache = new Map<string, CachedExportedRun>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V) {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_STUDIO_RUN_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+async function statFileSig(filePath: string): Promise<string | undefined> {
+  try {
+    const info = await stat(filePath);
+    return `${info.ino}:${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing';
+    return undefined;
+  }
+}
+
+async function statRunSignature(root: string, runId: string): Promise<RunStatSignature | undefined> {
+  const runDir = join(root, runId);
+  const [runKey, eventsKey] = await Promise.all([
+    statFileSig(join(runDir, 'run.json')),
+    statFileSig(join(runDir, 'events.jsonl')),
+  ]);
+  if (!runKey || runKey === 'missing' || !eventsKey) return undefined;
+  return { runKey, eventsKey };
+}
+
+async function readRunProgressSummaryCached(root: string, runId: string): Promise<RunProgress> {
+  const cacheKey = `${resolve(root)}\0${runId}`;
+  const sig = await statRunSignature(root, runId);
+  if (sig) {
+    const cached = runProgressSummaryCache.get(cacheKey);
+    if (cached && cached.runKey === sig.runKey && cached.eventsKey === sig.eventsKey) {
+      runProgressSummaryCache.delete(cacheKey);
+      runProgressSummaryCache.set(cacheKey, cached);
+      const base = cached.progress;
+      if (base.status === 'running' && base.started_at) {
+        const startedEpoch = Date.parse(base.started_at);
+        if (Number.isFinite(startedEpoch)) {
+          const wallElapsed = Math.max(0, Math.floor(Date.now() - startedEpoch));
+          const elapsed_ms = Math.max(base.elapsed_ms, Math.min(base.time_limit_ms, wallElapsed));
+          return { ...base, elapsed_ms, remaining_ms: Math.max(0, base.time_limit_ms - elapsed_ms) };
+        }
+      }
+      return base;
+    }
+  }
+  const progress = await readRunProgress(root, runId, { maxActivity: 0 });
+  if (sig) {
+    setBoundedCache(runProgressSummaryCache, cacheKey, { runKey: sig.runKey, eventsKey: sig.eventsKey, progress });
+  }
+  return progress;
+}
+
+async function readRunFinishedAtCached(root: string, runId: string): Promise<string | undefined> {
+  const cacheKey = `${resolve(root)}\0${runId}`;
+  const runKey = await statFileSig(join(root, runId, 'run.json'));
+  if (runKey && runKey !== 'missing') {
+    const cached = runFinishedAtCache.get(cacheKey);
+    if (cached && cached.runKey === runKey) {
+      runFinishedAtCache.delete(cacheKey);
+      runFinishedAtCache.set(cacheKey, cached);
+      return cached.finishedAt;
+    }
+  }
+  const finishedAt = await readRunFinishedAt(root, runId);
+  if (runKey && runKey !== 'missing') {
+    setBoundedCache(runFinishedAtCache, cacheKey, { runKey, finishedAt });
+  }
+  return finishedAt;
+}
+
+async function exportRunCached(root: string, runId: string): Promise<Result> {
+  const cacheKey = `${resolve(root)}\0${runId}`;
+  const sig = await statRunSignature(root, runId);
+  if (sig) {
+    const cached = exportedRunCache.get(cacheKey);
+    if (cached && cached.runKey === sig.runKey && cached.eventsKey === sig.eventsKey) {
+      exportedRunCache.delete(cacheKey);
+      exportedRunCache.set(cacheKey, cached);
+      return cached.result;
+    }
+  }
+  const result = await exportRun(root, runId);
+  if (sig) {
+    setBoundedCache(exportedRunCache, cacheKey, { runKey: sig.runKey, eventsKey: sig.eventsKey, result });
+  }
+  return result;
+}
 
 export interface StartStudioOptions {
   base?: string;
@@ -438,11 +560,13 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
                 final_summary?: ReturnType<typeof summarizeCompletedRun>;
               };
               if (!enrichedJob.finished_at && TERMINAL_JOB_STATUSES.has(job.status)) {
-                const runFinishedAt = await readRunFinishedAt(root, job.run_id!).catch(() => undefined);
+                const runFinishedAt = await readRunFinishedAtCached(root, job.run_id!).catch(() => undefined);
                 if (runFinishedAt) enrichedJob.finished_at = runFinishedAt;
               }
               if (job.status !== 'running' && job.status !== 'completed') return;
-              const progress = await readRunProgress(root, job.run_id!).catch(() => undefined);
+              const progress = job.status === 'running'
+                ? await readRunProgress(root, job.run_id!).catch(() => undefined)
+                : await readRunProgressSummaryCached(root, job.run_id!).catch(() => undefined);
               if (!progress) return;
               if (progress.contest_title && (!job.contest_title || job.contest_title === job.contest_id)) {
                 job.contest_title = progress.contest_title;
@@ -781,7 +905,7 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
         for (let i = 0; i < uniqueRunIds.length; i += 8) {
           const chunk = uniqueRunIds.slice(i, i + 8);
           const loaded = await Promise.all(
-            chunk.map(async runId => [runId, await readRunProgress(root, runId).catch(() => undefined)] as const),
+            chunk.map(async runId => [runId, await readRunProgressSummaryCached(root, runId).catch(() => undefined)] as const),
           );
           for (const [runId, progress] of loaded) {
             if (progress) progressByRunId.set(runId, progress);
@@ -927,20 +1051,30 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
           targetBatches = await listBatches(root);
         }
         const seenRunIds = new Set<string>();
-        const results: Result[] = [];
-        const omitted_runs: Array<{ run_id: string; reason: OmittedRunReason }> = [];
+        const orderedRunIds: string[] = [];
         for (const b of targetBatches) {
           for (const job of b.jobs) {
             if (job.status !== 'completed' || !job.run_id || seenRunIds.has(job.run_id)) continue;
             seenRunIds.add(job.run_id);
-            try {
-              results.push(await exportRun(root, job.run_id));
-            } catch (error) {
-              omitted_runs.push({
-                run_id: job.run_id,
-                reason: classifyOmittedReason(error),
-              });
-            }
+            orderedRunIds.push(job.run_id);
+          }
+        }
+        const results: Result[] = [];
+        const omitted_runs: Array<{ run_id: string; reason: OmittedRunReason }> = [];
+        for (let i = 0; i < orderedRunIds.length; i += 8) {
+          const chunk = orderedRunIds.slice(i, i + 8);
+          const outcomes = await Promise.all(
+            chunk.map(async runId => {
+              try {
+                return { ok: true as const, result: await exportRunCached(root, runId) };
+              } catch (error) {
+                return { ok: false as const, run_id: runId, reason: classifyOmittedReason(error) };
+              }
+            }),
+          );
+          for (const outcome of outcomes) {
+            if (outcome.ok) results.push(outcome.result);
+            else omitted_runs.push({ run_id: outcome.run_id, reason: outcome.reason });
           }
         }
         const groups = rankResults(resultBundle(results), { scoring, groupBy, vendor, family });

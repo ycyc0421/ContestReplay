@@ -15,6 +15,7 @@ import { makePlan, verifyPlan } from '../dist/plan.js';
 import { loadStudioContest, readWorkspaceFileNoFollow } from '../dist/contest-author.js';
 import { loadStudioAgent } from '../dist/studio-config-api.js';
 import { PushDispatcher, PushTargets } from '../dist/push.js';
+import { listBatches, lookupRun } from '../dist/queue.js';
 import { createSseWriter, startStudio } from '../dist/studio.js';
 import {
   agentItemResponseSchema,
@@ -3276,4 +3277,255 @@ test('Wave 2B F-11: Contest clone rebases directory-relative files, safely clone
   assert.equal(clonedLocalItem.status, 200, clonedLocalItem.text);
   assert.equal(clonedLocalItem.value.document.materials.entrypoint.path, '../orig-local/problems.pdf');
   assert.equal(clonedLocalItem.value.document.materials.attachments[0].path, '../shared/notes.txt');
+});
+
+test('Wave 2B F-12 backend: stat-keyed caches for listBatches, lookupRun, /api/batches, /api/coverage, and /api/results/ranked invalidate immediately on file update', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-wave2b-f12-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = join(dir, 'ws');
+  const root = join(dir, 'runs');
+  await mkdir(join(base, 'agents'), { recursive: true });
+  await mkdir(join(base, 'contests', 'cache-round'), { recursive: true });
+  await mkdir(root, { recursive: true });
+
+  const store = new Connections(join(dir, 'connections'));
+  await store.create({
+    id: 'cache-provider',
+    label: 'Cache Provider',
+    base_url: 'https://api.openai.com/v1',
+    protocol: 'responses',
+    secret: 'sk-cache-test-key',
+  });
+  const ojAccounts = new OjAccounts(join(dir, 'oj-accounts'));
+
+  const execute = async (_plan, job, opts) => {
+    const runDir = join(opts.out, opts.runId);
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      join(runDir, 'run.json'),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: opts.runId,
+        created_at: '2026-06-01T10:00:00.000Z',
+        finished_at: '2026-06-01T10:05:00.000Z',
+        agent_id: job.agent_id,
+        agent_name: job.agent_name ?? 'Cache Agent',
+        agent_revision: job.agent_revision,
+        harness: { kind: job.harness, version: '0.170.0' },
+        model: { model: 'gpt-5.3-codex', vendor: 'openai', speed_tier: 'standard' },
+        contest_id: job.contest_id,
+        contest_title: 'Cache Round',
+        contest_revision: 'c'.repeat(64),
+        input_sha256: { contest: 'c'.repeat(64) },
+        data_version: job.data_version,
+        protocol_id: 'codex-pdf-pages-mcp',
+        protocol_version: 2,
+        protocol_sha256: 'd'.repeat(64),
+        protocol_preset: 'short',
+        scoring_mode: 'icpc',
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+      }),
+    );
+    await writeFile(
+      join(runDir, 'events.jsonl'),
+      [
+        JSON.stringify({ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started', started_at: '2026-06-01T10:00:00.000Z' }),
+        JSON.stringify({
+          schema_version: 1,
+          seq: 2,
+          elapsed_ms: 60_000,
+          type: 'submission_received',
+          submission_id: 's1',
+          problem_id: 'A',
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          seq: 3,
+          elapsed_ms: 61_000,
+          type: 'submission_judged',
+          submission_id: 's1',
+          problem_id: 'A',
+          verdict: 'AC',
+          score: 1,
+          max_points: 1,
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          seq: 4,
+          elapsed_ms: 62_000,
+          type: 'run_ended',
+          status: 'completed',
+          reason: 'finished',
+          score: 1,
+          max_score: 1,
+        }),
+      ].join('\n') + '\n',
+    );
+    return { runId: opts.runId, directory: runDir, status: 'completed', reason: 'finished' };
+  };
+
+  const studio = await startStudio(root, 0, {
+    base,
+    store,
+    ojAccounts,
+    getImage,
+    queue: { preflight: async () => {}, execute },
+  });
+  t.after(() => studio.close());
+
+  const req = async (path, init = {}) => {
+    const res = await fetch(`${studio.url}${path}`, {
+      method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
+      headers: {
+        Origin: studio.url,
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        'X-CR-Studio': '1',
+      },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const text = await res.text();
+    let value;
+    try { value = JSON.parse(text); } catch { value = text; }
+    return { status: res.status, value, text };
+  };
+
+  await writeFile(join(base, 'contests', 'cache-round', 'problems.pdf'), Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n'));
+  const savedAgent = await req('/api/agents', {
+    body: {
+      document: {
+        kind: 'contestreplay.dev/agent',
+        schema_version: 1,
+        id: 'cache-agent',
+        model: 'gpt-5.3-codex',
+        provider: 'cache-provider',
+        harness: { kind: 'codex', version: '0.170.0', options: {} },
+      },
+    },
+  });
+  assert.equal(savedAgent.status, 201, savedAgent.text);
+  const savedContest = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'cache-round',
+        data_version: 1,
+        title: 'Cache Round',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: 'problems.pdf', redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(savedContest.status, 201, savedContest.text);
+
+  const planned = await req('/api/plan', {
+    body: {
+      schema_version: 2,
+      cells: [{ agent: 'agents/cache-agent.toml', contest: 'contests/cache-round/contest.json' }],
+    },
+  });
+  assert.equal(planned.status, 200, planned.text);
+  const started = await req('/api/batches', { body: { token: planned.value.token } });
+  assert.equal(started.status, 202, started.text);
+
+  let settled;
+  for (let i = 0; i < 60; i++) {
+    const res = await req('/api/batches');
+    if (!res.value.busy && res.value.batches[0]?.jobs[0]?.status === 'completed') {
+      settled = res.value;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(settled, 'Batch did not settle');
+  const batchId = settled.batches[0].id;
+  const runId = settled.batches[0].jobs[0].run_id;
+
+  // Prime caches across queue & Studio hot routes
+  const listed1 = await listBatches(root);
+  assert.equal(listed1.length, 1);
+  // Mutating caller's returned batch must NOT corrupt cached copy
+  listed1[0].jobs[0].status = 'void';
+  const listed2 = await listBatches(root);
+  assert.equal(listed2[0].jobs[0].status, 'completed');
+
+  const hit1 = await lookupRun(root, runId);
+  assert.equal(hit1?.batchId, batchId);
+  assert.equal(hit1?.job.status, 'completed');
+
+  const [b1, c1, r1] = await Promise.all([
+    req('/api/batches'),
+    req('/api/coverage'),
+    req('/api/results/ranked'),
+  ]);
+  assert.equal(b1.value.batches[0].jobs[0].final_summary.solved_count, 1);
+  assert.equal(c1.value.cells[0].solved_count, 1);
+  assert.equal(r1.value.groups[0][0].result.score, 1);
+
+  // Repeated warm requests hit caches cleanly
+  const [b2, c2, r2] = await Promise.all([
+    req('/api/batches'),
+    req('/api/coverage'),
+    req('/api/results/ranked'),
+  ]);
+  assert.equal(b2.value.batches[0].jobs[0].final_summary.solved_count, 1);
+  assert.equal(c2.value.cells[0].solved_count, 1);
+  assert.equal(r2.value.groups[0][0].result.score, 1);
+
+  // Modify events.jsonl & batch file externally -> caches MUST invalidate immediately on stat signature change
+  await writeFile(
+    join(root, runId, 'events.jsonl'),
+    [
+      JSON.stringify({ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started' }),
+      JSON.stringify({
+        schema_version: 1,
+        seq: 2,
+        elapsed_ms: 60_000,
+        type: 'submission_received',
+        submission_id: 's1',
+        problem_id: 'A',
+      }),
+      JSON.stringify({
+        schema_version: 1,
+        seq: 3,
+        elapsed_ms: 61_000,
+        type: 'submission_judged',
+        submission_id: 's1',
+        problem_id: 'A',
+        verdict: 'WA',
+        score: 0,
+        max_points: 1,
+      }),
+      JSON.stringify({
+        schema_version: 1,
+        seq: 4,
+        elapsed_ms: 62_000,
+        type: 'run_ended',
+        status: 'completed',
+        reason: 'finished',
+        score: 0,
+        max_score: 1,
+      }),
+    ].join('\n') + '\n',
+  );
+  const batchPath = join(root, '.batches', `${batchId}.json`);
+  const batchDoc = JSON.parse(await readFile(batchPath, 'utf8'));
+  batchDoc.jobs[0].reason = 'updated-reason';
+  await writeFile(batchPath, JSON.stringify(batchDoc, null, 2));
+
+  const hitAfter = await lookupRun(root, runId);
+  assert.equal(hitAfter?.job.reason, 'updated-reason');
+
+  const [b3, c3, r3] = await Promise.all([
+    req('/api/batches'),
+    req('/api/coverage'),
+    req('/api/results/ranked'),
+  ]);
+  assert.equal(b3.value.batches[0].jobs[0].reason, 'updated-reason');
+  assert.equal(b3.value.batches[0].jobs[0].final_summary.solved_count, 0);
+  assert.equal(c3.value.cells[0].solved_count, 0);
+  assert.equal(r3.value.groups[0][0].result.score, 0);
 });

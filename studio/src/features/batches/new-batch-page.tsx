@@ -1091,6 +1091,42 @@ function MatrixContestPicker({
   );
 }
 
+export const MAX_SERVER_MATRIX_CELLS = 50_000;
+
+export function deriveCatalogCompatibility(
+  agent: CatalogAgent,
+  contest: CatalogContest,
+): { agent: string; contest: string; compatible: boolean; reason?: string } {
+  if (!agent.valid) {
+    return { agent: agent.path, contest: contest.path, compatible: false, reason: agent.issues[0] ?? 'Agent 配置无效' };
+  }
+  if (!contest.valid) {
+    return { agent: agent.path, contest: contest.path, compatible: false, reason: contest.issues[0] ?? 'Contest 配置无效' };
+  }
+  if (agent.harness === 'builtin-responses' && (contest.judge_kind !== 'local' || (contest.attachment_count ?? 0) > 0)) {
+    return {
+      agent: agent.path,
+      contest: contest.path,
+      compatible: false,
+      reason: `Incompatible cell ${agent.id} × ${contest.id}: built-in Responses supports PDF and local answers only`,
+    };
+  }
+  return { agent: agent.path, contest: contest.path, compatible: true };
+}
+
+function buildCatalogCompatibilityMap(
+  selectedAgents: readonly CatalogAgent[],
+  selectedContests: readonly CatalogContest[],
+) {
+  const map = new Map<string, { agent: string; contest: string; compatible: boolean; reason?: string }>();
+  for (const agent of selectedAgents) {
+    for (const contest of selectedContests) {
+      map.set(cellKey(agent.path, contest.path), deriveCatalogCompatibility(agent, contest));
+    }
+  }
+  return map;
+}
+
 export function NewBatchPage() {
   const search = useSearch({ strict: false }) as { addAgent?: string; addContest?: string };
   const location = useLocation();
@@ -1123,11 +1159,16 @@ export function NewBatchPage() {
   const selectedCells = useMemo(() => new Set(composer.selectedCells), [composer.selectedCells]);
   const agentPaths = useMemo(() => [...composer.selectedAgents].sort(), [composer.selectedAgents]);
   const contestPaths = useMemo(() => [...composer.selectedContests].sort(), [composer.selectedContests]);
+  const exceedsServerMatrixLimit = agentPaths.length * contestPaths.length > MAX_SERVER_MATRIX_CELLS;
 
   const matrix = useQuery({
     queryKey: queryKeys.matrix(agentPaths, contestPaths),
     queryFn: () => studioApi.matrix(agentPaths, contestPaths),
-    enabled: composer.stage !== 'catalog' && agentPaths.length > 0 && contestPaths.length > 0,
+    enabled:
+      composer.stage !== 'catalog' &&
+      agentPaths.length > 0 &&
+      contestPaths.length > 0 &&
+      !exceedsServerMatrixLimit,
     placeholderData: previousData => previousData,
   });
   const coverage = useQuery({
@@ -1140,11 +1181,26 @@ export function NewBatchPage() {
     : coverage.isSuccess
       ? 'ready'
       : 'loading';
-  const compatibility = useMemo(() => new Map(matrix.data?.cells.map(cell => [cellKey(cell.agent, cell.contest), cell])), [matrix.data]);
   const agents = agentsQuery.data?.agents ?? [];
   const contests = contestsQuery.data?.contests ?? [];
-  const selectedAgentEntries = agents.filter(agent => selectedAgents.has(agent.path));
-  const selectedContestEntries = contests.filter(contest => selectedContests.has(contest.path));
+  const selectedAgentEntries = useMemo(
+    () => agents.filter(agent => selectedAgents.has(agent.path)),
+    [agents, selectedAgents],
+  );
+  const selectedContestEntries = useMemo(
+    () => contests.filter(contest => selectedContests.has(contest.path)),
+    [contests, selectedContests],
+  );
+  const contestByPath = useMemo(
+    () => new Map(contests.map(contest => [contest.path, contest])),
+    [contests],
+  );
+  const compatibility = useMemo(() => {
+    if (exceedsServerMatrixLimit) {
+      return buildCatalogCompatibilityMap(selectedAgentEntries, selectedContestEntries);
+    }
+    return new Map(matrix.data?.cells.map(cell => [cellKey(cell.agent, cell.contest), cell]));
+  }, [exceedsServerMatrixLimit, selectedAgentEntries, selectedContestEntries, matrix.data]);
 
   useEffect(() => {
     if (!agentsQuery.isFetchedAfterMount || agentsQuery.isFetching || !agentsQuery.isSuccess) return;
@@ -1162,9 +1218,17 @@ export function NewBatchPage() {
     }));
   }, [composer.selectedAgents, composer.selectedContests, composer.selectedCells]);
   useEffect(() => {
+    if (exceedsServerMatrixLimit) {
+      if (compatibility.size === 0) return;
+      dispatch({
+        type: 'FILTER_INCOMPATIBLE',
+        compatibleMap: new Map([...compatibility].map(([key, cell]) => [key, cell.compatible])),
+      });
+      return;
+    }
     if (!matrix.data || matrix.isPlaceholderData) return;
     dispatch({ type: 'FILTER_INCOMPATIBLE', compatibleMap: new Map(matrix.data.cells.map(cell => [cellKey(cell.agent, cell.contest), cell.compatible])) });
-  }, [matrix.data, matrix.isPlaceholderData]);
+  }, [exceedsServerMatrixLimit, compatibility, matrix.data, matrix.isPlaceholderData]);
 
   useEffect(() => {
     const token = extractRerunToken(location.hash || location.searchStr || '');
@@ -1421,14 +1485,19 @@ export function NewBatchPage() {
     if (planValid) dispatch({ type: 'SET_STAGE', stage: 'review' });
     else preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize });
   };
-  const matrixRecalculating = matrix.isFetching && Boolean(matrix.data);
+  const matrixRecalculating = !exceedsServerMatrixLimit && matrix.isFetching && Boolean(matrix.data);
   const ready =
     selectedCells.size > 0 &&
-    !matrix.isPlaceholderData &&
-    !matrix.isFetching &&
+    (exceedsServerMatrixLimit || (!matrix.isPlaceholderData && !matrix.isFetching)) &&
     [...selectedCells].every(key => compatibility.get(key)?.compatible);
-  const compatibleKeys = [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key);
-  const estimatedMs = composer.selectedCells.reduce((total, key) => total + (contests.find(contest => contest.path === parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats;
+  const compatibleKeys = useMemo(
+    () => [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key),
+    [compatibility],
+  );
+  const estimatedMs = useMemo(
+    () => composer.selectedCells.reduce((total, key) => total + (contestByPath.get(parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats,
+    [composer.selectedCells, contestByPath, composer.repeats],
+  );
   const totalJobs = selectedCells.size * composer.repeats;
   const isChunkedPlan = Boolean(composer.plan?.chunked && (composer.plan.chunk_count ?? 1) > 1);
   const planTotalJobs = composer.plan?.total_jobs ?? composer.plan?.jobs.length ?? totalJobs;
@@ -1773,7 +1842,7 @@ export function NewBatchPage() {
           </div>
 
           <AnimatedPanel panelKey={composer.view} role="tabpanel" id={`batch-matrix-panel-${composer.view}`} ariaLabelledBy={`batch-matrix-view-tab-${composer.view}`}>
-            {!selectedCells.size && !compatibleKeys.length && matrix.isLoading && selectedAgentEntries.length > 0 && selectedContestEntries.length > 0 ? (
+            {!selectedCells.size && !compatibleKeys.length && !exceedsServerMatrixLimit && matrix.isLoading && selectedAgentEntries.length > 0 && selectedContestEntries.length > 0 ? (
               <div className="p-12 text-center text-xs text-muted-foreground">正在校验矩阵兼容性…</div>
             ) : composer.view === 'matrix' ? (
               <ExecutionMatrix
@@ -1784,7 +1853,7 @@ export function NewBatchPage() {
                 coverageCells={coverage.data?.cells}
                 coverageStatus={coverageStatus}
                 repeats={composer.repeats}
-                isLoading={matrix.isLoading && !matrix.data}
+                isLoading={!exceedsServerMatrixLimit && matrix.isLoading && !matrix.data}
                 isRecalculating={matrixRecalculating}
                 onToggleCell={(agent, contest) => dispatch({ type: 'TOGGLE_CELL', agent, contest })}
                 onSetCellValue={(agent, contest, selected) => dispatch({ type: 'SET_CELL_VALUE', agent, contest, selected })}

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Connections } from './connections.js';
@@ -75,6 +75,55 @@ function serializeBatchChecked(batch: Batch): string {
   }
   return payload;
 }
+const MAX_BATCH_CACHE_ENTRIES = 4_096;
+const MAX_RUN_INDEX_ROOTS = 32;
+const MAX_RUN_INDEX_ENTRIES_PER_ROOT = 50_000;
+
+interface BatchCacheEntry {
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  batch: Batch;
+}
+
+const batchFileCache = new Map<string, BatchCacheEntry>();
+const runIndexByRoot = new Map<string, Map<string, string>>();
+
+function rememberBatchCache(filePath: string, entry: BatchCacheEntry) {
+  batchFileCache.delete(filePath);
+  batchFileCache.set(filePath, entry);
+  while (batchFileCache.size > MAX_BATCH_CACHE_ENTRIES) {
+    const oldest = batchFileCache.keys().next().value;
+    if (oldest === undefined) break;
+    batchFileCache.delete(oldest);
+  }
+}
+
+function indexBatchRuns(root: string, batch: Batch) {
+  const rootKey = resolve(root);
+  let index = runIndexByRoot.get(rootKey);
+  if (!index) {
+    index = new Map<string, string>();
+    runIndexByRoot.set(rootKey, index);
+    while (runIndexByRoot.size > MAX_RUN_INDEX_ROOTS) {
+      const oldestRoot = runIndexByRoot.keys().next().value;
+      if (oldestRoot === undefined) break;
+      runIndexByRoot.delete(oldestRoot);
+    }
+  }
+  for (const job of batch.jobs) {
+    if (!job.run_id) continue;
+    index.delete(job.run_id);
+    index.set(job.run_id, batch.id);
+    while (index.size > MAX_RUN_INDEX_ENTRIES_PER_ROOT) {
+      const oldestRun = index.keys().next().value;
+      if (oldestRun === undefined) break;
+      index.delete(oldestRun);
+    }
+  }
+}
+
 async function persist(root: string, batch: Batch) {
   const payload = serializeBatchChecked(batch);
   const target = batchFile(root, batch.id);
@@ -82,11 +131,46 @@ async function persist(root: string, batch: Batch) {
   try {
     await writeFile(tmp, payload, { flag: 'wx', mode: 0o600 });
     await rename(tmp, target);
+    batchFileCache.delete(resolve(target));
+    indexBatchRuns(root, batch);
   } finally { await rm(tmp, { force: true }); }
 }
 export async function getBatch(root: string, batchId: string) {
-  const batch = batchSchema.parse(await readJson(batchFile(root, batchId), MAX_BATCH_BYTES));
-  if (batch.id !== batchId) throw new Error('Batch ID does not match its file');
+  const target = batchFile(root, batchId);
+  const cacheKey = resolve(target);
+  let info;
+  try {
+    info = await stat(target);
+  } catch (error) {
+    batchFileCache.delete(cacheKey);
+    throw error;
+  }
+  const cached = batchFileCache.get(cacheKey);
+  let batch: Batch;
+  if (
+    cached &&
+    cached.ino === info.ino &&
+    cached.mtimeMs === info.mtimeMs &&
+    cached.ctimeMs === info.ctimeMs &&
+    cached.size === info.size
+  ) {
+    // Refresh LRU position and return an isolated clone so callers can never mutate cached data.
+    batchFileCache.delete(cacheKey);
+    batchFileCache.set(cacheKey, cached);
+    batch = structuredClone(cached.batch);
+  } else {
+    const parsed = batchSchema.parse(await readJson(target, MAX_BATCH_BYTES));
+    if (parsed.id !== batchId) throw new Error('Batch ID does not match its file');
+    rememberBatchCache(cacheKey, {
+      ino: info.ino,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+      size: info.size,
+      batch: parsed,
+    });
+    indexBatchRuns(root, parsed);
+    batch = structuredClone(parsed);
+  }
   if (await exists(batchStop(root, batchId))) {
     for (const job of batch.jobs) if (job.status === 'queued') {
       job.status = 'cancelled'; job.reason = 'batch_stopped';
@@ -98,11 +182,14 @@ export async function listBatches(root: string) {
   let entries: string[];
   try { entries = await readdir(batchesDir(root)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-  const batches = [];
-  for (const entry of entries) {
-    if (entry.endsWith('.json') && idSchema.safeParse(entry.slice(0, -5)).success) {
-      batches.push(await getBatch(root, entry.slice(0, -5)));
-    }
+  const batchIds = entries
+    .filter(entry => entry.endsWith('.json') && idSchema.safeParse(entry.slice(0, -5)).success)
+    .map(entry => entry.slice(0, -5));
+  const batches: Batch[] = [];
+  for (let i = 0; i < batchIds.length; i += 16) {
+    const chunk = batchIds.slice(i, i + 16);
+    const loaded = await Promise.all(chunk.map(batchId => getBatch(root, batchId)));
+    batches.push(...loaded);
   }
   return batches.sort((a, b) => {
     if (a.chunk_group_id && a.chunk_group_id === b.chunk_group_id) {
@@ -144,6 +231,18 @@ export function summarize(batch: Batch) {
 }
 export async function lookupRun(root: string, runId: string) {
   id(runId);
+  const rootKey = resolve(root);
+  const indexedBatchId = runIndexByRoot.get(rootKey)?.get(runId);
+  if (indexedBatchId) {
+    try {
+      const batch = await getBatch(root, indexedBatchId);
+      const job = batch.jobs.find(item => item.run_id === runId);
+      if (job) return { job, batchId: batch.id };
+    } catch {
+      // Stale index entry (batch removed or unreadable); fall through to full scan.
+    }
+    runIndexByRoot.get(rootKey)?.delete(runId);
+  }
   for (const batch of await listBatches(root)) {
     const job = batch.jobs.find(job => job.run_id === runId);
     if (job) return { job, batchId: batch.id };

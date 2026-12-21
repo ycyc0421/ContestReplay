@@ -63,6 +63,11 @@ export function formatHoursSummary(ms: number): string {
   return `${Number(hours.toFixed(1))}h`;
 }
 
+export const MATRIX_WINDOW_CELL_THRESHOLD = 500;
+export const MATRIX_WINDOW_COL_THRESHOLD = 40;
+export const MATRIX_COL_PAGE_SIZE = 24;
+export const MATRIX_ROW_PAGE_SIZE = 25;
+
 export function localizeCompatibilityReason(reason?: string): string {
   if (!reason) return '当前 Agent 与 Contest 不兼容';
   const stripped = reason.replace(/^Incompatible cell [^:]+:\s*/i, '').trim();
@@ -70,6 +75,20 @@ export function localizeCompatibilityReason(reason?: string): string {
     return 'builtin-responses 仅支持本地答案（local）赛题，不支持远端 OJ 提交';
   }
   return formatCatalogIssue(stripped);
+}
+
+export function indexCoverageCells(
+  coverageCells: readonly CoverageCell[] | undefined,
+): Map<string, CoverageCell[]> {
+  const index = new Map<string, CoverageCell[]>();
+  if (!coverageCells?.length) return index;
+  for (const cell of coverageCells) {
+    const key = `${cell.agent_id}\0${cell.contest_id}\0${cell.data_version}`;
+    const bucket = index.get(key);
+    if (bucket) bucket.push(cell);
+    else index.set(key, [cell]);
+  }
+  return index;
 }
 
 export function summarizeCellCoverage(
@@ -80,6 +99,7 @@ export function summarizeCellCoverage(
   if (!coverageCells?.length) {
     return { completedCount: 0, voidCount: 0 };
   }
+  const expectedAgentRev = agent.effective_sha256 ?? agent.profile_sha256;
   let completedCount = 0;
   let voidCount = 0;
   let bestCell: CoverageCell | undefined;
@@ -89,6 +109,8 @@ export function summarizeCellCoverage(
     if (cell.contest_id !== contest.id) continue;
     if (cell.data_version !== contest.data_version) continue;
     if (contest.protocol_preset && cell.protocol_preset && cell.protocol_preset !== contest.protocol_preset) continue;
+    if (expectedAgentRev && cell.agent_revision && cell.agent_revision !== expectedAgentRev) continue;
+    if (contest.contest_revision && cell.contest_revision && cell.contest_revision !== contest.contest_revision) continue;
 
     completedCount += cell.completed_count;
     voidCount += cell.void_count;
@@ -158,6 +180,8 @@ export function ExecutionMatrix({
   const [hoveredCoord, setHoveredCoord] = useState<{ row: number; col: number } | null>(null);
   const [focusedCoord, setFocusedCoord] = useState<{ row: number; col: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [colPage, setColPage] = useState(0);
+  const [rowPage, setRowPage] = useState(0);
 
   const dragModeRef = useRef<'select' | 'deselect' | null>(null);
   const suppressClickKeyRef = useRef<string | null>(null);
@@ -193,15 +217,18 @@ export function ExecutionMatrix({
     };
   }, [endDrag]);
 
+  const indexedCoverage = useMemo(() => indexCoverageCells(coverageCells), [coverageCells]);
+
   const coverageMap = useMemo(() => {
     const map = new Map<string, CellCoverageSummary>();
     for (const agent of agents) {
       for (const contest of contests) {
-        map.set(cellKey(agent.path, contest.path), summarizeCellCoverage(agent, contest, coverageCells));
+        const bucket = indexedCoverage.get(`${agent.id}\0${contest.id}\0${contest.data_version}`);
+        map.set(cellKey(agent.path, contest.path), summarizeCellCoverage(agent, contest, bucket));
       }
     }
     return map;
-  }, [agents, contests, coverageCells]);
+  }, [agents, contests, indexedCoverage]);
 
   const compatibleKeys = useMemo(() => {
     const keys: string[] = [];
@@ -255,21 +282,74 @@ export function ExecutionMatrix({
     return total * repeats;
   }, [agents, contests, selectedCells, repeats]);
 
+  const shouldWindow =
+    agents.length * contests.length > MATRIX_WINDOW_CELL_THRESHOLD ||
+    contests.length > MATRIX_WINDOW_COL_THRESHOLD;
+  const isColPaged = shouldWindow && contests.length > MATRIX_COL_PAGE_SIZE;
+  const isRowPaged = shouldWindow && agents.length > MATRIX_ROW_PAGE_SIZE;
+  const totalColPages = isColPaged ? Math.max(1, Math.ceil(contests.length / MATRIX_COL_PAGE_SIZE)) : 1;
+  const totalRowPages = isRowPaged ? Math.max(1, Math.ceil(agents.length / MATRIX_ROW_PAGE_SIZE)) : 1;
+  const activeColPage = isColPaged ? Math.min(colPage, totalColPages - 1) : 0;
+  const activeRowPage = isRowPaged ? Math.min(rowPage, totalRowPages - 1) : 0;
+  const colStart = activeColPage * MATRIX_COL_PAGE_SIZE;
+  const rowStart = activeRowPage * MATRIX_ROW_PAGE_SIZE;
+  const visibleContests = useMemo(
+    () => (isColPaged ? contests.slice(colStart, colStart + MATRIX_COL_PAGE_SIZE) : contests),
+    [isColPaged, contests, colStart],
+  );
+  const visibleAgents = useMemo(
+    () => (isRowPaged ? agents.slice(rowStart, rowStart + MATRIX_ROW_PAGE_SIZE) : agents),
+    [isRowPaged, agents, rowStart],
+  );
+
+  // Precompute per-row and per-column compatible/selected stats once instead of rescanning on pointer hover.
+  const axisStats = useMemo(() => {
+    const colStats = new Map<string, { compat: number; selected: number }>();
+    const rowStats = new Map<string, { compat: number; selected: number; estimatedMs: number }>();
+    for (const contest of contests) colStats.set(contest.path, { compat: 0, selected: 0 });
+    for (const agent of agents) {
+      let compat = 0;
+      let selected = 0;
+      let estimatedMs = 0;
+      for (const contest of contests) {
+        const key = cellKey(agent.path, contest.path);
+        const isCompat = Boolean(compatibility.get(key)?.compatible);
+        const isSel = selectedCells.has(key);
+        if (isCompat) {
+          compat++;
+          const col = colStats.get(contest.path)!;
+          col.compat++;
+          if (isSel) {
+            selected++;
+            col.selected++;
+          }
+        }
+        if (isSel) estimatedMs += contest.time_limit_ms;
+      }
+      rowStats.set(agent.path, { compat, selected, estimatedMs: estimatedMs * repeats });
+    }
+    return { colStats, rowStats };
+  }, [agents, contests, compatibility, selectedCells, repeats]);
+
   const totalJobs = selectedCells.size * repeats;
   const overallRatio = compatibleKeys.length > 0 ? Math.round((selectedCompatibleCount / compatibleKeys.length) * 100) : 0;
   // Bounded equal-width columns: prevents oversized stretched slabs on 2–4 contests while fitting 4 contests cleanly at 1100px and scrolling smoothly on 5+
-  const tableMaxWidthPx = 256 + contests.length * 180;
-  const tableMinWidthPx = 212 + contests.length * 146;
+  const tableMaxWidthPx = 256 + visibleContests.length * 180;
+  const tableMinWidthPx = 212 + visibleContests.length * 146;
 
   const focusCell = useCallback((row: number, col: number) => {
-    const clampedRow = Math.max(0, Math.min(agents.length - 1, row));
-    const clampedCol = Math.max(0, Math.min(contests.length - 1, col));
+    const minRow = rowStart;
+    const maxRow = rowStart + visibleAgents.length - 1;
+    const minCol = colStart;
+    const maxCol = colStart + visibleContests.length - 1;
+    const clampedRow = Math.max(minRow, Math.min(maxRow, row));
+    const clampedCol = Math.max(minCol, Math.min(maxCol, col));
     const el = cellButtonRefs.current.get(`${clampedRow}:${clampedCol}`);
     if (el) {
       el.focus();
       setFocusedCoord({ row: clampedRow, col: clampedCol });
     }
-  }, [agents.length, contests.length]);
+  }, [rowStart, colStart, visibleAgents.length, visibleContests.length]);
 
   const handleCellKeyDown = (event: KeyboardEvent<HTMLButtonElement>, row: number, col: number) => {
     switch (event.key) {
@@ -291,11 +371,11 @@ export function ExecutionMatrix({
         break;
       case 'Home':
         event.preventDefault();
-        focusCell(row, 0);
+        focusCell(row, colStart);
         break;
       case 'End':
         event.preventDefault();
-        focusCell(row, contests.length - 1);
+        focusCell(row, colStart + visibleContests.length - 1);
         break;
       default:
         break;
@@ -439,6 +519,66 @@ export function ExecutionMatrix({
         </div>
       </div>
 
+      {/* Compact windowing controls — shown only for large matrices */}
+      {(isColPaged || isRowPaged) && agents.length > 0 && contests.length > 0 && (
+        <div
+          data-matrix-pagination="true"
+          className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2 font-mono text-[11px] text-muted-foreground"
+        >
+          <span>
+            大矩阵窗口视图（共 {formatNumber(agents.length)} × {formatNumber(contests.length)} = {formatNumber(agents.length * contests.length)} 格）
+          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {isRowPaged && (
+              <div className="flex items-center gap-1.5">
+                <span>
+                  Agent 行 {rowStart + 1}–{Math.min(rowStart + MATRIX_ROW_PAGE_SIZE, agents.length)} / {agents.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={activeRowPage <= 0}
+                  onClick={() => setRowPage(p => Math.max(0, p - 1))}
+                  className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  上页行
+                </button>
+                <button
+                  type="button"
+                  disabled={activeRowPage >= totalRowPages - 1}
+                  onClick={() => setRowPage(p => Math.min(totalRowPages - 1, p + 1))}
+                  className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  下页行
+                </button>
+              </div>
+            )}
+            {isColPaged && (
+              <div className="flex items-center gap-1.5">
+                <span>
+                  Contest 列 {colStart + 1}–{Math.min(colStart + MATRIX_COL_PAGE_SIZE, contests.length)} / {contests.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={activeColPage <= 0}
+                  onClick={() => setColPage(p => Math.max(0, p - 1))}
+                  className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  上页列
+                </button>
+                <button
+                  type="button"
+                  disabled={activeColPage >= totalColPages - 1}
+                  onClick={() => setColPage(p => Math.min(totalColPages - 1, p + 1))}
+                  className="inline-flex h-6 items-center rounded-[2px] border border-border bg-card px-2 text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  下页列
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Patchbay Grid */}
       {agents.length === 0 || contests.length === 0 ? (
         <div className="px-6 py-12 text-center text-xs text-muted-foreground">
@@ -464,7 +604,7 @@ export function ExecutionMatrix({
         >
           <colgroup>
             <col className="w-[212px] xl:w-[256px]" />
-            {contests.map(contest => (
+            {visibleContests.map(contest => (
               <col key={contest.path} />
             ))}
           </colgroup>
@@ -508,12 +648,12 @@ export function ExecutionMatrix({
               </th>
 
               {/* Contest Column Headers */}
-              {contests.map((contest, colIndex) => {
-                const colKeys = agents
-                  .map(agent => cellKey(agent.path, contest.path))
-                  .filter(key => compatibility.get(key)?.compatible);
-                const colSelected = colKeys.filter(key => selectedCells.has(key)).length;
-                const colRatio = colKeys.length > 0 ? Math.round((colSelected / colKeys.length) * 100) : 0;
+              {visibleContests.map((contest, localColIndex) => {
+                const colIndex = colStart + localColIndex;
+                const colStat = axisStats.colStats.get(contest.path) ?? { compat: 0, selected: 0 };
+                const colCompatCount = colStat.compat;
+                const colSelected = colStat.selected;
+                const colRatio = colCompatCount > 0 ? Math.round((colSelected / colCompatCount) * 100) : 0;
                 const isActiveCol = activeCoord?.col === colIndex;
                 const durationLabel = formatContestDuration(contest.time_limit_ms);
 
@@ -531,10 +671,10 @@ export function ExecutionMatrix({
                   >
                     <button
                       type="button"
-                      disabled={isLoading || colKeys.length === 0}
+                      disabled={isLoading || colCompatCount === 0}
                       onClick={() => onToggleColumn(contest.path)}
                       onPointerEnter={() => setHoveredCoord(prev => (prev ? { ...prev, col: colIndex } : null))}
-                      title={`切换整列：${contest.title}（已选 ${colSelected}/${colKeys.length}）`}
+                      title={`切换整列：${contest.title}（已选 ${colSelected}/${colCompatCount}）`}
                       className="relative flex h-full w-full flex-col justify-between gap-1.5 px-2.5 py-2.5 text-left transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-60 xl:px-3"
                     >
                       {isActiveCol && (
@@ -566,7 +706,7 @@ export function ExecutionMatrix({
                             colSelected > 0 ? 'font-medium text-foreground' : 'text-muted-foreground',
                           )}
                         >
-                          {colSelected}/{colKeys.length}
+                          {colSelected}/{colCompatCount}
                         </span>
                       </div>
                     </button>
@@ -591,16 +731,13 @@ export function ExecutionMatrix({
           </thead>
 
           <tbody>
-            {agents.map((agent, rowIndex) => {
-              const rowKeys = contests
-                .map(contest => cellKey(agent.path, contest.path))
-                .filter(key => compatibility.get(key)?.compatible);
-              const rowSelected = rowKeys.filter(key => selectedCells.has(key)).length;
-              const rowRatio = rowKeys.length > 0 ? Math.round((rowSelected / rowKeys.length) * 100) : 0;
-              const rowEstimatedMs = contests.reduce(
-                (sum, contest) => (selectedCells.has(cellKey(agent.path, contest.path)) ? sum + contest.time_limit_ms : sum),
-                0,
-              ) * repeats;
+            {visibleAgents.map((agent, localRowIndex) => {
+              const rowIndex = rowStart + localRowIndex;
+              const rowStat = axisStats.rowStats.get(agent.path) ?? { compat: 0, selected: 0, estimatedMs: 0 };
+              const rowCompatCount = rowStat.compat;
+              const rowSelected = rowStat.selected;
+              const rowRatio = rowCompatCount > 0 ? Math.round((rowSelected / rowCompatCount) * 100) : 0;
+              const rowEstimatedMs = rowStat.estimatedMs;
               const isActiveRow = activeCoord?.row === rowIndex;
               const agentDisplay = agent.name?.trim() || agent.id;
               const agentMeta = [
@@ -627,9 +764,9 @@ export function ExecutionMatrix({
                   >
                     <button
                       type="button"
-                      disabled={isLoading || rowKeys.length === 0}
+                      disabled={isLoading || rowCompatCount === 0}
                       onClick={() => onToggleRow(agent.path)}
-                      title={`切换整行：${agentDisplay}（已选 ${rowSelected}/${rowKeys.length}）`}
+                      title={`切换整行：${agentDisplay}（已选 ${rowSelected}/${rowCompatCount}）`}
                       className="relative flex w-full flex-col gap-1 px-3.5 py-2 text-left transition-colors hover:bg-muted/40 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       {isActiveRow && (
@@ -641,7 +778,7 @@ export function ExecutionMatrix({
                         </span>
                         <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
                           <span className={cn(rowSelected > 0 && 'font-medium text-foreground')}>
-                            {rowSelected}/{rowKeys.length}
+                            {rowSelected}/{rowCompatCount}
                           </span>
                           {rowEstimatedMs > 0 && ` · ${formatHoursSummary(rowEstimatedMs)}`}
                         </span>
@@ -673,7 +810,8 @@ export function ExecutionMatrix({
                   </th>
 
                   {/* Patchbay Tiles */}
-                  {contests.map((contest, colIndex) => {
+                  {visibleContests.map((contest, localColIndex) => {
+                    const colIndex = colStart + localColIndex;
                     const key = cellKey(agent.path, contest.path);
                     const state = compatibility.get(key);
                     const selected = selectedCells.has(key);
