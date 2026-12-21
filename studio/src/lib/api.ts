@@ -126,7 +126,12 @@ export const studioApi = {
   cloneAgent: (input: { source_path: string; id: string; name?: string; overrides?: Record<string, unknown> }) => api('/api/agents/clone', documentPathSchema, input),
   agentVariants: (input: { base_document: Record<string, unknown>; reasoning_efforts?: string[]; speed_tiers?: string[]; service_tiers?: string[]; dry_run: boolean }) => api('/api/agents/variants', agentVariantsResponseSchema, input),
   previewAgent: (document: unknown, file?: string) => api('/api/agents/preview', effectiveConfigSchema, { document, ...(file ? { file } : {}) }),
-  saveContestDocument: (document: unknown, file?: string) => api('/api/contests', documentPathSchema, file?.trim() ? { file: file.trim(), document } : { document }),
+  saveContestDocument: (document: unknown, file?: string, cloneFrom?: string) =>
+    api('/api/contests', documentPathSchema, {
+      ...(file?.trim() ? { file: file.trim() } : {}),
+      ...(cloneFrom?.trim() ? { clone_from: cloneFrom.trim() } : {}),
+      document,
+    }),
   contestItem: (path: string) => api(`/api/contests/item?path=${encodeURIComponent(path)}&include_judge=1`, contestItemResponseSchema),
   updateContest: (path: string, document: unknown) => api('/api/contests/item', documentPathSchema, { path, document }, 'PUT'),
   previewContest: (input: { platform: 'codeforces' | 'qoj' | 'vjudge' | 'hydro'; contest_id: number | string; gym?: boolean; base_url?: string; domain?: string; account_id?: string; local_problems?: string[]; pdf_path?: string; manifest_path?: string; manifest_contest_id?: string }) => api('/api/contests/preview', contestPreviewResponseSchema, input),
@@ -169,6 +174,7 @@ export const studioApi = {
   pushDeliveries: () => api('/api/push-deliveries?limit=50', pushDeliveriesResponseSchema),
   orphanMaterials: () => api('/api/contests/materials?orphans=1', orphanMaterialsResponseSchema),
   cleanupOrphanMaterials: () => api('/api/contests/materials', deleteMaterialsResponseSchema, { cleanup_orphans: true }, 'DELETE'),
+  deleteMaterial: (path: string) => api('/api/contests/materials', deleteMaterialsResponseSchema, { path }, 'DELETE'),
   uploadMaterial: async (file: File, contestId: string, kind: 'entrypoint' | 'attachment') => {
     const body = new FormData(); body.append('file', file); body.append('contest_id', contestId); body.append('kind', kind);
     const response = await fetch('/api/contests/materials', { method: 'POST', headers: { 'X-CR-Studio': '1' }, body });

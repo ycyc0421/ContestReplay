@@ -20,7 +20,7 @@ import {
   type ContestArtifactReader,
 } from './config.js';
 import type { Connections } from './connections.js';
-import { managedMaterial } from './materials.js';
+import { managedMaterial, storeManagedMaterialBytes } from './materials.js';
 import { FieldError, manifestSchema } from './agent-manifest.js';
 import { importCodeforces } from './codeforces.js';
 import { inspectPdf } from './pdf-synth.js';
@@ -526,6 +526,112 @@ function startsLikeJsonObject(bytes: Buffer): boolean {
   return false;
 }
 
+interface CloneSourceContext {
+  sourceTarget: string;
+  sourceContestId: string;
+  authorizedManaged: Set<string>;
+}
+
+async function resolveWorkspaceArtifactWithRootFallback(
+  base: string,
+  root: string,
+  target: string,
+  rawPath: string,
+  fieldPath: string[],
+  fieldName: string,
+): Promise<string> {
+  const realBase = await realpath(base);
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(dirname(target), rawPath);
+  const relFromBase = relative(realBase, candidate);
+  if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${sep}`) || isAbsolute(relFromBase)) {
+    throw new FieldError(fieldPath, 'Artifact path must be inside the Studio workspace');
+  }
+  try {
+    return await existingWorkspaceFile(base, relFromBase, fieldName, root);
+  } catch (error) {
+    const canTryWorkspaceRoot =
+      error instanceof FieldError &&
+      error.status === 404 &&
+      !isAbsolute(rawPath) &&
+      rawPath !== '.' &&
+      rawPath !== '..' &&
+      !rawPath.startsWith('./') &&
+      !rawPath.startsWith('../') &&
+      !rawPath.startsWith('.\\') &&
+      !rawPath.startsWith('..\\');
+    if (!canTryWorkspaceRoot) throw error;
+    const fromRoot = resolve(realBase, rawPath);
+    const relFromRoot = relative(realBase, fromRoot);
+    if (!relFromRoot || relFromRoot === '..' || relFromRoot.startsWith(`..${sep}`) || isAbsolute(relFromRoot)) {
+      throw error;
+    }
+    if (relFromRoot === relFromBase) throw error;
+    return await existingWorkspaceFile(base, relFromRoot, fieldName, root);
+  }
+}
+
+async function loadCloneSourceContext(root: string, base: string, cloneFrom: string): Promise<CloneSourceContext> {
+  const sourceTarget = await existingWorkspaceFile(base, cloneFrom, 'clone_from', root);
+  if (extname(sourceTarget) !== '.json') {
+    throw new FieldError(['clone_from'], 'Clone source manifest must end in .json');
+  }
+  const bytes = await readWorkspaceFileNoFollow(sourceTarget, 1_000_000, 'clone_from');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    throw new FieldError(['clone_from'], 'Clone source is not valid JSON');
+  }
+  assertContestDocument(sourceTarget, parsed, 'clone_from');
+  const obj = parsed as Record<string, unknown>;
+  const sourceContestId = id.parse(obj.contest_id);
+  const authorizedManaged = new Set<string>();
+  const realMaterials = await verifyManagedMaterialsRoot(root);
+  if (realMaterials) {
+    const registerRef = async (rawRef: unknown, role: 'entrypoint' | 'attachment') => {
+      if (typeof rawRef !== 'string' || !rawRef.trim() || rawRef.includes('\0')) return;
+      if (rawRef.startsWith('managed/')) {
+        const parts = rawRef.split('/');
+        if (parts.length !== 4 || parts[1] !== sourceContestId || parts[2] !== role) return;
+        const verified = await verifyManagedMaterialFile(root, rawRef, role, 'clone_from').catch(() => undefined);
+        if (verified) authorizedManaged.add(`${role}\0${verified.fullPath}`);
+        return;
+      }
+      const candidate = resolve(dirname(sourceTarget), rawRef);
+      if (isWithinOrEqual(candidate, realMaterials) && candidate !== realMaterials) {
+        const relInMat = relative(realMaterials, candidate).split(sep);
+        if (relInMat.length !== 3 || relInMat[0] !== sourceContestId || relInMat[1] !== role) return;
+        const verified = await verifyManagedMaterialFile(
+          root,
+          `managed/${relInMat[0]}/${relInMat[1]}/${relInMat[2]}`,
+          role,
+          'clone_from',
+        ).catch(() => undefined);
+        if (verified) authorizedManaged.add(`${role}\0${verified.fullPath}`);
+      }
+    };
+
+    const mats = obj.materials && typeof obj.materials === 'object' && !Array.isArray(obj.materials)
+      ? (obj.materials as Record<string, unknown>)
+      : undefined;
+    const entry = mats?.entrypoint && typeof mats.entrypoint === 'object' && !Array.isArray(mats.entrypoint)
+      ? (mats.entrypoint as Record<string, unknown>)
+      : undefined;
+    const legacyStmt = obj.statement && typeof obj.statement === 'object' && !Array.isArray(obj.statement)
+      ? (obj.statement as Record<string, unknown>)
+      : undefined;
+    await registerRef(entry?.path ?? legacyStmt?.path, 'entrypoint');
+    if (Array.isArray(mats?.attachments)) {
+      for (const att of mats.attachments) {
+        if (att && typeof att === 'object' && !Array.isArray(att)) {
+          await registerRef((att as Record<string, unknown>).path, 'attachment');
+        }
+      }
+    }
+  }
+  return { sourceTarget, sourceContestId, authorizedManaged };
+}
+
 async function resolveStudioArtifact(opts: {
   root: string;
   base: string;
@@ -537,51 +643,91 @@ async function resolveStudioArtifact(opts: {
   limit: number;
   fieldPath: string[];
   forbiddenAnswers?: { fullPath?: string; sha256?: string };
+  cloneContext?: CloneSourceContext;
+  clonedManagedOut?: string[];
 }): Promise<{ fullPath: string; relativePath: string; sha256: string; bytes: Buffer }> {
-  const { root, base, target, rawPath, expectedSha256, role, contestId, limit, fieldPath, forbiddenAnswers } = opts;
+  const {
+    root,
+    base,
+    target,
+    rawPath,
+    expectedSha256,
+    role,
+    contestId,
+    limit,
+    fieldPath,
+    forbiddenAnswers,
+    cloneContext,
+    clonedManagedOut,
+  } = opts;
   const fieldName = fieldPath.join('.');
   if (!rawPath || rawPath.includes('\0')) {
     throw new FieldError(fieldPath, 'Artifact path is invalid');
   }
 
   let verifiedPath: string;
+  let cloneFromManagedFilename: string | undefined;
   if (rawPath.startsWith('managed/')) {
     if (role === 'answers') {
       throw new FieldError(fieldPath, 'Local judge answers cannot reference managed upload materials');
     }
-    managedMaterial(root, rawPath, contestId, role);
-    const managed = await verifyManagedMaterialFile(root, rawPath, role, fieldName);
-    verifiedPath = managed.fullPath;
+    const parts = rawPath.split('/');
+    if (
+      cloneContext &&
+      parts.length === 4 &&
+      parts[1] === cloneContext.sourceContestId &&
+      parts[1] !== contestId &&
+      parts[2] === role
+    ) {
+      const managed = await verifyManagedMaterialFile(root, rawPath, role, fieldName);
+      if (!cloneContext.authorizedManaged.has(`${role}\0${managed.fullPath}`)) {
+        throw new FieldError(fieldPath, 'Invalid managed material reference');
+      }
+      verifiedPath = managed.fullPath;
+      cloneFromManagedFilename = basename(managed.fullPath);
+    } else {
+      managedMaterial(root, rawPath, contestId, role);
+      const managed = await verifyManagedMaterialFile(root, rawPath, role, fieldName);
+      verifiedPath = managed.fullPath;
+    }
   } else {
     const realMaterials = await verifyManagedMaterialsRoot(root);
     const candidateFromTarget = resolve(dirname(target), rawPath);
-    if (
-      role !== 'answers' &&
+    const candidateFromCloneSource = cloneContext ? resolve(dirname(cloneContext.sourceTarget), rawPath) : undefined;
+    const targetInMaterials = Boolean(
       realMaterials &&
       isWithinOrEqual(candidateFromTarget, realMaterials) &&
-      candidateFromTarget !== realMaterials
-    ) {
-      // Allow round-tripping a previously saved relative path pointing to THIS contest's verified managed upload.
-      const relInMat = relative(realMaterials, candidateFromTarget).split(sep);
-      if (relInMat.length !== 3 || relInMat[0] !== contestId || relInMat[1] !== role) {
+      candidateFromTarget !== realMaterials,
+    );
+    const sourceInMaterials = Boolean(
+      realMaterials &&
+      candidateFromCloneSource &&
+      isWithinOrEqual(candidateFromCloneSource, realMaterials) &&
+      candidateFromCloneSource !== realMaterials,
+    );
+    if (role !== 'answers' && realMaterials && (targetInMaterials || sourceInMaterials)) {
+      const candidate = targetInMaterials ? candidateFromTarget : candidateFromCloneSource!;
+      const relInMat = relative(realMaterials, candidate).split(sep);
+      if (relInMat.length !== 3 || relInMat[1] !== role) {
         throw new FieldError(fieldPath, 'Invalid managed material reference');
       }
-      const managed = await verifyManagedMaterialFile(
-        root,
-        `managed/${relInMat[0]}/${relInMat[1]}/${relInMat[2]}`,
-        role,
-        fieldName,
-      );
-      verifiedPath = managed.fullPath;
+      const managedRef = `managed/${relInMat[0]}/${relInMat[1]}/${relInMat[2]}`;
+      if (relInMat[0] === contestId) {
+        const managed = await verifyManagedMaterialFile(root, managedRef, role, fieldName);
+        verifiedPath = managed.fullPath;
+      } else if (cloneContext && relInMat[0] === cloneContext.sourceContestId) {
+        const managed = await verifyManagedMaterialFile(root, managedRef, role, fieldName);
+        if (!cloneContext.authorizedManaged.has(`${role}\0${managed.fullPath}`)) {
+          throw new FieldError(fieldPath, 'Invalid managed material reference');
+        }
+        verifiedPath = managed.fullPath;
+        cloneFromManagedFilename = basename(managed.fullPath);
+      } else {
+        throw new FieldError(fieldPath, 'Invalid managed material reference');
+      }
     } else {
       // Must be a regular, non-symlink, workspace-confined file (excluding hidden dirs, forbidden roots, and run root).
-      const realBase = await realpath(base);
-      const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(dirname(target), rawPath);
-      const relFromBase = relative(realBase, candidate);
-      if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${sep}`) || isAbsolute(relFromBase)) {
-        throw new FieldError(fieldPath, 'Artifact path must be inside the Studio workspace');
-      }
-      verifiedPath = await existingWorkspaceFile(base, relFromBase, fieldName, root);
+      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(base, root, target, rawPath, fieldPath, fieldName);
     }
   }
 
@@ -633,9 +779,16 @@ async function resolveStudioArtifact(opts: {
     }
   }
 
+  let finalPath = verifiedPath;
+  if (cloneFromManagedFilename && (role === 'entrypoint' || role === 'attachment')) {
+    const stored = await storeManagedMaterialBytes(root, contestId, role, cloneFromManagedFilename, bytes, digest);
+    clonedManagedOut?.push(stored.fullPath);
+    finalPath = stored.fullPath;
+  }
+
   return {
-    fullPath: verifiedPath,
-    relativePath: relative(dirname(target), verifiedPath),
+    fullPath: finalPath,
+    relativePath: relative(dirname(target), finalPath),
     sha256: digest,
     bytes,
   };
@@ -771,6 +924,7 @@ export async function loadStudioContest(root: string, base: string, relPath: str
 const authoredJudge = z.strictObject({ kind: z.literal('local'), problems: judgeSchema.shape.problems.optional() });
 const authorRequest = z.strictObject({
   file: z.string().min(1).max(4096).optional(),
+  clone_from: z.string().min(1).max(4096).optional(),
   document: z.record(z.string(), z.unknown()),
   judge: judgeSchema.optional(),
 });
@@ -857,12 +1011,7 @@ export async function resolveStudioPreviewPdf(opts: {
       verifiedPath = managed.fullPath;
       displayPath = managedRef;
     } else {
-      const candidate = isAbsolute(pdfPath) ? resolve(pdfPath) : resolve(dirname(target), pdfPath);
-      const relFromBase = relative(realBase, candidate);
-      if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${sep}`) || isAbsolute(relFromBase)) {
-        throw new FieldError(['pdf_path'], 'PDF path must be inside the Studio workspace');
-      }
-      verifiedPath = await existingWorkspaceFile(base, relFromBase, 'pdf_path', root);
+      verifiedPath = await resolveWorkspaceArtifactWithRootFallback(base, root, target, pdfPath, ['pdf_path'], 'pdf_path');
       if (isJudgeAnswerFilename(verifiedPath)) {
         throw new FieldError(['pdf_path'], 'Answer files cannot be used as contest entrypoint');
       }
@@ -885,6 +1034,8 @@ async function prepareContestWrite(
   payload: z.infer<typeof judgeSchema> | undefined,
   signal: AbortSignal,
   existingAnswersBinding?: { fullPath: string; sha256?: string },
+  cloneContext?: CloneSourceContext,
+  clonedManagedOut?: string[],
 ) {
   if (extname(target) !== '.json') throw new FieldError(['file'], 'Contest output must end in .json');
   if (isReservedNonManifestFilename(target)) throw new FieldError(['file'], 'Contest output filename is reserved');
@@ -1016,6 +1167,8 @@ async function prepareContestWrite(
     contestId,
     limit: pdfLimit,
     fieldPath: ['materials', 'entrypoint', 'path'],
+    cloneContext,
+    clonedManagedOut,
   });
 
   const verifiedAttachments: Array<{
@@ -1040,6 +1193,8 @@ async function prepareContestWrite(
       limit: 16_000_000,
       fieldPath: ['materials', 'attachments', String(idx), 'path'],
       forbiddenAnswers: answersHash ? { fullPath: sourceAnswersFullPath, sha256: answersHash } : undefined,
+      cloneContext,
+      clonedManagedOut,
     });
     totalAttachmentBytes += resolved.bytes.length;
     if (totalAttachmentBytes > 32_000_000) {
@@ -1134,20 +1289,23 @@ async function publishImmutableJudgeFile(
 
 export async function createContestDocument(root: string, base: string, raw: unknown, signal: AbortSignal) {
   return withWorkspaceLock(base, root, async () => {
-    const { file, document, judge: payload } = authorRequest.parse(raw);
+    const { file, clone_from: cloneFrom, document, judge: payload } = authorRequest.parse(raw);
     const managed = !file;
     const contestId = id.parse(document.contest_id);
+    const cloneContext = cloneFrom ? await loadCloneSourceContext(root, base, cloneFrom) : undefined;
     if (managed) {
       await mkdir(join(base, 'contests', contestId), { recursive: true });
     }
     const target = await outputPath(base, file ?? `contests/${contestId}/contest.json`, root);
-    const { manifest, answersBytes, answersHash, answersRedistribution, judgeFileName, makeArtifactReader } =
-      await prepareContestWrite(root, base, target, document, payload, signal);
-
-    // Stage private data beside its destination. No existing file is overwritten.
-    const temp = await mkdtemp(join(dirname(target), '.cr-contest-'));
+    const clonedManagedPaths: string[] = [];
     let createdJudgePath: string | undefined;
+    let temp: string | undefined;
     try {
+      const { manifest, answersBytes, answersHash, answersRedistribution, judgeFileName, makeArtifactReader } =
+        await prepareContestWrite(root, base, target, document, payload, signal, undefined, cloneContext, clonedManagedPaths);
+
+      // Stage private data beside its destination. No existing file is overwritten.
+      temp = await mkdtemp(join(dirname(target), '.cr-contest-'));
       const stagedJudge = join(temp, 'judge.json');
       if (answersBytes && answersHash) {
         await writeFile(stagedJudge, answersBytes, { mode: 0o600, flag: 'wx' });
@@ -1184,9 +1342,12 @@ export async function createContestDocument(root: string, base: string, raw: unk
       return { path: target, revision: contestRevision, ...(finalJudgePath ? { judge_path: finalJudgePath } : {}) };
     } catch (error) {
       if (createdJudgePath) await rm(createdJudgePath, { force: true }).catch(() => {});
+      for (const clonedPath of clonedManagedPaths) {
+        await rm(clonedPath, { force: true }).catch(() => {});
+      }
       throw error;
     } finally {
-      await rm(temp, { recursive: true, force: true });
+      if (temp) await rm(temp, { recursive: true, force: true });
     }
   });
 }

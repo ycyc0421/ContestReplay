@@ -385,4 +385,108 @@ describe('ContestEditorPage full-width workspace & routing', () => {
     await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
     expect(uploadSpy).toHaveBeenCalledWith(pdfFile, 'retry-pdf', 'entrypoint');
   });
+
+  it('allows replacing an uploaded entrypoint PDF when editing a saved Contest and cleans up pre-save uploads', async () => {
+    const savedManagedContest: ContestItemResponse = {
+      ...sampleCfContest,
+      document: {
+        ...(sampleCfContest.document as Record<string, unknown>),
+        materials: {
+          entrypoint: {
+            kind: 'pdf',
+            path: '../../runs/.materials/cf-2050/entrypoint/problems.pdf',
+            redistribution: 'restricted',
+          },
+          attachments: [],
+        },
+      },
+    };
+    vi.spyOn(studioApi, 'contestItem').mockResolvedValue(savedManagedContest);
+    const uploadSpy = vi.spyOn(studioApi, 'uploadMaterial')
+      .mockResolvedValueOnce({
+        path: 'managed/cf-2050/entrypoint/problems-11111111.pdf',
+        name: 'problems-11111111.pdf',
+        size: 2048,
+        sha256: '1'.repeat(64),
+        kind: 'entrypoint',
+      })
+      .mockResolvedValueOnce({
+        path: 'managed/cf-2050/entrypoint/problems-22222222.pdf',
+        name: 'problems-22222222.pdf',
+        size: 4096,
+        sha256: '2'.repeat(64),
+        kind: 'entrypoint',
+      });
+    const deleteMatSpy = vi.spyOn(studioApi, 'deleteMaterial').mockResolvedValue({ deleted: [], count: 0 });
+    const updateSpy = vi.spyOn(studioApi, 'updateContest').mockResolvedValue({ path: savedManagedContest.path });
+
+    const { client } = renderContestRouter('/configs/contests/edit?path=contests/cf-2050/contest.json');
+    client.setQueryData(queryKeys.capabilities, {
+      ...mockCapabilities,
+      features: { ...mockCapabilities.features, contest_upload: true },
+    });
+
+    expect(await screen.findByLabelText('Contest ID')).toHaveValue('cf-2050');
+    fireEvent.click(screen.getByRole('tab', { name: '上传文件' }));
+    expect(screen.getByText(/替换当前/)).toBeInTheDocument();
+
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="application/pdf,.pdf"]');
+    expect(fileInput).toBeTruthy();
+
+    const pdfV1 = new File(['%PDF-1.4\n%v1'], 'problems.pdf', { type: 'application/pdf' });
+    fireEvent.change(fileInput!, { target: { files: [pdfV1] } });
+    await waitFor(() => expect(screen.getByText('problems-11111111.pdf')).toBeInTheDocument());
+
+    const pdfV2 = new File(['%PDF-1.4\n%v2'], 'problems.pdf', { type: 'application/pdf' });
+    fireEvent.change(fileInput!, { target: { files: [pdfV2] } });
+    await waitFor(() => expect(screen.getByText('problems-22222222.pdf')).toBeInTheDocument());
+    expect(uploadSpy).toHaveBeenCalledTimes(2);
+    expect(deleteMatSpy).toHaveBeenCalledWith('managed/cf-2050/entrypoint/problems-11111111.pdf');
+
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    const [, updatedDoc] = updateSpy.mock.calls[0] as [string, { materials: { entrypoint: { path: string } } }];
+    expect(updatedDoc.materials.entrypoint.path).toBe('managed/cf-2050/entrypoint/problems-22222222.pdf');
+  });
+
+  it('rebases directory-relative material paths and forwards clone_from when saving a cloned Contest', async () => {
+    const relativeSourceContest: ContestItemResponse = {
+      ...sampleCfContest,
+      path: 'contests/cf-2050/contest.json',
+      document: {
+        ...(sampleCfContest.document as Record<string, unknown>),
+        materials: {
+          entrypoint: { kind: 'pdf', path: 'problems.pdf', redistribution: 'restricted' },
+          attachments: [
+            { name: 'local.txt', path: 'samples/local.txt', redistribution: 'restricted' },
+            { name: 'shared.txt', path: '../shared/common.txt', redistribution: 'restricted' },
+            { name: 'uploaded.txt', path: '../../runs/.materials/cf-2050/attachment/uploaded.txt', redistribution: 'restricted' },
+          ],
+        },
+      },
+    };
+    vi.spyOn(studioApi, 'contestItem').mockResolvedValue(relativeSourceContest);
+    const saveSpy = vi.spyOn(studioApi, 'saveContestDocument').mockResolvedValue({ path: 'contests/cf-2050-copy/contest.json' });
+
+    renderContestRouter('/configs/contests/new?cloneFrom=contests/cf-2050/contest.json');
+
+    expect(await screen.findByLabelText('Contest ID')).toHaveValue('cf-2050-copy');
+    expect(screen.getByLabelText(/题面 PDF/)).toHaveValue('contests/cf-2050/problems.pdf');
+
+    fireEvent.click(screen.getByRole('button', { name: '仅保存' }));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+    const [clonedDoc, clonedFile, cloneFrom] = saveSpy.mock.calls[0] as [
+      { materials: { entrypoint: { path: string }; attachments: Array<{ name: string; path: string }> } },
+      string | undefined,
+      string | undefined,
+    ];
+    expect(clonedFile).toBeUndefined();
+    expect(cloneFrom).toBe('contests/cf-2050/contest.json');
+    expect(clonedDoc.materials.entrypoint.path).toBe('contests/cf-2050/problems.pdf');
+    expect(clonedDoc.materials.attachments.map(a => a.path)).toEqual([
+      'contests/cf-2050/samples/local.txt',
+      'contests/shared/common.txt',
+      '../../runs/.materials/cf-2050/attachment/uploaded.txt',
+    ]);
+  });
 });

@@ -31,7 +31,7 @@ export interface ContestWizardState {
 export type ContestWizardEvent =
   | { type: 'GO_TO_STEP'; step: number }
   | { type: 'SET_MATERIAL_MODE'; mode: 'upload' | 'path' }
-  | { type: 'SET_UPLOADED'; material: MaterialArtifact }
+  | { type: 'SET_UPLOADED'; material?: MaterialArtifact }
   | { type: 'SET_PROBLEMS'; problems: ProblemDraft[]; nextCfWeightSig?: string }
   | { type: 'SYNC_CF_SIGNATURE'; currentCfWeightSig?: string }
   | { type: 'JUDGE_CHANGED'; judge: string; sourceJudge?: CodeforcesSourceState }

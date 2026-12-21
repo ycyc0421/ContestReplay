@@ -212,7 +212,15 @@ function SectionCard({
   );
 }
 
-function MaterialUpload({ contestId, onUploaded }: { contestId: string; onUploaded: (material: MaterialArtifact) => void }) {
+function MaterialUpload({
+  contestId,
+  hasExisting,
+  onUploaded,
+}: {
+  contestId: string;
+  hasExisting?: boolean;
+  onUploaded: (material: MaterialArtifact) => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const upload = useMutation({
@@ -276,7 +284,7 @@ function MaterialUpload({ contestId, onUploaded }: { contestId: string; onUpload
       ) : (
         <>
           <UploadCloud className="mb-2.5 size-6 text-primary" strokeWidth={1.5} />
-          <p className="text-sm font-medium">拖入完整题面 PDF，或点击选择</p>
+          <p className="text-sm font-medium">{hasExisting ? '拖入或点击选择新题面 PDF（替换当前）' : '拖入完整题面 PDF，或点击选择'}</p>
           <p className="mt-1.5 font-mono text-[10px] text-muted-foreground">PDF · 最大 40 MB · SHA-256 由服务端计算</p>
         </>
       )}
@@ -441,7 +449,12 @@ function AttachmentsManager({
                 variant="ghost"
                 size="icon"
                 aria-label={`删除附件 ${att.name ?? index + 1}`}
-                onClick={() => onChange(attachments.filter((_, current) => current !== index))}
+                onClick={() => {
+                  if (att.path?.startsWith('managed/')) {
+                    void studioApi.deleteMaterial(att.path).catch(() => {});
+                  }
+                  onChange(attachments.filter((_, current) => current !== index));
+                }}
               >
                 <Trash2 className="size-3.5" />
               </Button>
@@ -614,6 +627,46 @@ const FIELD_LABELS: Partial<Record<keyof Values, string>> = {
   maxSubmissions: '最大提交次数',
 };
 
+function isManagedMaterialPath(rawPath: string | undefined): boolean {
+  if (!rawPath) return false;
+  const normalized = rawPath.replace(/\\/g, '/').trim();
+  return normalized.startsWith('managed/') || /(?:^|\/)\.materials\/[^/]+\/(?:entrypoint|attachment)\/[^/]+$/.test(normalized);
+}
+
+export function rebaseClonedPath(rawPath: string, sourceManifestPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return rawPath;
+  const normalizedRaw = trimmed.replace(/\\/g, '/');
+  if (
+    normalizedRaw.startsWith('managed/') ||
+    normalizedRaw.startsWith('/') ||
+    /^[A-Za-z]:\//.test(normalizedRaw)
+  ) {
+    return trimmed;
+  }
+  const normalizedManifest = sourceManifestPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const lastSlash = normalizedManifest.lastIndexOf('/');
+  const sourceDir = lastSlash >= 0 ? normalizedManifest.slice(0, lastSlash) : '';
+  const rawParts = normalizedRaw.split('/').filter(Boolean);
+  if (rawParts.includes('.materials')) return trimmed;
+  if (sourceDir && (normalizedRaw === sourceDir || normalizedRaw.startsWith(`${sourceDir}/`))) {
+    return normalizedRaw;
+  }
+  const baseParts = sourceDir ? sourceDir.split('/').filter(Boolean) : [];
+  const stack = [...baseParts];
+  for (const part of rawParts) {
+    if (part === '.') continue;
+    if (part === '..') {
+      if (stack.length === 0) return trimmed;
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  if (stack.length === 0 || stack.includes('.materials')) return trimmed;
+  return stack.join('/');
+}
+
 function ContestManifestForm({
   capabilities,
   initial,
@@ -666,8 +719,17 @@ function ContestManifestForm({
   const initialTimeLimitMs = source?.rules?.time_limit_ms ?? 900000;
   const [timeLimitText, setTimeLimitText] = useState(() => String(Number((initialTimeLimitMs / 60000).toFixed(4))));
 
+  const initialPdfPath = isCloning && cloneSource && sourceEntrypoint?.path
+    ? rebaseClonedPath(sourceEntrypoint.path, cloneSource.path)
+    : (sourceEntrypoint?.path ?? 'problems.pdf');
   const [attachments, setAttachments] = useState<AttachmentDocument[]>(() =>
-    Array.isArray(source?.materials?.attachments) ? [...source.materials.attachments] : [],
+    Array.isArray(source?.materials?.attachments)
+      ? source.materials.attachments.map(att =>
+          isCloning && cloneSource && att.path
+            ? { ...att, path: rebaseClonedPath(att.path, cloneSource.path) }
+            : { ...att },
+        )
+      : [],
   );
 
   const initialProblemDrafts: ProblemDraft[] = source?.problems?.length
@@ -698,7 +760,7 @@ function ContestManifestForm({
     Boolean(sourceJudge.handle),
   );
   const [authTouched, setAuthTouched] = useState(false);
-  const lastManualPdfPathRef = useRef(sourceEntrypoint?.path ?? 'problems.pdf');
+  const lastManualPdfPathRef = useRef(initialPdfPath);
 
   const [wizard, dispatch] = useReducer(contestWizardReducer, {
     step: 0,
@@ -706,7 +768,7 @@ function ContestManifestForm({
     materialMode: seed ? 'path' : capabilities.features.contest_upload ? 'upload' : 'path',
     uploaded: sourceEntrypoint?.name && sourceEntrypoint.path && sourceEntrypoint.size && sourceEntrypoint.sha256
       ? {
-          path: sourceEntrypoint.path,
+          path: initialPdfPath,
           name: sourceEntrypoint.name,
           size: sourceEntrypoint.size,
           sha256: sourceEntrypoint.sha256,
@@ -743,7 +805,7 @@ function ContestManifestForm({
       protocolPreset: source?.rules?.protocol_preset ?? 'auto',
       scoringMode: source?.rules?.scoring_mode ?? 'auto',
       redistribution: sourceEntrypoint?.redistribution ?? 'unknown',
-      pdf: sourceEntrypoint?.path ?? 'problems.pdf',
+      pdf: initialPdfPath,
       judge: initialJudgeKind,
       answers: sourceJudge?.answers?.path ?? 'judge.json',
       cfId: sourceJudge?.contest_id?.toString() ?? '',
@@ -1260,7 +1322,7 @@ function ContestManifestForm({
         const result = initial
           ? await studioApi.updateContest(initial.path, document)
           : capabilities.features.contest_authoring
-            ? await studioApi.saveContestDocument(document, form.file.trim() || undefined)
+            ? await studioApi.saveContestDocument(document, form.file.trim() || undefined, cloneSource?.path)
             : remote
               ? await studioApi.importCodeforces(fallbackFile, {
                   id: form.id,
@@ -1372,7 +1434,7 @@ function ContestManifestForm({
     dispatch({ type: 'SET_MATERIAL_MODE', mode });
     setValue(
       'pdf',
-      mode === 'upload' ? wizard.uploaded?.path ?? '' : lastManualPdfPathRef.current || sourceEntrypoint?.path || 'problems.pdf',
+      mode === 'upload' ? wizard.uploaded?.path ?? '' : lastManualPdfPathRef.current || initialPdfPath || 'problems.pdf',
       { shouldValidate: true },
     );
   };
@@ -2001,7 +2063,12 @@ function ContestManifestForm({
                     <div id="contest-field-pdf">
                       <MaterialUpload
                         contestId={values.id}
+                        hasExisting={Boolean(wizard.uploaded || (isEditing && isManagedMaterialPath(sourceEntrypoint?.path)))}
                         onUploaded={material => {
+                          const prevPath = wizard.uploaded?.path;
+                          if (prevPath && prevPath !== material.path && prevPath.startsWith('managed/')) {
+                            void studioApi.deleteMaterial(prevPath).catch(() => {});
+                          }
                           dispatch({ type: 'SET_UPLOADED', material });
                           setValue('pdf', material.path, { shouldValidate: true, shouldDirty: true });
                           clearErrors('pdf');
@@ -2009,14 +2076,36 @@ function ContestManifestForm({
                       />
                     </div>
                     {wizard.uploaded && (
-                      <div className="flex items-center gap-3 rounded-[3px] border border-primary/25 bg-primary/5 px-3.5 py-3">
-                        <Check className="size-4 shrink-0 text-primary" />
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">{wizard.uploaded.name}</div>
-                          <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
-                            {formatBytes(wizard.uploaded.size)} · {wizard.uploaded.sha256.slice(0, 16)}…
+                      <div className="flex items-center justify-between gap-3 rounded-[3px] border border-primary/25 bg-primary/5 px-3.5 py-3">
+                        <div className="flex min-w-0 items-center gap-3">
+                          <Check className="size-4 shrink-0 text-primary" />
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium">{wizard.uploaded.name}</div>
+                            <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                              {formatBytes(wizard.uploaded.size)} · {wizard.uploaded.sha256.slice(0, 16)}…
+                            </div>
                           </div>
                         </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label="移除已上传题面"
+                          onClick={() => {
+                            const removedPath = wizard.uploaded?.path;
+                            if (removedPath?.startsWith('managed/')) {
+                              void studioApi.deleteMaterial(removedPath).catch(() => {});
+                            }
+                            dispatch({ type: 'SET_UPLOADED', material: undefined });
+                            const fallbackPath =
+                              lastManualPdfPathRef.current && lastManualPdfPathRef.current !== removedPath
+                                ? lastManualPdfPathRef.current
+                                : '';
+                            setValue('pdf', fallbackPath, { shouldValidate: true, shouldDirty: true });
+                          }}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
                       </div>
                     )}
                   </>

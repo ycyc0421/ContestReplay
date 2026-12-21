@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -452,6 +452,8 @@ test('Studio v2 API: Agent/Contest CRUD, clone, variants, materials cleanup, con
   assert.equal(delSingle.status, 200, delSingle.text);
   assert.deepEqual(delSingle.value.deleted, [matManualDel.value.path]);
 
+  const agedOrphanTime = new Date(Date.now() - 15 * 60 * 1000);
+  await utimes(join(root, '.materials', 'orphan-round', 'entrypoint', 'unused.pdf'), agedOrphanTime, agedOrphanTime);
   const cleanOrphans = await req('/api/contests/materials', {
     method: 'DELETE',
     body: { cleanup_orphans: true },
@@ -1099,7 +1101,9 @@ test('Studio v2 security & CRUD regressions: document identity, root exclusion, 
   await stat(join(root, '.materials', 'mat-orphan', 'entrypoint', matOrphan.value.path.split('/').at(-1)));
   await rm(corruptJsonPath);
 
-  // Now orphan cleanup succeeds, deletes ONLY matOrphan, keeps v1/v2 materials intact
+  // Now orphan cleanup succeeds for aged orphan, deletes ONLY matOrphan, keeps v1/v2 materials intact
+  const agedSecTime = new Date(Date.now() - 15 * 60 * 1000);
+  await utimes(join(root, '.materials', 'mat-orphan', 'entrypoint', matOrphan.value.path.split('/').at(-1)), agedSecTime, agedSecTime);
   const okCleanup = await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } });
   assert.equal(okCleanup.status, 200, okCleanup.text);
   assert.deepEqual(okCleanup.value.deleted, [matOrphan.value.path]);
@@ -1816,7 +1820,7 @@ test('Studio v2 final polish regressions: preflight safety & protocol/path sanit
         },
       },
     }),
-    req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } }),
+    req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true, include_recent: true } }),
   ]);
   assert.equal(matCleanRes.status, 200);
   if (matSaveRes.status === 201) {
@@ -2747,6 +2751,9 @@ test('Studio Wave 5 API: real StudioJob.finished_at, GET /api/contests/materials
   const refAttach = await uploadMat('live-contest', 'attachment', 'samples.txt', attBuf);
   const orphanEntry = await uploadMat('stale-contest', 'entrypoint', 'old.pdf', orphanPdfBuf);
   const orphanAttach = await uploadMat('stale-contest', 'attachment', 'old.txt', orphanAttBuf);
+  const agedWave5Time = new Date(Date.now() - 15 * 60 * 1000);
+  await utimes(join(root, '.materials', 'stale-contest', 'entrypoint', 'old.pdf'), agedWave5Time, agedWave5Time);
+  await utimes(join(root, '.materials', 'stale-contest', 'attachment', 'old.txt'), agedWave5Time, agedWave5Time);
 
   const savedContest = await req('/api/contests', {
     body: {
@@ -2911,4 +2918,362 @@ test('Studio Wave 5 API: real StudioJob.finished_at, GET /api/contests/materials
   const fallbackBatches = await req('/api/batches');
   assert.equal(fallbackBatches.status, 200, fallbackBatches.text);
   assert.equal(fallbackBatches.value.batches[0].jobs[0].finished_at, '2026-06-01T10:15:00.000Z');
+});
+
+test('Wave 2B F-10: material upload lock concurrency, orphan grace window, and entrypoint PDF replacement', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-wave2b-f10-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = join(dir, 'ws');
+  const root = join(dir, 'runs');
+  await mkdir(join(base, 'contests'), { recursive: true });
+  await mkdir(root, { recursive: true });
+
+  const store = new Connections(join(dir, 'connections'));
+  const ojAccounts = new OjAccounts(join(dir, 'oj-accounts'));
+  const studio = await startStudio(root, 0, { base, store, ojAccounts, getImage });
+  t.after(() => studio.close());
+
+  const req = async (path, init = {}) => {
+    const res = await fetch(`${studio.url}${path}`, {
+      method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
+      headers: {
+        Origin: studio.url,
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        'X-CR-Studio': '1',
+      },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const text = await res.text();
+    let value;
+    try { value = JSON.parse(text); } catch { value = text; }
+    return { status: res.status, value, text };
+  };
+
+  const uploadMat = async (contestId, filename, bytes, kind = 'entrypoint') => {
+    const form = new FormData();
+    form.append('contest_id', contestId);
+    form.append('kind', kind);
+    form.append('file', new Blob([bytes]), filename);
+    const res = await fetch(`${studio.url}/api/contests/materials`, {
+      method: 'POST',
+      headers: { Origin: studio.url, 'X-CR-Studio': '1' },
+      body: form,
+    });
+    const text = await res.text();
+    return { status: res.status, value: JSON.parse(text), text };
+  };
+
+  const pdfV1 = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n% v1\n%%EOF\n');
+  const pdfV2 = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n% v2-updated\n%%EOF\n');
+
+  // 1. Brand-new unsaved uploads are protected by default grace window on scan & bulk cleanup,
+  // while explicit single-file DELETE removes unreferenced files immediately.
+  const freshUpload = await uploadMat('fresh-draft', 'draft.pdf', pdfV1, 'entrypoint');
+  assert.equal(freshUpload.status, 201, freshUpload.text);
+  const freshKeep = await uploadMat('fresh-draft-2', 'keep.pdf', pdfV1, 'entrypoint');
+  assert.equal(freshKeep.status, 201, freshKeep.text);
+
+  const scanFresh = await req('/api/contests/materials?orphans=1');
+  assert.equal(scanFresh.status, 200);
+  assert.equal(scanFresh.value.count, 0, 'Recent uploads inside grace window must not appear as orphans by default');
+
+  const bulkCleanFresh = await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } });
+  assert.equal(bulkCleanFresh.status, 200);
+  assert.equal(bulkCleanFresh.value.count, 0, 'Bulk cleanup must skip recent uploads inside grace window');
+
+  // Explicit single-file DELETE works immediately on unreferenced fresh uploads
+  const delSingle = await req('/api/contests/materials', { method: 'DELETE', body: { path: freshUpload.value.path } });
+  assert.equal(delSingle.status, 200, delSingle.text);
+  assert.deepEqual(delSingle.value.deleted, [freshUpload.value.path]);
+
+  // Aging freshKeep past grace window makes it visible & removable by default bulk cleanup
+  const aged = new Date(Date.now() - 15 * 60 * 1000);
+  await utimes(join(root, '.materials', 'fresh-draft-2', 'entrypoint', 'keep.pdf'), aged, aged);
+  const scanAged = await req('/api/contests/materials?orphans=1');
+  assert.equal(scanAged.status, 200);
+  assert.deepEqual(scanAged.value.orphans.map(o => o.path), [freshKeep.value.path]);
+  const cleanAged = await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true } });
+  assert.equal(cleanAged.status, 200);
+  assert.deepEqual(cleanAged.value.deleted, [freshKeep.value.path]);
+
+  // 2. Concurrent uploadMaterial + cleanupOrphanMaterials (with include_recent) must never fail with 404
+  for (let i = 0; i < 6; i++) {
+    const cid = `race-upload-${i}`;
+    await uploadMat(cid, 'seed.pdf', pdfV1, 'entrypoint');
+    const [upRes, cleanRes] = await Promise.all([
+      uploadMat(cid, 'next.pdf', pdfV2, 'entrypoint'),
+      req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true, include_recent: true } }),
+    ]);
+    assert.equal(upRes.status, 201, `Concurrent upload failed on iteration ${i}: ${upRes.text}`);
+    assert.equal(cleanRes.status, 200, `Concurrent cleanup failed on iteration ${i}: ${cleanRes.text}`);
+  }
+  await req('/api/contests/materials', { method: 'DELETE', body: { cleanup_orphans: true, include_recent: true } });
+
+  // 3. Entrypoint PDF replacement on a saved Contest succeeds cleanly without 409 deadlock
+  const origPdf = await uploadMat('replace-round', 'problems.pdf', pdfV1, 'entrypoint');
+  assert.equal(origPdf.status, 201, origPdf.text);
+  const created = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'replace-round',
+        data_version: 1,
+        title: 'Replace Round',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: origPdf.value.path, redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(created.status, 201, created.text);
+
+  // Upload revised problems.pdf with the SAME filename -> succeeds with 201 and collision-free managed path
+  const revisedPdf = await uploadMat('replace-round', 'problems.pdf', pdfV2, 'entrypoint');
+  assert.equal(revisedPdf.status, 201, revisedPdf.text);
+  assert.notEqual(revisedPdf.value.path, origPdf.value.path);
+  assert.match(revisedPdf.value.name, /^problems-[a-f0-9]{8}\.pdf$/);
+
+  // PUT atomically swaps contest.json to the revised entrypoint PDF
+  const updated = await req('/api/contests/item', {
+    method: 'PUT',
+    body: {
+      path: 'contests/replace-round/contest.json',
+      document: {
+        schema_version: 2,
+        contest_id: 'replace-round',
+        data_version: 2,
+        title: 'Replace Round',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: revisedPdf.value.path, redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(updated.status, 200, updated.text);
+
+  // Old PDF is now unreferenced (can be explicitly deleted), while new PDF is referenced (blocked with 409)
+  const delNewBlocked = await req('/api/contests/materials', { method: 'DELETE', body: { path: revisedPdf.value.path } });
+  assert.equal(delNewBlocked.status, 409);
+  const delOldOk = await req('/api/contests/materials', { method: 'DELETE', body: { path: origPdf.value.path } });
+  assert.equal(delOldOk.status, 200, delOldOk.text);
+});
+
+test('Wave 2B F-11: Contest clone rebases directory-relative files, safely clones managed materials, and blocks clone_from abuse', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-wave2b-f11-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = join(dir, 'ws');
+  const root = join(dir, 'runs');
+  await mkdir(join(base, 'contests', 'orig-local'), { recursive: true });
+  await mkdir(join(base, 'contests', 'shared'), { recursive: true });
+  await mkdir(root, { recursive: true });
+
+  const store = new Connections(join(dir, 'connections'));
+  const ojAccounts = new OjAccounts(join(dir, 'oj-accounts'));
+  const studio = await startStudio(root, 0, { base, store, ojAccounts, getImage });
+  t.after(() => studio.close());
+
+  const req = async (path, init = {}) => {
+    const res = await fetch(`${studio.url}${path}`, {
+      method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
+      headers: {
+        Origin: studio.url,
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        'X-CR-Studio': '1',
+      },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const text = await res.text();
+    let value;
+    try { value = JSON.parse(text); } catch { value = text; }
+    return { status: res.status, value, text };
+  };
+
+  const uploadMat = async (contestId, filename, bytes, kind = 'entrypoint') => {
+    const form = new FormData();
+    form.append('contest_id', contestId);
+    form.append('kind', kind);
+    form.append('file', new Blob([bytes]), filename);
+    const res = await fetch(`${studio.url}/api/contests/materials`, {
+      method: 'POST',
+      headers: { Origin: studio.url, 'X-CR-Studio': '1' },
+      body: form,
+    });
+    const text = await res.text();
+    return { status: res.status, value: JSON.parse(text), text };
+  };
+
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n% clone-pdf\n%%EOF\n');
+  const unrefPdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n% unreferenced-secret\n%%EOF\n');
+  const attBytes = Buffer.from('sample input 1 2 3\n', 'utf8');
+
+  // 1. Create a contest with managed entrypoint PDF + managed attachment, plus an UNREFERENCED upload under the same contest_id
+  const origEntry = await uploadMat('orig-managed', 'problems.pdf', pdfBytes, 'entrypoint');
+  assert.equal(origEntry.status, 201, origEntry.text);
+  const origAtt = await uploadMat('orig-managed', 'samples.txt', attBytes, 'attachment');
+  assert.equal(origAtt.status, 201, origAtt.text);
+  const unrefEntry = await uploadMat('orig-managed', 'unreferenced.pdf', unrefPdfBytes, 'entrypoint');
+  assert.equal(unrefEntry.status, 201, unrefEntry.text);
+
+  const createdOrig = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'orig-managed',
+        data_version: 1,
+        title: 'Original Managed',
+        source: { name: 'Synthetic' },
+        materials: {
+          entrypoint: { kind: 'pdf', path: origEntry.value.path, redistribution: 'allowed' },
+          attachments: [{ name: 'samples.txt', path: origAtt.value.path, redistribution: 'allowed' }],
+        },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(createdOrig.status, 201, createdOrig.text);
+
+  // Read back the saved manifest (whose paths are now relative to contests/orig-managed/)
+  const origItem = await req('/api/contests/item?path=contests/orig-managed/contest.json&include_judge=1');
+  assert.equal(origItem.status, 200, origItem.text);
+
+  // Without clone_from, referencing orig-managed's managed PDF from another contest_id is still rejected (400)
+  const cloneNoAuth = await req('/api/contests', {
+    body: {
+      document: {
+        ...origItem.value.document,
+        contest_id: 'orig-managed-no-auth',
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(cloneNoAuth.status, 400);
+
+  // With clone_from, cloning managed PDF + attachment succeeds (201) and copies them under .materials/orig-managed-copy/...
+  const clonedManaged = await req('/api/contests', {
+    body: {
+      clone_from: 'contests/orig-managed/contest.json',
+      document: {
+        ...origItem.value.document,
+        contest_id: 'orig-managed-copy',
+        data_version: 1,
+        title: 'Original Managed (Copy)',
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(clonedManaged.status, 201, clonedManaged.text);
+
+  // Verify cloned manifest points to its OWN .materials/orig-managed-copy/... files
+  const clonedItem = await req('/api/contests/item?path=contests/orig-managed-copy/contest.json&include_judge=1');
+  assert.equal(clonedItem.status, 200, clonedItem.text);
+  assert.match(clonedItem.value.document.materials.entrypoint.path, /\.materials\/orig-managed-copy\/entrypoint\/problems\.pdf$/);
+  assert.match(clonedItem.value.document.materials.attachments[0].path, /\.materials\/orig-managed-copy\/attachment\/samples\.txt$/);
+
+  // Deleting original contest + its managed materials does NOT break the clone!
+  const delOrig = await req('/api/contests/item?path=contests/orig-managed/contest.json', { method: 'DELETE' });
+  assert.equal(delOrig.status, 200, delOrig.text);
+  const delOrigEntry = await req('/api/contests/materials', { method: 'DELETE', body: { path: origEntry.value.path } });
+  assert.equal(delOrigEntry.status, 200, delOrigEntry.text);
+  const delOrigAtt = await req('/api/contests/materials', { method: 'DELETE', body: { path: origAtt.value.path } });
+  assert.equal(delOrigAtt.status, 200, delOrigAtt.text);
+
+  // Cloned contest remains valid in catalog & loads its own independent materials
+  const catalogAfterDel = await req('/api/catalog/contests');
+  assert.equal(catalogAfterDel.status, 200);
+  const clonedEntry = catalogAfterDel.value.contests.find(c => c.id === 'orig-managed-copy');
+  assert.ok(clonedEntry?.valid, `Cloned contest should remain valid after original deletion: ${JSON.stringify(clonedEntry)}`);
+
+  // 2. Abuse guard: clone_from cannot steal unreferenced managed files or outside-workspace files
+  const stealUnref = await req('/api/contests', {
+    body: {
+      clone_from: 'contests/orig-managed-copy/contest.json',
+      document: {
+        schema_version: 2,
+        contest_id: 'steal-attempt',
+        data_version: 1,
+        title: 'Steal Attempt',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: unrefEntry.value.path, redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(stealUnref.status, 400);
+
+  const outsidePdf = join(dir, 'outside.pdf');
+  await writeFile(outsidePdf, pdfBytes);
+  const stealOutside = await req('/api/contests', {
+    body: {
+      clone_from: '../outside.pdf',
+      document: {
+        schema_version: 2,
+        contest_id: 'steal-outside',
+        data_version: 1,
+        title: 'Steal Outside',
+        source: { name: 'Synthetic' },
+        materials: { entrypoint: { kind: 'pdf', path: '../outside.pdf', redistribution: 'allowed' } },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(stealOutside.status, 400);
+
+  // 3. Cloning a contest with directory-relative workspace files (rebased to workspace-root-relative paths) saves cleanly (201)
+  await writeFile(join(base, 'contests', 'orig-local', 'problems.pdf'), pdfBytes);
+  await writeFile(join(base, 'contests', 'shared', 'notes.txt'), attBytes);
+  const origLocal = await req('/api/contests', {
+    body: {
+      document: {
+        schema_version: 2,
+        contest_id: 'orig-local',
+        data_version: 1,
+        title: 'Original Local',
+        source: { name: 'Synthetic' },
+        materials: {
+          entrypoint: { kind: 'pdf', path: 'problems.pdf', redistribution: 'allowed' },
+          attachments: [{ name: 'notes.txt', path: '../shared/notes.txt', redistribution: 'allowed' }],
+        },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(origLocal.status, 201, origLocal.text);
+
+  const clonedLocal = await req('/api/contests', {
+    body: {
+      clone_from: 'contests/orig-local/contest.json',
+      document: {
+        schema_version: 2,
+        contest_id: 'orig-local-copy',
+        data_version: 1,
+        title: 'Original Local (Copy)',
+        source: { name: 'Synthetic' },
+        materials: {
+          entrypoint: { kind: 'pdf', path: 'contests/orig-local/problems.pdf', redistribution: 'allowed' },
+          attachments: [{ name: 'notes.txt', path: 'contests/shared/notes.txt', redistribution: 'allowed' }],
+        },
+        rules: { time_limit_ms: 900_000, max_submissions: 50, scoring_mode: 'icpc' },
+        problems: [{ id: 'A', max_points: 1 }],
+        judge: { kind: 'local', problems: [{ id: 'A', max_points: 1, accepted_answers: ['42'] }] },
+      },
+    },
+  });
+  assert.equal(clonedLocal.status, 201, clonedLocal.text);
+
+  const clonedLocalItem = await req('/api/contests/item?path=contests/orig-local-copy/contest.json');
+  assert.equal(clonedLocalItem.status, 200, clonedLocalItem.text);
+  assert.equal(clonedLocalItem.value.document.materials.entrypoint.path, '../orig-local/problems.pdf');
+  assert.equal(clonedLocalItem.value.document.materials.attachments[0].path, '../shared/notes.txt');
 });

@@ -1,7 +1,7 @@
 import Busboy from 'busboy';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { link, lstat, mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { join, extname } from 'node:path';
 import { Transform } from 'node:stream';
@@ -13,6 +13,8 @@ import { protocolPresets } from './protocol.js';
 const PDF = protocolPresets['icpc-5h'].pdfMaxBytes;
 const ATTACHMENT = 16_000_000;
 const TOTAL = 32_000_000;
+const MAX_ENTRYPOINT_FILES = 8;
+const MAX_ENTRYPOINT_TOTAL_BYTES = 4 * PDF;
 const assetName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ext = /^\.[A-Za-z0-9]{1,12}$/;
 const preamble = Buffer.from('%PDF-');
@@ -20,7 +22,26 @@ const uploadError = (message: string, status = 400) => new FieldError(['file'], 
 async function mkdirPrivate(dir: string) {
   await mkdir(dir, { mode: 0o700, recursive: true });
   const info = await lstat(dir);
-  if (!info.isDirectory() || info.mode & 0o077) throw uploadError('Managed material directory is not private', 500);
+  if (info.isSymbolicLink() || !info.isDirectory() || info.mode & 0o077) throw uploadError('Managed material directory is not private', 500);
+}
+function pickUniqueFilename(entries: string[], filename: string, digestHex: string): string {
+  if (!entries.includes(filename)) return filename;
+  const extension = extname(filename);
+  const stem = filename.slice(0, -extension.length);
+  const shortHash = digestHex.slice(0, 8);
+  const maxStemLen = Math.max(1, 128 - extension.length - shortHash.length - 1);
+  const baseCandidate = `${stem.slice(0, maxStemLen)}-${shortHash}${extension}`;
+  if (!entries.includes(baseCandidate) && assetName.test(baseCandidate) && ext.test(extname(baseCandidate))) {
+    return baseCandidate;
+  }
+  for (let n = 2; n <= 64; n++) {
+    const suffix = `-${shortHash}-${n}${extension}`;
+    const candidate = `${stem.slice(0, Math.max(1, 128 - suffix.length))}${suffix}`;
+    if (!entries.includes(candidate) && assetName.test(candidate) && ext.test(extname(candidate))) {
+      return candidate;
+    }
+  }
+  throw uploadError('Material already exists', 409);
 }
 export function managedMaterial(root: string, path: string, contestId: string, kind: 'entrypoint' | 'attachment') {
   if (!path.startsWith('managed/')) return undefined;
@@ -35,7 +56,65 @@ function publish<T>(action: () => Promise<T>) {
   publishing = next.then(() => {}, () => {});
   return next;
 }
-export async function uploadMaterial(root: string, req: IncomingMessage) {
+export interface UploadMaterialOptions {
+  publishLock?: <T>(action: () => Promise<T>) => Promise<T>;
+}
+export async function storeManagedMaterialBytes(
+  root: string,
+  contestId: string,
+  kind: 'entrypoint' | 'attachment',
+  filename: string,
+  bytes: Buffer,
+  digestHex: string,
+): Promise<{ path: string; fullPath: string; name: string }> {
+  const validContestId = id.parse(contestId);
+  if (!assetName.test(filename) || !ext.test(extname(filename))) {
+    throw uploadError('Use a plain filename with an extension, without path separators');
+  }
+  const size = bytes.length;
+  if (size <= 0 || size > PDF) throw uploadError('Upload too large', size > PDF ? 413 : 400);
+  if (kind === 'entrypoint' && (extname(filename).toLowerCase() !== '.pdf' || !bytes.subarray(0, 5).equals(preamble))) {
+    throw uploadError('Entrypoint must be a PDF with a valid header');
+  }
+  if (kind === 'attachment' && (filename === 'problems.pdf' || size > ATTACHMENT)) {
+    throw uploadError('Invalid attachment name or attachment exceeds 16 MB', size > ATTACHMENT ? 413 : 400);
+  }
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const parent = join(root, '.materials');
+  await mkdirPrivate(parent);
+  const temp = await mkdtemp(join(parent, '.upload-'));
+  const staged = join(temp, 'data');
+  try {
+    await writeFile(staged, bytes, { mode: 0o600, flag: 'wx' });
+    const contestDir = join(parent, validContestId);
+    const dir = join(contestDir, kind);
+    await mkdirPrivate(contestDir);
+    await mkdirPrivate(dir);
+    const entries = await readdir(dir);
+    if (kind === 'attachment') {
+      const total = (await Promise.all(entries.map(x => stat(join(dir, x))))).reduce((sum, file) => sum + file.size, 0);
+      if (total + size > TOTAL || entries.length >= 32) throw uploadError('Attachment limit exceeded', 413);
+    } else {
+      const total = (await Promise.all(entries.map(x => stat(join(dir, x))))).reduce((sum, file) => sum + file.size, 0);
+      if (total + size > MAX_ENTRYPOINT_TOTAL_BYTES || entries.length >= MAX_ENTRYPOINT_FILES) {
+        throw uploadError('Entrypoint upload limit exceeded; clean up unused materials first', 413);
+      }
+    }
+    const finalFilename = pickUniqueFilename(entries, filename, digestHex);
+    const fullPath = join(dir, finalFilename);
+    try {
+      await link(staged, fullPath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw uploadError('Material already exists', 409);
+      throw e;
+    }
+    return { path: `managed/${validContestId}/${kind}/${finalFilename}`, fullPath, name: finalFilename };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+export async function uploadMaterial(root: string, req: IncomingMessage, options?: UploadMaterialOptions) {
   if (!req.headers['content-type']?.startsWith('multipart/form-data;')) throw uploadError('Expected multipart/form-data', 415);
   if (Number(req.headers['content-length']) > PDF + 65_536) throw uploadError('Upload too large', 413);
   let parser;
@@ -96,19 +175,27 @@ export async function uploadMaterial(root: string, req: IncomingMessage) {
     if (kind === 'entrypoint' && (extname(name).toLowerCase() !== '.pdf' || !header.equals(preamble))) throw uploadError('Entrypoint must be a PDF with a valid header');
     if (kind === 'attachment' && (name === 'problems.pdf' || size > ATTACHMENT)) throw uploadError('Invalid attachment name or attachment exceeds 16 MB', size > ATTACHMENT ? 413 : 400);
     const filename = name;
-    return await publish(async () => {
+    const digest = hash.digest('hex');
+    const runPublish = options?.publishLock ?? publish;
+    return await runPublish(async () => {
+      await mkdirPrivate(parent);
       const contestDir = join(parent, contest.data);
       const dir = join(contestDir, kind);
       await mkdirPrivate(contestDir); await mkdirPrivate(dir);
       const entries = await readdir(dir);
-      if (entries.includes(filename) || (kind === 'entrypoint' && entries.length)) throw uploadError('A material already exists at this destination', 409);
       if (kind === 'attachment') {
         const total = (await Promise.all(entries.map(x => stat(join(dir, x))))).reduce((sum, file) => sum + file.size, 0);
         if (total + size > TOTAL || entries.length >= 32) throw uploadError('Attachment limit exceeded', 413);
+      } else {
+        const total = (await Promise.all(entries.map(x => stat(join(dir, x))))).reduce((sum, file) => sum + file.size, 0);
+        if (total + size > MAX_ENTRYPOINT_TOTAL_BYTES || entries.length >= MAX_ENTRYPOINT_FILES) {
+          throw uploadError('Entrypoint upload limit exceeded; clean up unused materials first', 413);
+        }
       }
-      try { await link(staged, join(dir, filename)); }
+      const finalFilename = pickUniqueFilename(entries, filename, digest);
+      try { await link(staged, join(dir, finalFilename)); }
       catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw uploadError('Material already exists', 409); throw e; }
-      return { path: `managed/${contest.data}/${kind}/${filename}`, name: filename, size, sha256: hash.digest('hex'), kind };
+      return { path: `managed/${contest.data}/${kind}/${finalFilename}`, name: finalFilename, size, sha256: digest, kind };
     });
   } finally { await rm(temp, { recursive: true, force: true }); }
 }

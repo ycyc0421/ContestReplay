@@ -142,7 +142,10 @@ test('Studio keeps uploaded files private, validates names and generates one con
   assert.equal((await upload('good.pdf', pdf, 'entrypoint', '../outside')).status, 400);
   const paper = await upload('round.pdf', pdf, 'entrypoint');
   assert.equal(paper.status, 201, paper.text);
-  assert.equal((await upload('round.pdf', pdf, 'entrypoint')).status, 409);
+  const paperReplace = await upload('round.pdf', pdf, 'entrypoint');
+  assert.equal(paperReplace.status, 201, paperReplace.text);
+  assert.notEqual(paperReplace.value.path, paper.value.path);
+  assert.match(paperReplace.value.name, /^round-[a-f0-9]{8}\.pdf$/);
   const attachmentBytes = Buffer.alloc(96 * 1024, 'a');
   const attachment = await upload('fixture.txt', attachmentBytes, 'attachment');
   assert.equal(attachment.status, 201, attachment.text);

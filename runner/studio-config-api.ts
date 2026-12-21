@@ -146,9 +146,12 @@ const preflightRequest = z.strictObject({
   })).max(50_000).optional(),
 });
 
+const DEFAULT_ORPHAN_GRACE_MS = 10 * 60 * 1000;
+
 const materialDeleteRequest = z.strictObject({
   path: z.string().min(1).max(4096).optional(),
   cleanup_orphans: z.boolean().optional(),
+  include_recent: z.boolean().optional(),
 }).refine(v => Boolean(v.path) !== Boolean(v.cleanup_orphans), 'Specify either path or cleanup_orphans');
 
 const capabilities = capabilitiesSchema.parse({
@@ -647,12 +650,15 @@ async function scanOrphanMaterials(
   root: string,
   base: string,
   fieldName: string,
+  options?: { minAgeMs?: number },
 ): Promise<{ realMaterialsRoot: string | null; orphans: ScannedOrphanMaterial[]; total_bytes: number }> {
   const realMaterialsRoot = await verifyManagedMaterialsRoot(root);
   if (!realMaterialsRoot) return { realMaterialsRoot: null, orphans: [], total_bytes: 0 };
 
   // Scan ALL workspace manifests & active batches first; any scan/read/parse failure aborts cleanly with zero mutations.
   const referenced = await collectReferencedManagedMaterials(base, root, realMaterialsRoot, fieldName);
+  const minAgeMs = options?.minAgeMs ?? DEFAULT_ORPHAN_GRACE_MS;
+  const now = Date.now();
 
   // Strictly confine scan to recognized managed upload files in .materials/<contestId>/(entrypoint|attachment)/<assetName>.
   const orphans: ScannedOrphanMaterial[] = [];
@@ -686,6 +692,7 @@ async function scanOrphanMaterials(
         const real = await realpath(fullPath).catch(() => undefined);
         if (!real || !isWithinOrEqual(real, realMaterialsRoot) || real === realMaterialsRoot) continue;
         if (!referenced.has(real)) {
+          if (minAgeMs > 0 && now - fileInfo.mtimeMs < minAgeMs) continue;
           const sizeBytes = Math.max(0, Math.floor(fileInfo.size));
           totalBytes += sizeBytes;
           orphans.push({
@@ -705,8 +712,8 @@ async function scanOrphanMaterials(
   return { realMaterialsRoot, orphans, total_bytes: totalBytes };
 }
 
-async function cleanupOrphanMaterials(root: string, base: string): Promise<string[]> {
-  const { realMaterialsRoot, orphans } = await scanOrphanMaterials(root, base, 'cleanup_orphans');
+async function cleanupOrphanMaterials(root: string, base: string, options?: { minAgeMs?: number }): Promise<string[]> {
+  const { realMaterialsRoot, orphans } = await scanOrphanMaterials(root, base, 'cleanup_orphans', options);
   if (!realMaterialsRoot) return [];
 
   const deleted: string[] = [];
@@ -1663,7 +1670,11 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
       if (qOrphans !== '1' && qOrphans !== 'true') {
         throw new FieldError(['orphans'], 'Query parameter orphans=1 is required to scan unreferenced materials', 400);
       }
-      const { orphans, total_bytes } = await scanOrphanMaterials(root, base, 'orphans');
+      const qRecent = url.searchParams.get('include_recent');
+      const includeRecent = qRecent === '1' || qRecent === 'true';
+      const { orphans, total_bytes } = await scanOrphanMaterials(root, base, 'orphans', {
+        minAgeMs: includeRecent ? 0 : DEFAULT_ORPHAN_GRACE_MS,
+      });
       return {
         data: orphanMaterialsResponseSchema.parse({
           orphans: orphans.map(({ fullPath: _fullPath, ...item }) => item),
@@ -1672,7 +1683,14 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
         }),
       };
     }
-    if (method === 'POST') return { status: 201, data: await uploadMaterial(root, req) };
+    if (method === 'POST') {
+      return {
+        status: 201,
+        data: await uploadMaterial(root, req, {
+          publishLock: fn => withWorkspaceLock(base, root, fn),
+        }),
+      };
+    }
     if (method === 'DELETE') {
       let rawInput: unknown;
       if (req.headers['content-type']?.split(';')[0] === 'application/json') {
@@ -1680,16 +1698,20 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
       } else {
         const qPath = url.searchParams.get('path') ?? undefined;
         const qOrphans = url.searchParams.get('cleanup_orphans');
+        const qRecent = url.searchParams.get('include_recent');
         rawInput = {
           ...(qPath ? { path: qPath } : {}),
           ...(qOrphans === '1' || qOrphans === 'true' ? { cleanup_orphans: true } : {}),
+          ...(qRecent === '1' || qRecent === 'true' ? { include_recent: true } : {}),
         };
       }
       const parsed = materialDeleteRequest.parse(rawInput);
       const deleted = await withWorkspaceLock(base, root, () =>
         parsed.path
           ? deleteManagedMaterial(root, base, parsed.path)
-          : cleanupOrphanMaterials(root, base),
+          : cleanupOrphanMaterials(root, base, {
+              minAgeMs: parsed.include_recent ? 0 : DEFAULT_ORPHAN_GRACE_MS,
+            }),
       );
       return { data: { deleted, count: deleted.length } };
     }
