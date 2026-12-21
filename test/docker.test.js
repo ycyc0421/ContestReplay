@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { loadInputs } from '../dist/config.js';
-import { inspectImage } from '../dist/docker.js';
+import { inspectImage, renderPdf } from '../dist/docker.js';
 import { runBench } from '../dist/run.js';
 import { makePlan } from '../dist/plan.js';
 import { dispatch, enqueue, getBatch, requestRunCancel } from '../dist/queue.js';
@@ -130,4 +130,79 @@ test('a queued Docker run can be stopped while inference is stalled, and the nex
     await task?.catch(() => {});
     await rm(out, { recursive: true, force: true });
   }
+});
+
+test('renderPdf removes the render container between pdfinfo and pdftoppm to avoid name reuse races (F-06)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-render-race-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const binDir = join(dir, 'bin');
+  const pagesDir = join(dir, 'pages');
+  const inputPdf = join(dir, 'sample.pdf');
+  const logFile = join(dir, 'docker-calls.log');
+  const rmCountFile = join(dir, 'rm-count');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(pagesDir, { recursive: true });
+  await writeFile(inputPdf, '%PDF-1.4\n%%EOF\n');
+
+  const fakeDocker = join(binDir, 'docker');
+  await writeFile(
+    fakeDocker,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const logFile = ${JSON.stringify(logFile)};
+const rmCountFile = ${JSON.stringify(rmCountFile)};
+fs.appendFileSync(logFile, JSON.stringify(args) + '\\n');
+if (args[0] === 'rm') {
+  const n = fs.existsSync(rmCountFile) ? Number(fs.readFileSync(rmCountFile, 'utf8')) : 0;
+  fs.writeFileSync(rmCountFile, String(n + 1));
+  if (n === 0) {
+    process.stderr.write('Error response from daemon: removal of container ' + args[2] + ' is already in progress\\n');
+    process.exit(1);
+  }
+  process.exit(0);
+}
+if (args[0] === 'run') {
+  const epIdx = args.indexOf('--entrypoint');
+  const ep = epIdx >= 0 ? args[epIdx + 1] : '';
+  if (ep === 'pdfinfo') {
+    process.stdout.write('Pages:          2\\n');
+    process.exit(0);
+  }
+  if (ep === 'pdftoppm') {
+    const mount = args.find(a => a.includes('target=/pages'));
+    const match = mount && mount.match(/source=([^,]+)/);
+    if (!match) process.exit(2);
+    fs.writeFileSync(path.join(match[1], 'page-1.png'), Buffer.from('png1'));
+    fs.writeFileSync(path.join(match[1], 'page-2.png'), Buffer.from('png2'));
+    process.exit(0);
+  }
+}
+process.stderr.write('unexpected docker args: ' + args.join(' ') + '\\n');
+process.exit(1);
+`,
+    { mode: 0o755 },
+  );
+  await chmod(fakeDocker, 0o755);
+
+  const prevPath = process.env.PATH ?? '';
+  process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+  t.after(() => {
+    process.env.PATH = prevPath;
+  });
+
+  await renderPdf('test123', 'sha256:' + 'a'.repeat(64), inputPdf, pagesDir, new AbortController().signal);
+
+  const calls = (await readFile(logFile, 'utf8'))
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line));
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0][0], 'run');
+  assert.equal(calls[0][calls[0].indexOf('--entrypoint') + 1], 'pdfinfo');
+  assert.deepEqual(calls[1], ['rm', '-f', 'cr-render-test123']);
+  assert.deepEqual(calls[2], ['rm', '-f', 'cr-render-test123']);
+  assert.equal(calls[3][0], 'run');
+  assert.equal(calls[3][calls[3].indexOf('--entrypoint') + 1], 'pdftoppm');
 });

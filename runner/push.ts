@@ -1223,6 +1223,12 @@ export class PushDispatcher {
     return record;
   }
 
+  async hasSubscribers(eventType: PushEventType): Promise<boolean> {
+    const validEvent = pushEventTypeSchema.parse(eventType);
+    const all = await this.targets.list();
+    return all.some(t => t.enabled && t.events.includes(validEvent));
+  }
+
   async deliver(
     eventType: PushEventType,
     payload: unknown,

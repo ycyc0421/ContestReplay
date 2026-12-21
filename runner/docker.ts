@@ -114,6 +114,7 @@ export async function renderPdf(id: string, image: string, input: string, pages:
     const { stdout } = await run('pdfinfo', ['/paper.pdf']);
     const count = Number(stdout.match(/^Pages:\s*(\d+)\s*$/m)?.[1]);
     if (!Number.isInteger(count) || count < 1 || count > maxPages) throw new Error(`Codex transport requires 1–${maxPages} PDF pages`);
+    await removeContainer(renderId);
     await run('pdftoppm', ['-png', '-scale-to', '1600', '/paper.pdf', '/pages/page'], ['--mount', `type=bind,source=${pages},target=/pages`]);
     const { readdir, stat } = await import('node:fs/promises');
     const files = await readdir(pages);

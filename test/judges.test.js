@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,6 +16,7 @@ import {
   createProgramJudge,
   createQojJudge,
   createVjudgeJudge,
+  defaultExecFile,
   extractProblemLabelsFromText,
   inferProblemMap,
   languagePresetsFor,
@@ -31,6 +32,7 @@ import {
   previewHydroContest,
   previewQojContest,
   previewVjudgeContest,
+  runExternalSubmitter,
 } from '../dist/judges/index.js';
 
 function jsonResponse(body, status = 200, headers = {}) {
@@ -1538,4 +1540,146 @@ test('Unified judge registry exposes all four backends, presets, factory, and pr
   assert.equal(hydro.kind, 'hydro');
 
   await assert.rejects(previewContest('hydro', 'c1'), /requires opts\.baseUrl/);
+});
+
+test('normalizeVerdict recognizes VJudge/QOJ/Codeforces Gym test-qualified, signal-qualified, and ellipsis pending statuses while failing closed on unknowns (F-08)', () => {
+  // Pending statuses with trailing ellipses and new active states
+  for (const raw of [
+    'Judging...',
+    'Compiling...',
+    'Waiting...',
+    'Queueing',
+    'Queueing...',
+    'Queuing',
+    'Fetching',
+    'Pending rejudge',
+    'Judging Test #1',
+    'Judging Test #12...',
+    'Running on test 3...',
+    'Judging on test 4...',
+  ]) {
+    assert.equal(normalizeVerdict(raw), 'pending', `expected pending for ${raw}`);
+  }
+
+  // Anchored test-qualified and signal-qualified contestant verdicts
+  assert.equal(normalizeVerdict('Wrong answer on test 3'), 'wrong_answer');
+  assert.equal(normalizeVerdict('Wrong answer on pretest 2'), 'wrong_answer');
+  assert.equal(normalizeVerdict('Wrong answer on test 3', 40, 100), 'partial');
+  assert.equal(normalizeVerdict('Time limit exceeded on test 12'), 'time_limit_exceeded');
+  assert.equal(normalizeVerdict('Time limit exceeded on pretest 1', 50, 100), 'partial');
+  assert.equal(normalizeVerdict('Memory limit exceeded on test 4'), 'memory_limit_exceeded');
+  assert.equal(normalizeVerdict('Runtime error on test 1'), 'runtime_error');
+  assert.equal(normalizeVerdict('Runtime Error (SIGSEGV)'), 'runtime_error');
+  assert.equal(normalizeVerdict('Runtime Error (NZEC)'), 'runtime_error');
+  assert.equal(normalizeVerdict('Runtime Error (SIGFPE) on test 5'), 'runtime_error');
+  assert.equal(normalizeVerdict('Presentation error on test 1'), 'presentation_error');
+  assert.equal(normalizeVerdict('Idleness limit exceeded on test 2'), 'idleness_limit_exceeded');
+  assert.equal(normalizeVerdict('Output limit exceeded on test 1'), 'runtime_error');
+
+  // Fail-closed on unknown, bare ellipsis, or system-error strings
+  for (const raw of [
+    '...',
+    'Wrong answer system error',
+    'Runtime Error (internal_judge_crash)',
+    'Accepted on test 1',
+    'Judgement Failed on test 1',
+    'Completely Unknown Status',
+  ]) {
+    assert.equal(normalizeVerdict(raw), 'judge_error', `expected judge_error for ${raw}`);
+    assert.equal(normalizeVerdict(raw, 100, 100), 'judge_error', `expected judge_error with full score for ${raw}`);
+  }
+});
+
+test('defaultExecFile kills entire external submitter process group and escalates SIGTERM-ignoring scripts to SIGKILL (F-07)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cr-f07-submitter-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const isAlive = pid => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err && err.code !== 'ESRCH';
+    }
+  };
+
+  // (a) Wrapper script forks a long-lived background child -> timeout kills BOTH wrapper and child
+  const childPidFile = join(dir, 'child.pid');
+  const wrapperPidFile = join(dir, 'wrapper.pid');
+  const forkScript = join(dir, 'fork-submitter.sh');
+  await writeFile(
+    forkScript,
+    `#!/bin/sh
+echo $$ > ${JSON.stringify(wrapperPidFile)}
+sleep 60 &
+echo $! > ${JSON.stringify(childPidFile)}
+wait
+`,
+    { mode: 0o755 },
+  );
+  await chmod(forkScript, 0o755);
+
+  await assert.rejects(
+    runExternalSubmitter({
+      platform: 'codeforces',
+      executable: forkScript,
+      args: ['__SOURCE_FILE__'],
+      source: 'int main() {}',
+      signal: new AbortController().signal,
+      timeoutMs: 300,
+    }),
+    err => err instanceof JudgeInfrastructureError && err.code === 'submitter_failed',
+  );
+
+  const wrapperPid = Number((await readFile(wrapperPidFile, 'utf8')).trim());
+  const childPid = Number((await readFile(childPidFile, 'utf8')).trim());
+  assert.ok(Number.isInteger(wrapperPid) && wrapperPid > 0);
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  // Give the OS a brief moment to reap the process group if needed, then verify both are gone
+  for (let i = 0; i < 10 && (isAlive(wrapperPid) || isAlive(childPid)); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(isAlive(wrapperPid), false, 'wrapper process should be terminated');
+  assert.equal(isAlive(childPid), false, 'forked grandchild process should not survive as orphan');
+
+  // (b) Script that traps/ignores SIGTERM -> timeout escalates to SIGKILL and settles promptly
+  const stubPidFile = join(dir, 'trap.pid');
+  const trapScript = join(dir, 'trap-sigterm.mjs');
+  await writeFile(
+    trapScript,
+    `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(stubPidFile)}, String(process.pid));
+process.on('SIGTERM', () => { /* intentionally ignore SIGTERM */ });
+setInterval(() => {}, 1000);
+`,
+    { mode: 0o755 },
+  );
+  await chmod(trapScript, 0o755);
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    defaultExecFile(trapScript, [], { timeout: 250, killGraceMs: 250, maxBuffer: 4096 }),
+    /timed out/i,
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 3_000, `expected SIGKILL escalation to settle promptly, took ${elapsedMs}ms`);
+  const trapPid = Number((await readFile(stubPidFile, 'utf8')).trim());
+  assert.equal(isAlive(trapPid), false, 'SIGTERM-ignoring process must be dead after SIGKILL escalation');
+
+  // (c) maxBuffer exceeded terminates process group cleanly
+  const spamScript = join(dir, 'spam.mjs');
+  await writeFile(
+    spamScript,
+    `#!/usr/bin/env node
+process.stdout.write('x'.repeat(20_000));
+setInterval(() => {}, 1000);
+`,
+    { mode: 0o755 },
+  );
+  await chmod(spamScript, 0o755);
+  await assert.rejects(
+    defaultExecFile(spamScript, [], { timeout: 5_000, killGraceMs: 200, maxBuffer: 1024 }),
+    /maxBuffer/i,
+  );
 });

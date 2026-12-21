@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { loadAgent, loadContest, sha256 } from '../dist/config.js';
 import { Connections } from '../dist/connections.js';
 import { synthesizeTextContestPdf } from '../dist/pdf-synth.js';
@@ -1073,4 +1075,213 @@ test('WorkspaceIndex confines custom root & transitive deps, enforces strict eff
   const equivGaps = equivIndex.findUncoveredCells();
   assert.equal(equivGaps.total_gaps, 0);
   assert.equal(toBatchSpec(equivGaps), null);
+});
+
+test('WorkspaceIndex.findUncoveredCells handles >150,000 uncovered cells without stack overflow (F-03)', async t => {
+  const root = await makeTempDir(t, 'cr-idx-f03-');
+  const index = new WorkspaceIndex(root);
+  t.after(() => index.close());
+
+  const db = new DatabaseSync(join(root, '.index.sqlite'));
+  t.after(() => db.close());
+
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const insertAgent = db.prepare(`
+      INSERT INTO agents (
+        path, id, name, model, vendor, harness, provider, speed_tier,
+        agent_revision, effective_sha256, planner_revision, provider_meta_hash,
+        deps_json, valid, issues_json, mtime_ms, size, indexed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', 1, 1, ?)
+    `);
+    for (let i = 0; i < 160; i++) {
+      const id = `agent-${String(i).padStart(3, '0')}`;
+      const rev = `${'a'.repeat(56)}${String(i).padStart(8, '0')}`;
+      insertAgent.run(
+        `agents/${id}.json`,
+        id,
+        id,
+        'gpt-5.3-codex',
+        'openai',
+        'codex',
+        'p1',
+        'standard',
+        rev,
+        rev,
+        rev,
+        'meta',
+        '[]',
+        now,
+      );
+    }
+
+    const insertContest = db.prepare(`
+      INSERT INTO contests (
+        path, id, title, data_version, judge_kind, problem_count, time_limit_ms,
+        attachment_count, contest_revision, contest_sha256, protocol_preset, protocol_sha256,
+        scoring_mode, deps_json, valid, issues_json, mtime_ms, size, indexed_at
+      ) VALUES (?, ?, ?, 1, 'local', 2, 600000, 0, ?, ?, 'short', ?, 'points', '[]', 1, '[]', 1, 1, ?)
+    `);
+    for (let j = 0; j < 1000; j++) {
+      const id = `contest-${String(j).padStart(4, '0')}`;
+      const rev = `${'b'.repeat(56)}${String(j).padStart(8, '0')}`;
+      insertContest.run(`contests/${id}.json`, id, id, rev, rev, protocolDigest, now);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const result = index.findUncoveredCells({ minRepeats: 3, maxCells: 50 });
+  assert.equal(result.total_gaps, 160_000);
+  assert.equal(result.waves_required, 3);
+  assert.equal(result.truncated, true);
+  assert.equal(result.cells.length, 50);
+});
+
+test('WorkspaceIndex handles parallel concurrent opens on a fresh DB without SQLITE_BUSY or dropped tables (F-04)', async t => {
+  const root = await makeTempDir(t, 'cr-idx-f04-');
+  const distIndexUrl = new URL('../dist/sqlite-index.js', import.meta.url).href;
+  const workerCode = `
+    import { workerData, parentPort } from 'node:worker_threads';
+    const { WorkspaceIndex } = await import(workerData.distIndexUrl);
+    const idx = new WorkspaceIndex(workerData.root);
+    try {
+      const agents = idx.listAgents();
+      const contests = idx.listContests();
+      parentPort.postMessage({ ok: true, agents: agents.total, contests: contests.total });
+    } finally {
+      idx.close();
+    }
+  `;
+
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      new Promise((resolve, reject) => {
+        const w = new Worker(workerCode, {
+          eval: true,
+          workerData: { root, distIndexUrl },
+        });
+        let settled = false;
+        w.on('message', msg => {
+          settled = true;
+          resolve(msg);
+        });
+        w.on('error', err => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+        w.on('exit', code => {
+          if (!settled && code !== 0) {
+            settled = true;
+            reject(new Error(`Worker exited with code ${code}`));
+          }
+        });
+      }),
+    ),
+  );
+
+  assert.equal(results.length, 8);
+  for (const r of results) {
+    assert.deepEqual(r, { ok: true, agents: 0, contests: 0 });
+  }
+
+  // Subsequent open on already-initialized DB should succeed without dropping populated rows.
+  const index = new WorkspaceIndex(root);
+  t.after(() => index.close());
+  const db = new DatabaseSync(join(root, '.index.sqlite'));
+  t.after(() => db.close());
+  const journalMode = db.prepare('PRAGMA journal_mode').get();
+  assert.equal(String(journalMode.journal_mode).toLowerCase(), 'wal');
+  const schemaRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+  assert.equal(schemaRow.value, '4');
+});
+
+test('WorkspaceIndex.sync preserves terminal interrupted/cancelled batch status when events.jsonl lacks run_ended (F-05)', async t => {
+  const base = await makeTempDir(t, 'cr-idx-f05-base-');
+  const root = join(base, 'runs');
+  await mkdir(join(root, '.batches'), { recursive: true, mode: 0o700 });
+
+  const interruptedRunId = randomUUID();
+  const cancelledRunId = randomUUID();
+
+  for (const runId of [interruptedRunId, cancelledRunId]) {
+    const runDir = join(root, runId);
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      join(runDir, 'run.json'),
+      JSON.stringify({
+        schema_version: 2,
+        run_id: runId,
+        agent_id: 'agent-a',
+        agent_revision: 'a'.repeat(64),
+        contest_id: 'contest-a',
+        data_version: 1,
+        started_at: '2026-01-02T00:00:00.000Z',
+        problems: [{ id: 'A', max_points: 100 }],
+      }),
+    );
+    await writeFile(
+      join(runDir, 'events.jsonl'),
+      `${JSON.stringify({ type: 'run_started', at: '2026-01-02T00:00:00.000Z' })}\n`,
+    );
+  }
+
+  const batchId = randomUUID();
+  await writeFile(
+    join(root, '.batches', `${batchId}.json`),
+    JSON.stringify({
+      schema_version: 1,
+      id: batchId,
+      created_at: '2026-01-02T00:00:00.000Z',
+      plan: {
+        jobs: [
+          {
+            agent_id: 'agent-a',
+            agent_revision: 'a'.repeat(64),
+            contest_id: 'contest-a',
+            data_version: 1,
+          },
+          {
+            agent_id: 'agent-a',
+            agent_revision: 'a'.repeat(64),
+            contest_id: 'contest-a',
+            data_version: 1,
+          },
+        ],
+      },
+      jobs: [
+        {
+          run_id: interruptedRunId,
+          status: 'interrupted',
+          reason: 'executor_lost',
+        },
+        {
+          run_id: cancelledRunId,
+          status: 'cancelled',
+          reason: 'cancelled',
+        },
+      ],
+    }),
+  );
+
+  const index = new WorkspaceIndex(root);
+  t.after(() => index.close());
+  await index.sync({ base, root });
+
+  const db = new DatabaseSync(join(root, '.index.sqlite'));
+  t.after(() => db.close());
+  const rows = db.prepare('SELECT run_id, status, reason FROM runs').all();
+  const interrupted = rows.find(r => r.run_id === interruptedRunId);
+  const cancelled = rows.find(r => r.run_id === cancelledRunId);
+  assert.ok(interrupted);
+  assert.equal(interrupted.status, 'interrupted');
+  assert.equal(interrupted.reason, 'executor_lost');
+  assert.ok(cancelled);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.reason, 'cancelled');
 });

@@ -221,7 +221,8 @@ async function main(args: string[]) {
       await modelKey(await loadAgent(values.agent));
       const plan = await makePlan({ schema_version: 1, agents: [values.agent], contests: [file] }, process.cwd());
       const { id: batchId } = await enqueue(root, plan);
-      const batch = await abortable(signal => dispatch(root, batchId, signal, { onJobStart: (id, directory) => {
+      const pushDispatcher = new PushDispatcher(new PushTargets());
+      const batch = await abortable(signal => dispatch(root, batchId, signal, { pushDispatcher, onJobStart: (id, directory) => {
         started = true;
         if (!values.json) console.log(`run_id=${id}\nrun_dir=${directory}`);
       } }));
@@ -369,8 +370,9 @@ async function main(args: string[]) {
       const root = workdir(values.workspace);
       const batchId = command === 'run' ? (await enqueue(root, planSchema.parse(await readJson(ref)))).id : ref;
       console.error(`batch_id=${batchId}`);
+      const pushDispatcher = new PushDispatcher(new PushTargets());
       return await abortable(async signal => {
-        const batch = summarize(await dispatch(root, batchId, signal));
+        const batch = summarize(await dispatch(root, batchId, signal, { pushDispatcher }));
         if (values.json) print(batch);
         else for (const job of batch.jobs) console.log(`${job.agent_id} × ${job.contest_id}: ${job.status}${job.run_id ? ' '+job.run_id : ''}${job.reason ? ' ('+job.reason+')' : ''}`);
         return batch.jobs.every(job => job.status === 'completed') ? 0 : 2;

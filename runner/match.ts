@@ -3,9 +3,57 @@ import { z } from 'zod';
 import type { Inputs } from './config.js';
 import { createContest, type EventSink } from './contest.js';
 import type { ProgramJudge as LegacyProgramJudge } from './codeforces.js';
-import { normalizeVerdict, type JudgeVerdict, type ProgramJudge as UnifiedProgramJudge } from './judges/types.js';
+import {
+  JudgeInfrastructureError,
+  normalizeVerdict,
+  type JudgeVerdict,
+  type ProgramJudge as UnifiedProgramJudge,
+} from './judges/types.js';
 
 export type AnyProgramJudge = LegacyProgramJudge | UnifiedProgramJudge;
+
+export interface MatchOptions {
+  onFault?: (err: unknown) => void;
+  maxTransientPollErrors?: number;
+}
+
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+function isTransientVerdictPollError(err: unknown): boolean {
+  if (err instanceof JudgeInfrastructureError) {
+    if (err.code === 'rate_limited') return true;
+    if (err.code === 'upstream_unavailable') {
+      const status = err.details?.status;
+      return status === undefined || status === 408 || status === 429 || (status >= 500 && status <= 599);
+    }
+    return false;
+  }
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: string; message?: string; cause?: { code?: string } };
+  if (e.name === 'TimeoutError') return true;
+  if (typeof e.code === 'string' && TRANSIENT_NET_CODES.has(e.code)) return true;
+  if (typeof e.cause?.code === 'string' && TRANSIENT_NET_CODES.has(e.cause.code)) return true;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  if (!msg) return false;
+  if (/auth|captcha|identity|mismatch|unconfirmed|forbidden|unauthorized|\b401\b|\b403\b/i.test(msg)) {
+    return false;
+  }
+  return (
+    /HTTP\s+(408|429|5\d\d)\b/i.test(msg) ||
+    /rate\s*limit|too many requests|temporar|timeout|timed out|fetch failed|socket hang up|ECONNRESET|ETIMEDOUT/i.test(msg)
+  );
+}
 
 export const submissionSchema = z.union([
   z.strictObject({ problem_id: z.string().max(128), answer: z.string().min(1).max(4096) }),
@@ -28,6 +76,7 @@ export function match(
   judge?: AnyProgramJudge,
   now = () => performance.now(),
   pollMs = 2500,
+  opts?: MatchOptions,
 ) {
   const start = now();
   const elapsed = () => Math.max(0, Math.floor(now() - start));
@@ -40,11 +89,13 @@ export function match(
   const uploads = new Set<Promise<void>>();
   const remote = new Map<string | number, string>();
   const stop = new AbortController();
+  const maxTransientPollErrors = Math.max(0, Math.floor(opts?.maxTransientPollErrors ?? 4));
   let closed = false;
   let score = 0;
   let failure: unknown;
   let chain = Promise.resolve();
   let nextPoll = 0;
+  let consecutivePollErrors = 0;
 
   const recomputeScore = () => {
     let total = 0;
@@ -56,6 +107,11 @@ export function match(
     if (failure || stop.signal.aborted) return;
     failure = err ?? new Error('Judge error');
     emit({ type: 'judge_error' });
+    try {
+      opts?.onFault?.(failure);
+    } catch {
+      // Never propagate fault listener exceptions into polling/upload chains.
+    }
   };
 
   const refresh = async () => {
@@ -64,13 +120,27 @@ export function match(
     if (!pending.length) return;
     nextPoll = performance.now() + pollMs;
     const pendingIds = pending.map(j => j.remote!);
-    const verdicts = await (
-      judge.verdicts as (
-        ids: (string | number)[],
-        problems: Map<string | number, string>,
-        signal: AbortSignal,
-      ) => Promise<Map<string | number, string | JudgeVerdict>>
-    )(pendingIds, remote, stop.signal);
+    let verdicts: Map<string | number, string | JudgeVerdict>;
+    try {
+      verdicts = await (
+        judge.verdicts as (
+          ids: (string | number)[],
+          problems: Map<string | number, string>,
+          signal: AbortSignal,
+        ) => Promise<Map<string | number, string | JudgeVerdict>>
+      )(pendingIds, remote, stop.signal);
+      consecutivePollErrors = 0;
+    } catch (err) {
+      if (stop.signal.aborted) return;
+      if (isTransientVerdictPollError(err) && consecutivePollErrors < maxTransientPollErrors) {
+        consecutivePollErrors++;
+        const backoffMs = Math.min(30_000, pollMs * Math.pow(2, consecutivePollErrors - 1));
+        nextPoll = performance.now() + backoffMs;
+        return;
+      }
+      fault(err);
+      return;
+    }
 
     for (const [id, rawVerdict] of verdicts) {
       const entry = [...jobs].find(([, row]) =>

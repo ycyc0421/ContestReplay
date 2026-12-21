@@ -45,6 +45,19 @@ function isSqliteCorruptError(error: unknown): boolean {
   return /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(text);
 }
 
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { errcode?: number; errstr?: string; code?: string; message?: string };
+  if (err.errcode === 5 || err.errcode === 6) return true; // SQLITE_BUSY (5), SQLITE_LOCKED (6)
+  const text = `${err.errstr ?? ''} ${err.code ?? ''} ${err.message ?? ''}`;
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(text);
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
 function escapeLike(input: string): string {
   return input.replace(/[\\%_]/g, ch => `\\${ch}`);
 }
@@ -772,10 +785,18 @@ export class WorkspaceIndex {
       this.db = db;
       this.hardenFileModes();
       this.db.exec(`
-        PRAGMA journal_mode = WAL;
         PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
       `);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          this.db.exec('PRAGMA journal_mode = WAL;');
+          break;
+        } catch (error) {
+          if (!isSqliteBusyError(error) || attempt >= 10) throw error;
+          sleepSyncMs(Math.min(200, 20 * (attempt + 1)));
+        }
+      }
       this.initSchema();
       this.hardenFileModes();
     } catch (error) {
@@ -838,16 +859,31 @@ export class WorkspaceIndex {
   }
 
   private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-    `);
-    const versionRow = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as
-      | { value?: string }
-      | undefined;
-    if (versionRow?.value !== String(INDEX_SCHEMA_VERSION)) {
+    const hasMeta = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+      .get();
+    if (hasMeta) {
+      const versionRow = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as
+        | { value?: string }
+        | undefined;
+      if (versionRow?.value === String(INDEX_SCHEMA_VERSION)) {
+        return;
+      }
+    }
+
+    this.withTransaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+      const versionRow = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as
+        | { value?: string }
+        | undefined;
+      if (versionRow?.value === String(INDEX_SCHEMA_VERSION)) {
+        return;
+      }
       this.db.exec(`
         DROP TABLE IF EXISTS agents;
         DROP TABLE IF EXISTS contests;
@@ -857,9 +893,8 @@ export class WorkspaceIndex {
         DROP TABLE IF EXISTS batch_runs;
         DROP TABLE IF EXISTS run_file_state;
       `);
-    }
 
-    this.db.exec(`
+      this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         path TEXT PRIMARY KEY,
         id TEXT NOT NULL,
@@ -995,10 +1030,11 @@ export class WorkspaceIndex {
       );
     `);
 
-    this.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
-      'schema_version',
-      String(INDEX_SCHEMA_VERSION),
-    );
+      this.db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
+        'schema_version',
+        String(INDEX_SCHEMA_VERSION),
+      );
+    });
   }
 
   private assertOpen(): void {
@@ -1852,8 +1888,18 @@ export class WorkspaceIndex {
         if (eventsStat && eventsStat.size > 0) {
           const progress = await readRunProgress(root, name, { maxActivity: 0 }).catch(() => undefined);
           if (progress) {
-            status = progress.status === 'unknown' ? (batchInfo?.status ?? 'running') : progress.status;
-            reason = progress.reason ?? batchInfo?.reason ?? null;
+            const batchIsTerminal =
+              batchInfo?.status === 'interrupted' ||
+              batchInfo?.status === 'cancelled' ||
+              batchInfo?.status === 'void' ||
+              batchInfo?.status === 'completed';
+            if (progress.status === 'unknown' || (progress.status === 'running' && batchIsTerminal)) {
+              status = batchInfo?.status ?? 'running';
+              reason = batchInfo?.reason ?? progress.reason ?? null;
+            } else {
+              status = progress.status;
+              reason = progress.reason ?? batchInfo?.reason ?? null;
+            }
             runScoringMode = progress.scoring_mode ?? runScoringMode;
             const totalProbs = progress.total_problems ?? progress.problem_count;
             if (!progress.problem_breakdown_unavailable || totalProbs > 0) {
@@ -2502,7 +2548,10 @@ export class WorkspaceIndex {
       }
     }
 
-    const wavesRequired = gaps.length === 0 ? 0 : Math.max(...gaps.map(g => g.missing_repeats));
+    let wavesRequired = 0;
+    for (const g of gaps) {
+      if (g.missing_repeats > wavesRequired) wavesRequired = g.missing_repeats;
+    }
     return {
       cells: gaps.slice(0, maxCells),
       total_gaps: gaps.length,

@@ -330,9 +330,11 @@ export async function runBench(inputs: Inputs, opts: {
       const channels = join(stage, 'channels');
       // Create the session lazily at t=0, after the container is launched.
       let live: ReturnType<typeof match> | undefined;
-      const session = () => live ??= (contestMatch = match(inputs, event, judge));
       let endRun!: (reason: string) => void;
       const terminal = new Promise<string>(resolve => { endRun = resolve; });
+      const session = () => live ??= (contestMatch = match(inputs, event, judge, undefined, undefined, {
+        onFault: () => endRun('judge_error'),
+      }));
       closeChannels = await serveContestChannels({
         dir: channels, profile: inputs.profile, native: inputs.native, key: opts.key, signal: stopped,
         maxTurns: preset.maxTurns, requestTimeoutMs: preset.requestTimeoutMs, maxRequestBytes: preset.maxRequestBytes,

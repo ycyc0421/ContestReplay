@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { dispatch, enqueue } from '../dist/queue.js';
 import {
   PushDispatcher,
   PushTargetError,
@@ -13,6 +14,7 @@ import {
   pushDeliverySchema,
   pushTargetResponseSchema,
   rotatePushTargetSchema,
+  runProgressPayloadSchema,
   sanitizeDeliveryError,
   sanitizePushPayload,
   signPushPayload,
@@ -770,4 +772,106 @@ test('PushDispatcher enforces public payload whitelist, redacts short/symbol sec
   await assert.rejects(dispatcher.listDeliveries(10), error => error instanceof PushTargetError && error.status === 500);
   await chmod(dispatcher.deliveriesFile, 0o600);
   assert.ok((await dispatcher.listDeliveries(10)).length >= 5);
+});
+
+test('dispatch emits schema-compliant throttled run.progress events when subscribed (F-13)', async t => {
+  useFileSecretBackend(t);
+  const dir = await mkdtemp(join(tmpdir(), 'cr-push-progress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, 'runs');
+  const targetsDir = join(dir, 'targets');
+
+  const receiver = await startMockReceiver(t, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+
+  const store = new PushTargets(targetsDir);
+  await store.create({
+    id: 'progress-hook',
+    label: 'Progress Hook',
+    url: `${receiver.baseUrl}/hook`,
+    events: ['run.progress', 'run.completed', 'batch.completed'],
+    auth_mode: 'none',
+    timeout_ms: 2000,
+    max_retries: 0,
+  });
+
+  const dispatcher = new PushDispatcher(store);
+  const { makePlan } = await import('../dist/plan.js');
+  const plan = await makePlan(
+    {
+      schema_version: 1,
+      agents: ['examples/demo/agent.json'],
+      contests: ['examples/demo/contest.json'],
+    },
+    process.cwd(),
+    async () => `sha256:${'a'.repeat(64)}`,
+  );
+  const batch = await enqueue(root, plan);
+
+  await dispatch(root, batch.id, new AbortController().signal, {
+    pushDispatcher: dispatcher,
+    pushProgressThrottleMs: 120,
+    preflight: async () => {},
+    execute: async (_plan, job, opts) => {
+      const runDir = join(opts.out, opts.runId);
+      await mkdir(runDir, { recursive: true });
+      await writeFile(
+        join(runDir, 'run.json'),
+        JSON.stringify({
+          schema_version: 1,
+          run_id: opts.runId,
+          created_at: new Date().toISOString(),
+          contest_id: job.contest_id,
+          contest_title: job.contest_title,
+          data_version: job.data_version,
+          problems: [
+            { id: '1', max_points: 3 },
+            { id: '2', max_points: 5 },
+          ],
+          rules: { time_limit_ms: 600_000, max_submissions: 10 },
+          agent_id: job.agent_id,
+          agent_revision: job.agent_revision,
+        }),
+      );
+      const eventsPath = join(runDir, 'events.jsonl');
+      const lines = [
+        JSON.stringify({ schema_version: 1, seq: 1, elapsed_ms: 0, type: 'run_started', started_at: new Date().toISOString() }),
+        JSON.stringify({ schema_version: 1, seq: 2, elapsed_ms: 40, type: 'submission_received', submission_id: 's1', problem_id: '1' }),
+        JSON.stringify({ schema_version: 1, seq: 3, elapsed_ms: 50, type: 'submission_judged', submission_id: 's1', problem_id: '1', verdict: 'wrong_answer', score: 0, max_points: 3 }),
+      ];
+      await writeFile(eventsPath, lines.join('\n') + '\n');
+      await new Promise(resolve => setTimeout(resolve, 260));
+
+      // Second meaningful transition after throttle window
+      lines.push(
+        JSON.stringify({ schema_version: 1, seq: 4, elapsed_ms: 240, type: 'submission_received', submission_id: 's2', problem_id: '1' }),
+        JSON.stringify({ schema_version: 1, seq: 5, elapsed_ms: 250, type: 'submission_judged', submission_id: 's2', problem_id: '1', verdict: 'accepted', score: 3, max_points: 3 }),
+      );
+      await writeFile(eventsPath, lines.join('\n') + '\n');
+      await new Promise(resolve => setTimeout(resolve, 260));
+
+      lines.push(
+        JSON.stringify({ schema_version: 1, seq: 6, elapsed_ms: 500, type: 'run_ended', status: 'completed', reason: 'finish', score: 3, max_score: 8 }),
+      );
+      await writeFile(eventsPath, lines.join('\n') + '\n');
+      return { runId: opts.runId, directory: runDir, status: 'completed', reason: 'finish', score: 3 };
+    },
+  });
+
+  const byEvent = event => receiver.requests.filter(r => r.headers['x-cr-event'] === event);
+  const progressReqs = byEvent('run.progress');
+  assert.ok(progressReqs.length >= 2, `expected at least 2 run.progress deliveries, got ${progressReqs.length}`);
+  for (const req of progressReqs) {
+    const parsed = runProgressPayloadSchema.parse(req.json);
+    assert.equal(parsed.status, 'running');
+    assert.equal(parsed.contest_id, 'cr-demo-final');
+    assert.ok(Array.isArray(parsed.problems) && parsed.problems.length === 2);
+  }
+  assert.equal(progressReqs[0].json.solved_count, 0);
+  assert.equal(progressReqs.at(-1).json.solved_count, 1);
+  assert.equal(progressReqs.at(-1).json.score, 3);
+  assert.equal(byEvent('run.completed').length, 1);
+  assert.equal(byEvent('batch.completed').length, 1);
 });

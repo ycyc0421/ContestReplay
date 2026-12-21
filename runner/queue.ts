@@ -48,6 +48,7 @@ export type QueueOptions = {
   ojPool?: OjAccountPool;
   pushDispatcher?: PushDispatcher;
   pushDrainTimeoutMs?: number;
+  pushProgressThrottleMs?: number;
   execute?: Execute;
   inputLoaders?: Partial<PlanInputLoaders>;
   preflight?: (plan: Plan) => Promise<unknown>;
@@ -321,6 +322,62 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
     const pushDrain = new AbortController();
     const pushSignal = AbortSignal.any([signal, pushDrain.signal]);
     const pendingPushes: Promise<unknown>[] = [];
+    const progressThrottleMs = Math.max(0, Math.floor(options.pushProgressThrottleMs ?? 5_000));
+    const fireRunProgressPush = (
+      planJob: PlanJob,
+      runId: string,
+      progress: Awaited<ReturnType<typeof readRunProgress>>,
+      onDone: () => void,
+    ) => {
+      const dispatcher = options.pushDispatcher;
+      if (!dispatcher || pushSignal.aborted) {
+        onDone();
+        return;
+      }
+      const validProblemIds = !progress.problem_breakdown_unavailable
+        ? progress.problems.map(p => p.id)
+        : undefined;
+      const task = dispatcher
+        .deliver(
+          'run.progress',
+          {
+            run_id: runId,
+            status: progress.status,
+            ...(progress.reason ? { reason: progress.reason } : {}),
+            agent_id: progress.agent_id || planJob.agent_id,
+            ...(progress.agent_name || planJob.agent_name
+              ? { agent_name: progress.agent_name ?? planJob.agent_name }
+              : {}),
+            contest_id: progress.contest_id || planJob.contest_id,
+            ...(progress.contest_title ? { contest_title: progress.contest_title } : {}),
+            data_version: progress.data_version ?? planJob.data_version,
+            ...(progress.scoring_mode ? { scoring_mode: progress.scoring_mode } : {}),
+            ...(progress.started_at ? { started_at: progress.started_at } : {}),
+            elapsed_ms: progress.elapsed_ms,
+            time_limit_ms: progress.time_limit_ms,
+            remaining_ms: progress.remaining_ms,
+            submissions_used: progress.submissions_used,
+            max_submissions: progress.max_submissions,
+            model_turns: progress.model_turns,
+            last_activity_ms: progress.last_activity_ms,
+            ...(progress.last_activity_type ? { last_activity_type: progress.last_activity_type } : {}),
+            score: progress.score,
+            max_score: progress.max_score,
+            solved_count: progress.solved_count,
+            problem_count: progress.problem_count,
+            ...(progress.problem_breakdown_unavailable ? { problem_breakdown_unavailable: true } : {}),
+            ...(validProblemIds ? { problems: progress.problems, recent_activity: progress.recent_activity } : {}),
+            telemetry: progress.telemetry,
+            timestamp: new Date().toISOString(),
+          },
+          { signal: pushSignal, ...(validProblemIds ? { validProblemIds } : {}) },
+        )
+        .catch(() => {
+          // Push delivery failures must never fail or block runs.
+        })
+        .finally(onDone);
+      pendingPushes.push(task);
+    };
     const fireRunPush = (
       planJob: PlanJob,
       status: Batch['jobs'][number]['status'],
@@ -397,12 +454,44 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
           const abort = new AbortController();
           const subscribed = AbortSignal.any([signal, workerAbort.signal, abort.signal]);
           const stopped = async () => await exists(runStop(root, runId)) || await exists(batchStop(root, batchId));
+          const watchProgress = options.pushDispatcher
+            ? await options.pushDispatcher.hasSubscribers('run.progress').catch(() => false)
+            : false;
+          let lastProgressKey = '';
+          let lastProgressSentAt = 0;
+          let progressPushInFlight = false;
           let done = false;
           let monitorError: unknown;
           const monitor = (async () => {
             try {
               while (!done && !subscribed.aborted) {
                 if (await stopped()) { abort.abort(); break; }
+                if (
+                  watchProgress &&
+                  !pushSignal.aborted &&
+                  !progressPushInFlight &&
+                  (lastProgressSentAt === 0 || Date.now() - lastProgressSentAt >= progressThrottleMs)
+                ) {
+                  const progress = await readRunProgress(root, runId, { maxActivity: 20 }).catch(() => undefined);
+                  if (
+                    progress &&
+                    progress.status === 'running' &&
+                    (progress.submissions_used > 0 ||
+                      progress.solved_count > 0 ||
+                      progress.last_activity_type === 'submission_received' ||
+                      progress.last_activity_type === 'submission_judged')
+                  ) {
+                    const progressKey = `${progress.submissions_used}:${progress.solved_count}:${progress.score}:${progress.problems.map(p => `${p.id}=${p.status}:${p.attempts}:${p.best_score}`).join(',')}`;
+                    if (progressKey !== lastProgressKey) {
+                      lastProgressKey = progressKey;
+                      lastProgressSentAt = Date.now();
+                      progressPushInFlight = true;
+                      fireRunProgressPush(planJob, runId, progress, () => {
+                        progressPushInFlight = false;
+                      });
+                    }
+                  }
+                }
                 await sleep(150);
               }
             } catch (error) { monitorError = error; abort.abort(); }

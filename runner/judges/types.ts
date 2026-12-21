@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
 import { parse } from 'parse5';
 import { z } from 'zod';
 import {
@@ -106,36 +105,205 @@ export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Res
 export type ExecFileLike = (
   file: string,
   args: string[],
-  options: { signal?: AbortSignal; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv },
+  options: { signal?: AbortSignal; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv; killGraceMs?: number },
 ) => Promise<{ stdout: string; stderr: string }>;
 
-const execFileAsync = promisify(execFile);
+function signalProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return;
+    }
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // Ignore ESRCH / already-exited errors.
+  }
+}
 
-export const defaultExecFile: ExecFileLike = async (file, args, options) => {
-  const { stdout, stderr } = await execFileAsync(file, args, options);
-  return { stdout: String(stdout), stderr: String(stderr) };
+export const defaultExecFile: ExecFileLike = (file, args, options) => {
+  if (options.signal?.aborted) {
+    const err = new Error('External process aborted');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+
+  return new Promise((resolve, reject) => {
+    const maxBuffer = options.maxBuffer ?? 1024 * 1024;
+    const killGraceMs = options.killGraceMs ?? 1_000;
+    const child = spawn(file, args, {
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: options.env,
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let terminationReason: 'timeout' | 'abort' | 'maxBuffer' | null = null;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      reject(err);
+    };
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    };
+
+    const terminate = (reason: 'timeout' | 'abort' | 'maxBuffer') => {
+      if (settled || terminationReason) return;
+      terminationReason = reason;
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      signalProcessGroup(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        signalProcessGroup(child, 'SIGKILL');
+      }, killGraceMs);
+      killTimer.unref?.();
+    };
+
+    const onAbort = () => {
+      terminate('abort');
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (options.timeout !== undefined && options.timeout > 0) {
+      timeoutTimer = setTimeout(() => {
+        terminate('timeout');
+      }, options.timeout);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (terminationReason) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) {
+        terminate('maxBuffer');
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (terminationReason) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) {
+        terminate('maxBuffer');
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.once('error', err => {
+      fail(err);
+    });
+
+    // When terminating due to timeout/abort/maxBuffer, settle ONLY after the child process exits
+    // (and SIGKILL any remaining process-group members) so submission locks are never released early.
+    child.once('exit', (code, signal) => {
+      if (!terminationReason) return;
+      // Ensure no lingering process-group children survive holding open stdio descriptors.
+      signalProcessGroup(child, 'SIGKILL');
+      if (terminationReason === 'abort') {
+        const abortErr = new Error('External process aborted');
+        abortErr.name = 'AbortError';
+        fail(abortErr);
+        return;
+      }
+      const err = Object.assign(
+        new Error(
+          terminationReason === 'timeout'
+            ? `External process timed out after ${options.timeout}ms`
+            : `External process exceeded maxBuffer (${maxBuffer} bytes)`,
+        ),
+        {
+          code: code ?? (terminationReason === 'maxBuffer' ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : null),
+          signal: signal ?? 'SIGKILL',
+          killed: true,
+        },
+      );
+      fail(err);
+    });
+
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      if (terminationReason) return;
+      if (code === 0 && !signal) {
+        succeed();
+        return;
+      }
+      const err = Object.assign(new Error(`External process exited with code ${code ?? 'null'}`), {
+        code,
+        signal,
+        killed: Boolean(signal),
+      });
+      fail(err);
+    });
+  });
 };
 
 export function normalizeVerdict(raw: string, score?: number, maxScore?: number): NormalizedVerdict {
-  const normalized = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const trimmed = raw.trim();
+  if (!trimmed) return 'pending';
+  const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+  const pendingBase = normalized.replace(/\.+$/, '');
 
   // 1. Pending / in-flight verdicts
   if (
-    !normalized ||
-    normalized === 'pending' ||
-    normalized === 'waiting' ||
-    normalized === 'queued' ||
-    normalized === 'in_queue' ||
-    normalized === 'submitted' ||
-    normalized === 'submitting' ||
-    normalized === 'testing' ||
-    normalized === 'judging' ||
-    normalized === 'running' ||
-    normalized === 'compiling' ||
-    normalized === 'fetched' ||
-    normalized === 'rejudging' ||
-    normalized.startsWith('running_on_test') ||
-    normalized.startsWith('judging_on_test')
+    pendingBase === 'pending' ||
+    pendingBase === 'waiting' ||
+    pendingBase === 'queued' ||
+    pendingBase === 'queueing' ||
+    pendingBase === 'queuing' ||
+    pendingBase === 'in_queue' ||
+    pendingBase === 'submitted' ||
+    pendingBase === 'submitting' ||
+    pendingBase === 'testing' ||
+    pendingBase === 'judging' ||
+    pendingBase === 'running' ||
+    pendingBase === 'compiling' ||
+    pendingBase === 'fetching' ||
+    pendingBase === 'fetched' ||
+    pendingBase === 'rejudging' ||
+    pendingBase === 'pending_rejudge' ||
+    pendingBase.startsWith('running_on_test') ||
+    pendingBase.startsWith('judging_on_test') ||
+    pendingBase.startsWith('judging_test')
   ) {
     return 'pending';
   }
@@ -198,11 +366,14 @@ export function normalizeVerdict(raw: string, score?: number, maxScore?: number)
     return 'compilation_error';
   }
 
-  if (normalized === 'pe' || normalized === 'presentation_error') {
+  if (normalized === 'pe' || /^presentation_error(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized)) {
     return 'presentation_error';
   }
 
-  if (normalized === 'ile' || normalized === 'idleness_limit_exceeded' || normalized === 'idleness_limit') {
+  if (
+    normalized === 'ile' ||
+    /^idleness_limit(?:_exceeded)?(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized)
+  ) {
     return 'idleness_limit_exceeded';
   }
 
@@ -211,30 +382,38 @@ export function normalizeVerdict(raw: string, score?: number, maxScore?: number)
 
   if (
     normalized === 'wa' ||
-    normalized === 'wrong_answer' ||
     normalized === 'incorrect' ||
     normalized === 'rejected' ||
     normalized === 'hacked' ||
-    normalized === 'challenged'
+    normalized === 'challenged' ||
+    /^wrong_answer(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized)
   ) {
     return isPartialScore ? 'partial' : 'wrong_answer';
   }
 
-  if (normalized === 'tle' || normalized === 'time_limit_exceeded' || normalized === 'time_limit') {
+  if (
+    normalized === 'tle' ||
+    /^time_limit(?:_exceeded)?(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized)
+  ) {
     return isPartialScore ? 'partial' : 'time_limit_exceeded';
   }
 
-  if (normalized === 'mle' || normalized === 'memory_limit_exceeded' || normalized === 'memory_limit') {
+  if (
+    normalized === 'mle' ||
+    /^memory_limit(?:_exceeded)?(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized)
+  ) {
     return isPartialScore ? 'partial' : 'memory_limit_exceeded';
   }
 
   if (
     normalized === 're' ||
     normalized === 'rte' ||
-    normalized === 'runtime_error' ||
     normalized === 'dangerous_syscalls' ||
-    normalized === 'output_limit_exceeded' ||
-    normalized === 'ole'
+    normalized === 'ole' ||
+    /^output_limit(?:_exceeded)?(?:_on_(?:pre)?test_#?\d+)?$/.test(normalized) ||
+    /^runtime_error(?:_?\((?:sig[a-z0-9]+|nzec|segv|fpe|abrt|bus|ill|kill|trap|sys|exit_?(?:code_?)?\d+)\))?(?:_on_(?:pre)?test_#?\d+)?$/.test(
+      normalized,
+    )
   ) {
     return isPartialScore ? 'partial' : 'runtime_error';
   }

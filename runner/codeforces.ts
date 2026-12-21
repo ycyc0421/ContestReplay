@@ -1,15 +1,12 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
-import { promisify } from 'node:util';
 import { z } from 'zod';
 import { normalizeRemoteJudgeAuth, resolveEffectiveProblemMap, type Inputs } from './config.js';
 import { submitCodeforcesWeb } from './cf-web.js';
-import { access } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { defaultExecFile } from './judges/types.js';
 
-const exec = promisify(execFile);
 const statuses = z.object({ status: z.literal('OK'), result: z.array(z.object({ id: z.number().int().positive(), contestId: z.number().int().optional(),
   problem: z.object({ index: z.string(), contestId: z.number().int().optional() }), author: z.object({ members: z.array(z.object({ handle: z.string() })), participantType: z.string().optional() }),
   programmingLanguage: z.string().optional(), creationTimeSeconds: z.number().int().optional(), verdict: z.string().optional() })) });
@@ -105,7 +102,7 @@ export function codeforces(backend: Backend, problems?: ReadonlyArray<{ id: stri
         await writeFile(file, source, { mode: 0o600 });
         // No shell, no discovery of "latest submission", and never retry a write
         // whose outcome is unknown. Operator installs the authorized transport.
-        const { stdout } = await exec(executable, [String(backend.contest_id), target,
+        const { stdout } = await defaultExecFile(executable, [String(backend.contest_id), target,
           String(backend.languages[language]), file, handle], { signal, timeout: 30_000, maxBuffer: 4096 });
         return z.strictObject({ submission_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).parse(JSON.parse(stdout)).submission_id;
       } finally { await rm(dir, { recursive: true, force: true }); }
