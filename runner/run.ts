@@ -20,7 +20,22 @@ import {
   selectMatchingOjAccounts,
   type Inputs,
 } from './config.js';
-import { launch, renderPdf, resources, SandboxCleanupError } from './docker.js';
+import { renderPdf, resources, SandboxCleanupError } from './docker.js';
+import { DockerExecutor } from './executor/docker-executor.js';
+import {
+  buildDockerTelemetryProjection,
+  mergeHostMeasurementsIntoTelemetry,
+  type HostTelemetryMeasurements,
+  type TelemetryProjectionV1,
+} from './executor/telemetry.js';
+import type {
+  EnvironmentFingerprintV1,
+  ExecutionHandle,
+  ExecutorCollectResult,
+  ExecutorV1,
+  LifecycleState,
+  StartedExecution,
+} from './executor/types.js';
 import { match, type AnyProgramJudge } from './match.js';
 import { createProgramJudge, OjAccountPool, OjAccounts, type OjAccountLease, type ProgramJudge as UnifiedProgramJudge } from './judges/index.js';
 import { codexConfig, serveContestChannels, type ContestChannelsHandle, type SessionArchiveResult } from './codex.js';
@@ -155,10 +170,13 @@ export async function archiveSessionDir(
 export async function runBench(inputs: Inputs, opts: {
   out: string; image: string; infer?: Infer; key?: string; programJudge?: AnyProgramJudge; signal: AbortSignal;
   runId?: string;
+  executor?: ExecutorV1;
   ojAccounts?: OjAccounts;
   ojPool?: OjAccountPool;
   onStart?: (id: string, directory: string) => void;
+  onLifecycleState?: (state: LifecycleState, handle?: ExecutionHandle) => void;
 }) {
+  const executor: ExecutorV1 = opts.executor ?? new DockerExecutor();
   const runId = opts.runId ?? randomUUID();
   const directory = resolve(opts.out, runId);
   const presetName = resolveProtocolPreset(inputs.contest.rules);
@@ -166,6 +184,12 @@ export async function runBench(inputs: Inputs, opts: {
   const effectiveProtocolDigest = protocolDigestForPreset(presetName);
   const scoringMode = resolveScoringMode(inputs.contest.rules);
   const sandboxResources = inputs.profile.harness === 'codex' ? preset.sandbox : resources;
+  const runWallStartPerf = performance.now();
+  let lifecycleState: LifecycleState = 'queued';
+  const transitionLifecycle = (nextState: LifecycleState, activeHandle?: ExecutionHandle) => {
+    lifecycleState = nextState;
+    opts.onLifecycleState?.(nextState, activeHandle);
+  };
 
   await mkdir(resolve(opts.out), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
@@ -244,7 +268,41 @@ export async function runBench(inputs: Inputs, opts: {
   };
   let elapsed = () => 0;
   let seq = 0;
+  let hostModelTurns = 0;
+  const hostResponseDurations = new Map<number, number>();
+  const hostTimingDurations = new Map<number, number>();
+  const hostTurnTokens = new Map<number, { inp?: number; out?: number }>();
+  const hostToolLatenciesMs: number[] = [];
+  let hostToolCallCount = 0;
+  const recordEventUsage = (turnKey: number, usage: unknown) => {
+    if (!usage || typeof usage !== 'object') return;
+    const u = usage as Record<string, unknown>;
+    const inp = typeof u.input_tokens === 'number' ? u.input_tokens : typeof u.prompt_tokens === 'number' ? u.prompt_tokens : undefined;
+    const out = typeof u.output_tokens === 'number' ? u.output_tokens : typeof u.completion_tokens === 'number' ? u.completion_tokens : undefined;
+    const prev = hostTurnTokens.get(turnKey) ?? {};
+    let updated = false;
+    if (inp !== undefined && Number.isFinite(inp) && inp >= 0) { prev.inp = Math.round(inp); updated = true; }
+    if (out !== undefined && Number.isFinite(out) && out >= 0) { prev.out = Math.round(out); updated = true; }
+    if (updated) hostTurnTokens.set(turnKey, prev);
+  };
   const event: EventSink = entry => {
+    if (entry.type === 'model_request') hostModelTurns++;
+    if (entry.type === 'model_response') {
+      const turnKey = typeof entry.turn === 'number' ? entry.turn : hostModelTurns || hostResponseDurations.size + 1;
+      if (typeof entry.duration_ms === 'number' && Number.isFinite(entry.duration_ms) && entry.duration_ms >= 0) {
+        hostResponseDurations.set(turnKey, entry.duration_ms);
+      }
+      if (entry.usage) recordEventUsage(turnKey, entry.usage);
+    }
+    if (entry.type === 'model_timing' && typeof entry.duration_ms === 'number' && Number.isFinite(entry.duration_ms) && entry.duration_ms >= 0) {
+      const turnKey = typeof entry.turn === 'number' ? entry.turn : hostTimingDurations.size + 1;
+      hostTimingDurations.set(turnKey, entry.duration_ms);
+    }
+    if (entry.type === 'model_usage') {
+      const turnKey = typeof entry.turn === 'number' ? entry.turn : hostModelTurns || hostTurnTokens.size + 1;
+      recordEventUsage(turnKey, entry.usage);
+    }
+    if (entry.type === 'tool_call') hostToolCallCount++;
     log.write(credentialJson({ schema_version: 1, seq: ++seq, elapsed_ms: elapsed(), ...entry }, opts.key) + '\n');
   };
   const cleanup = new AbortController();
@@ -256,7 +314,14 @@ export async function runBench(inputs: Inputs, opts: {
   let stage: string | undefined;
   let sessionResult: SessionArchiveResult = { status: 'not_connected', files: [] };
   const isCodex = inputs.profile.harness === 'codex';
-  let sandbox: Awaited<ReturnType<typeof launch>> | undefined;
+  let handle: ExecutionHandle | undefined;
+  let startedExec: StartedExecution | undefined;
+  let environmentFingerprint: EnvironmentFingerprintV1 | undefined;
+  let prepareAttempted = false;
+  let prepareMs: number | null = null;
+  let executionStartPerf: number | null = null;
+  let executionEndPerf: number | null = null;
+  let settleMs: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let client: Client | undefined;
   let mcp: ReturnType<typeof createMcp> | undefined;
@@ -322,13 +387,14 @@ export async function runBench(inputs: Inputs, opts: {
       await writeFile(join(input, 'problems.pdf'), inputs.pdf, { mode: 0o444 });
       const pages = join(input, 'pages');
       await mkdir(pages, { mode: 0o755 });
+      // renderPdf() strictly remains host-side preprocessing outside ExecutorV1.
       await renderPdf(runId, opts.image, pdfPath, pages, opts.signal, { maxPages: preset.pdfMaxPages, maxBytes: preset.pdfMaxBytes });
       const attachments = join(input, 'attachments');
       await mkdir(attachments, { mode: 0o755 });
       for (const file of inputs.attachments) await writeFile(join(attachments, file.name), file.bytes, { mode: 0o444 });
       await codexConfig(input, inputs.profile, inputs.native);
       const channels = join(stage, 'channels');
-      // Create the session lazily at t=0, after the container is launched.
+      // Create the session lazily at t=0, after the sandbox is started.
       let live: ReturnType<typeof match> | undefined;
       let endRun!: (reason: string) => void;
       const terminal = new Promise<string>(resolve => { endRun = resolve; });
@@ -348,9 +414,29 @@ export async function runBench(inputs: Inputs, opts: {
           endRun('finish');
         }, fault: endRun,
       });
-      sandbox = await launch(runId, opts.image, pdfPath, opts.signal, stderr, {
-        input, channels, env: inputs.env, resources: preset.sandbox, onStdout: stdout,
-      });
+      transitionLifecycle('preparing');
+      prepareAttempted = true;
+      const prepared = await executor.prepare({
+        run_id: runId,
+        harness: 'codex',
+        harness_version: inputs.agent.harness.version,
+        image_or_rootfs: opts.image,
+        pdf_path: pdfPath,
+        protocol_fingerprint: effectiveProtocolDigest,
+        resource_limits: preset.sandbox,
+        codex: { input_dir: input, channels_dir: channels, env: inputs.env },
+      }, opts.signal);
+      handle = prepared.handle;
+      environmentFingerprint = prepared.fingerprint;
+      prepareMs = prepared.prepare_ms;
+      runMeta.environment_fingerprint = prepared.fingerprint;
+      startedExec = await executor.start(handle, {
+        deadline_ms: limits.time_limit_ms,
+        on_stdout: stdout,
+        on_stderr: stderr,
+      }, opts.signal);
+      executionStartPerf = performance.now();
+      transitionLifecycle('running', handle);
       elapsed = session().elapsed;
       started = true;
       timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
@@ -358,24 +444,47 @@ export async function runBench(inputs: Inputs, opts: {
       const form = judge ? `Submit programming solutions with problem_id, language (one of ${Object.keys(inputs.contest.judge.kind !== 'local' ? inputs.contest.judge.languages : {}).join(', ')}), and source.` :
         'Submit final answers with problem_id and answer.';
       const task = `You are competing in a timed contest. The attached images are all pages of the complete problem PDF, in order. The original is /inputs/problems.pdf. Optional contest materials are read-only in /inputs/attachments. Use the contest MCP tools: submit, status, finish. ${form} Only submissions are scored. No external resources. Work independently; call finish when done.`;
-      sandbox.input.end(task);
-      const end = await wait(Promise.race([terminal, sandbox.exited.then(code => code === 0 ? 'agent_ended' : 'sandbox_exited')]));
+      startedExec.input?.end(task);
+      const end = await wait(Promise.race([terminal, startedExec.exited.then(code => code === 0 ? 'agent_ended' : 'sandbox_exited')]));
+      executionEndPerf = performance.now();
       // Immediately lock out further submissions and model inference before waiting for session flush.
       contestMatch?.close();
       closeChannels.stopInference();
+      transitionLifecycle('settling', handle);
       reason = end;
       status = ['finish', 'agent_ended', 'turn_limit'].includes(end) ? 'completed' : 'void';
       if (end === 'finish' || end === 'turn_limit') {
-        await waitForGraceExit(sandbox.exited, opts.signal, 1_500);
+        await waitForGraceExit(startedExec.exited, opts.signal, 1_500);
       }
     } else {
     if (!opts.infer) throw new RunFailure('missing_model_adapter');
     if (inputs.contest.judge.kind !== 'local' || inputs.attachments.length) throw new RunFailure('unsupported_contest');
-    sandbox = await launch(runId, opts.image, pdfPath, opts.signal, stderr);
-    const workerReady = await Promise.race([wait(sandbox.frames.next()), interrupt(AbortSignal.timeout(20_000))]);
+    transitionLifecycle('preparing');
+    prepareAttempted = true;
+    const prepared = await executor.prepare({
+      run_id: runId,
+      harness: 'builtin-responses',
+      harness_version: inputs.agent.harness.version,
+      image_or_rootfs: opts.image,
+      pdf_path: pdfPath,
+      protocol_fingerprint: effectiveProtocolDigest,
+      resource_limits: resources,
+    }, opts.signal);
+    handle = prepared.handle;
+    environmentFingerprint = prepared.fingerprint;
+    prepareMs = prepared.prepare_ms;
+    runMeta.environment_fingerprint = prepared.fingerprint;
+    startedExec = await executor.start(handle, {
+      deadline_ms: limits.time_limit_ms,
+      on_stderr: stderr,
+    }, opts.signal);
+    if (!startedExec.frames || !startedExec.input) throw new RunFailure('sandbox_start_failed');
+    const workerReady = await Promise.race([wait(startedExec.frames.next()), interrupt(AbortSignal.timeout(20_000))]);
     if (workerReady.done || !ready.safeParse(workerReady.value).success) throw new RunFailure('sandbox_start_failed');
     contest = createContest(inputs.judge, event, { timeLimitMs: limits.time_limit_ms, maxSubmissions: limits.max_submissions });
     elapsed = contest.elapsed;
+    executionStartPerf = performance.now();
+    transitionLifecycle('running', handle);
     started = true;
     timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
     event({ type: 'run_started', started_at: new Date().toISOString() });
@@ -391,7 +500,7 @@ export async function runBench(inputs: Inputs, opts: {
     ] }];
     reason = 'turn_limit';
     for (let turn = 1; turn <= preset.maxTurns; turn++) {
-      const frame = await wait(sandbox.frames.next());
+      const frame = await wait(startedExec.frames.next());
       if (frame.done || !next.safeParse(frame.value).success) throw new RunFailure('sandbox_protocol_error');
       if (elapsed() >= limits.time_limit_ms) { deadline.abort(); stopped.throwIfAborted(); }
       // The built-in adapter's Docker stdout is IPC. Expose its visible model
@@ -417,7 +526,7 @@ export async function runBench(inputs: Inputs, opts: {
       if (result.model && result.model !== inputs.profile.model) throw new RunFailure('unexpected_model');
       if (result.status === 'incomplete' && result.incompleteReason === 'max_output_tokens') {
         reason = 'output_limit';
-        await wait(send(sandbox.input, { done: true }));
+        await wait(send(startedExec.input, { done: true }));
         break;
       }
       if (result.status && result.status !== 'completed') throw new RunFailure('model_response_failed');
@@ -429,7 +538,7 @@ export async function runBench(inputs: Inputs, opts: {
       const calls = result.output.filter(item => item.type === 'function_call');
       if (!calls.length) {
         reason = 'agent_ended';
-        await wait(send(sandbox.input, { done: true }));
+        await wait(send(startedExec.input, { done: true }));
         break;
       }
       if (calls.length > 128) throw new RunFailure('model_tool_limit');
@@ -437,9 +546,9 @@ export async function runBench(inputs: Inputs, opts: {
         if (item.type !== 'message' && item.type !== 'function_call') throw new RunFailure('unexpected_model_output');
         history.push(item);
       }
-      await wait(send(sandbox.input, { calls: calls.length }));
+      await wait(send(startedExec.input, { calls: calls.length }));
       for (const [index, call] of calls.entries()) {
-        const request = await wait(sandbox.frames.next());
+        const request = await wait(startedExec.frames.next());
         const parsed = tool.safeParse(request.value);
         if (request.done || !parsed.success || parsed.data.index !== index) throw new RunFailure('sandbox_protocol_error');
         if (elapsed() >= limits.time_limit_ms) { deadline.abort(); stopped.throwIfAborted(); }
@@ -450,7 +559,9 @@ export async function runBench(inputs: Inputs, opts: {
           call.name === 'status' ? statusArgs.safeParse(args && typeof args === 'object' && 'submission_id' in args && args.submission_id === null ? {} : args) : undefined;
         let output: unknown = { verdict: 'invalid_submission' };
         if (checked?.success) {
+          const toolStart = performance.now();
           const reply = await wait(client.callTool({ name: call.name, arguments: checked.data }));
+          hostToolLatenciesMs.push(Math.max(0, Math.round(performance.now() - toolStart)));
           if (reply.isError || !reply.structuredContent) throw new RunFailure('mcp_tool_failed');
           output = reply.structuredContent;
         } else {
@@ -458,27 +569,38 @@ export async function runBench(inputs: Inputs, opts: {
         }
         history.push({ type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(output) });
         const done = contest.finished() || (turn === preset.maxTurns && index === calls.length - 1);
-        await wait(send(sandbox.input, { done }));
+        await wait(send(startedExec.input, { done }));
         if (done) break;
       }
       if (contest.finished()) { reason = 'finish'; break; }
     }
-    const exitCode = await Promise.race([wait(sandbox.exited), interrupt(AbortSignal.timeout(5_000))]);
+    const exitCode = await Promise.race([wait(startedExec.exited), interrupt(AbortSignal.timeout(5_000))]);
+    executionEndPerf = performance.now();
     if (exitCode !== 0) throw new RunFailure('sandbox_exited');
+    transitionLifecycle('settling', handle);
     status = 'completed';
     }
   } catch (error) {
-    if (error instanceof SandboxCleanupError) reason = 'sandbox_cleanup_failed';
-    else if (opts.signal.aborted) reason = 'interrupted';
+    if (error instanceof SandboxCleanupError) {
+      reason = 'sandbox_cleanup_failed';
+      transitionLifecycle('cleanup_pending', handle);
+    }
+    else if (opts.signal.aborted) {
+      reason = 'interrupted';
+      if (handle) {
+        void executor.cancel(handle, 'user_cancel', 2_000).catch(() => {});
+      }
+    }
     else if (deadline.signal.aborted && started) {
       status = 'completed';
       reason = 'time_limit';
       contestMatch?.close();
       closeChannels?.stopInference();
-      if (inputs.profile.harness === 'codex' && sandbox) {
+      if (handle) transitionLifecycle('settling', handle);
+      if (inputs.profile.harness === 'codex' && handle && startedExec) {
         // Gently signal bridge.js (SIGTERM) and wait up to 1.5s for session flush before force removal.
-        void sandbox.stop(2);
-        await waitForGraceExit(sandbox.exited, opts.signal, 1_500);
+        void executor.cancel(handle, 'time_limit', 2_000).catch(() => {});
+        await waitForGraceExit(startedExec.exited, opts.signal, 1_500);
       }
     }
     else reason = error instanceof RunFailure ? error.message : !started ? 'sandbox_start_failed' : 'runner_error';
@@ -487,9 +609,39 @@ export async function runBench(inputs: Inputs, opts: {
     closeChannels?.stopInference();
     cleanup.abort();
     if (timer) clearTimeout(timer);
+    if (executionEndPerf === null && executionStartPerf !== null) {
+      executionEndPerf = performance.now();
+    }
+    let collected: ExecutorCollectResult | undefined;
+    if (handle) {
+      try {
+        collected = await executor.collect(handle, AbortSignal.timeout(5_000));
+      } catch {
+        // Best-effort telemetry collection must never block cleanup.
+      }
+    }
     let sandboxCleanupFailed = reason === 'sandbox_cleanup_failed';
-    try { await sandbox?.close(); }
-    catch { status = 'void'; reason = 'sandbox_cleanup_failed'; sandboxCleanupFailed = true; }
+    if (prepareAttempted && !sandboxCleanupFailed) {
+      const destroyHandle: ExecutionHandle = handle ?? {
+        backend: (await executor.describe().catch(() => undefined))?.backend ?? 'docker',
+        run_id: runId,
+        sandbox_instance_id: runId,
+        session_domain_id: runId,
+        topology: 'container_1to1',
+        prepared_at: new Date().toISOString(),
+      };
+      try {
+        const destroyed = await executor.destroy(destroyHandle, { force: true });
+        if (!destroyed?.confirmed) {
+          throw new SandboxCleanupError(new Error('Executor did not confirm sandbox destruction'));
+        }
+      } catch {
+        status = 'void';
+        reason = 'sandbox_cleanup_failed';
+        sandboxCleanupFailed = true;
+        transitionLifecycle('cleanup_pending', destroyHandle);
+      }
+    }
     try { await closeChannels?.(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
     try { await client?.close(); await mcp?.close(); }
@@ -501,6 +653,7 @@ export async function runBench(inputs: Inputs, opts: {
     try { if (stage) await rm(stage, { recursive: true, force: true }); }
     catch { status = 'void'; if (reason !== 'sandbox_cleanup_failed') reason = 'staging_cleanup_failed'; }
     if (contestMatch) {
+      const settleStartPerf = performance.now();
       if (status === 'completed') {
         if (!contestMatch.failed() && contestMatch.hasPending()) event({ type: 'settling' });
         const explicitSettlementMs =
@@ -513,17 +666,61 @@ export async function runBench(inputs: Inputs, opts: {
         try { await contestMatch.settle(AbortSignal.any([opts.signal, AbortSignal.timeout(settlementMs)])); }
         catch { status = 'void'; reason = opts.signal.aborted ? 'interrupted' : contestMatch.failed() ? 'judge_error' : 'judge_unsettled'; }
       }
+      settleMs = Math.max(0, Math.round(performance.now() - settleStartPerf));
       await contestMatch.dispose();
     }
     try { await ownedJudge?.dispose?.(); } catch { /* ignore dispose errors */ }
     ojLease?.release();
     for (const writer of writers) { writer.flush(); writer.stream.end(); }
     await Promise.allSettled(writers.map(writer => writer.closed));
+
+    let hostModelWaitMs = 0;
+    const seenTimingTurns = new Set<number>();
+    for (const [turnKey, ms] of hostTimingDurations) { hostModelWaitMs += ms; seenTimingTurns.add(turnKey); }
+    for (const [turnKey, ms] of hostResponseDurations) { if (!seenTimingTurns.has(turnKey)) hostModelWaitMs += ms; }
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let hasInputTokens = false;
+    let hasOutputTokens = false;
+    for (const t of hostTurnTokens.values()) {
+      if (t.inp !== undefined) { totalInputTokens += t.inp; hasInputTokens = true; }
+      if (t.out !== undefined) { totalOutputTokens += t.out; hasOutputTokens = true; }
+    }
+    const hostMeasurements: HostTelemetryMeasurements = {
+      wall_ms: Math.max(0, Math.round(performance.now() - runWallStartPerf)),
+      prepare_ms: prepareMs,
+      execution_ms: executionStartPerf !== null && executionEndPerf !== null
+        ? Math.max(0, Math.round(executionEndPerf - executionStartPerf))
+        : null,
+      settle_ms: settleMs ?? 0,
+      model_turns: hostModelTurns,
+      model_wait_ms: Math.round(hostModelWaitMs),
+      total_input_tokens: hasInputTokens ? totalInputTokens : null,
+      total_output_tokens: hasOutputTokens ? totalOutputTokens : null,
+      tool_call_count: hostToolCallCount,
+      tool_latencies_ms: hostToolLatenciesMs,
+    };
+    let executionTelemetry: TelemetryProjectionV1 | undefined;
+    if (collected?.telemetry) {
+      executionTelemetry = mergeHostMeasurementsIntoTelemetry(collected.telemetry, hostMeasurements);
+    } else if (handle) {
+      executionTelemetry = buildDockerTelemetryProjection({
+        run_id: handle.run_id,
+        sandbox_instance_id: handle.sandbox_instance_id,
+        session_id: handle.session_domain_id,
+        domain_id: handle.session_domain_id,
+        backend: handle.backend,
+        host: hostMeasurements,
+      });
+    }
+
     const finishedAt = new Date().toISOString();
     const tmpRunJson = `${runJsonPath}.${randomUUID()}.tmp`;
     try {
       await writeFile(tmpRunJson, credentialJson({
         ...runMeta,
+        ...(environmentFingerprint ? { environment_fingerprint: environmentFingerprint } : {}),
+        ...(executionTelemetry ? { execution_telemetry: executionTelemetry } : {}),
         finished_at: finishedAt,
         ...(isCodex ? {
           session_archive_status: sessionResult.status,
@@ -533,6 +730,9 @@ export async function runBench(inputs: Inputs, opts: {
       await rename(tmpRunJson, runJsonPath);
     } catch {
       await rm(tmpRunJson, { force: true }).catch(() => {});
+    }
+    if (!sandboxCleanupFailed && (lifecycleState as LifecycleState) !== 'cleanup_pending') {
+      transitionLifecycle('terminal', handle);
     }
     event({
       type: 'run_ended', status, reason,

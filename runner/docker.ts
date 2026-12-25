@@ -25,6 +25,46 @@ export class SandboxCleanupError extends Error {
 }
 
 export const resources = Object.freeze({ memory: '256m', cpus: '1', pids: 64, workspace: '32m' });
+
+export async function dockerServerVersion(signal?: AbortSignal): Promise<string> {
+  try {
+    const { stdout } = await docker('docker', ['version', '--format', '{{.Server.Version}}'], {
+      timeout: 5_000,
+      ...(signal ? { signal } : {}),
+    });
+    const version = stdout.trim();
+    return version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export type DockerContainerState =
+  | { kind: 'found'; running: boolean; exitCode: number | null; oomKilled: boolean | null }
+  | { kind: 'not_found' }
+  | { kind: 'error'; error: unknown };
+
+export async function inspectContainerState(ref: string, signal?: AbortSignal): Promise<DockerContainerState> {
+  try {
+    const { stdout } = await docker(
+      'docker',
+      ['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}', ref],
+      { timeout: 5_000, ...(signal ? { signal } : {}) },
+    );
+    const parts = stdout.trim().split(/\s+/);
+    const running = parts[0] === 'true';
+    const parsedExit = parts[1] !== undefined && /^-?\d+$/.test(parts[1]) ? Number(parts[1]) : null;
+    const oomKilled = parts[2] === 'true' ? true : parts[2] === 'false' ? false : null;
+    return { kind: 'found', running, exitCode: parsedExit, oomKilled };
+  } catch (error) {
+    const stderr = String((error as { stderr?: string }).stderr ?? '');
+    if (stderr.includes('No such object') || stderr.includes('No such container')) {
+      return { kind: 'not_found' };
+    }
+    return { kind: 'error', error };
+  }
+}
+
 export async function stopContainer(id: string, timeoutSec = 2) {
   const name = `cr-${id}`;
   try { await docker('docker', ['stop', '-t', String(timeoutSec), name], { timeout: (timeoutSec + 5) * 1000 }); }
@@ -45,9 +85,24 @@ export async function removeContainer(id: string) {
   throw new Error(`Could not confirm removal of ${name}`);
 }
 
-export async function launch(id: string, imageId: string, pdfPath: string, signal: AbortSignal, onStderr?: (chunk: Buffer) => void,
-  codex?: { input: string; channels: string; env?: HarnessEnv; resources?: SandboxResources; onStdout: (chunk: Buffer) => void }) {
-  if ([pdfPath, codex?.input, codex?.channels].some(path => path?.includes(','))) throw new Error('Docker PDF staging path cannot contain a comma');
+export type DockerCodexLaunchOptions = {
+  input: string;
+  channels: string;
+  env?: HarnessEnv;
+  resources?: SandboxResources;
+  onStdout: (chunk: Buffer) => void;
+};
+
+export async function createContainer(
+  id: string,
+  imageId: string,
+  pdfPath: string,
+  signal: AbortSignal,
+  codex?: Omit<DockerCodexLaunchOptions, 'onStdout'>,
+): Promise<string> {
+  if ([pdfPath, codex?.input, codex?.channels].some(path => path?.includes(','))) {
+    throw new Error('Docker PDF staging path cannot contain a comma');
+  }
   const name = `cr-${id}`;
   const limits = codex ? (codex.resources ?? protocolPresets.short.sandbox) : resources;
   const args = [
@@ -55,7 +110,7 @@ export async function launch(id: string, imageId: string, pdfPath: string, signa
     '--network=none', '--read-only', '--user', '1000:1000', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', '--pids-limit', String(limits.pids),
     '--memory', limits.memory, '--cpus', limits.cpus, '--log-driver=none',
-    '--tmpfs', codex ? `/workspace:rw,nosuid,nodev,exec,size=${limits.workspace},uid=1000,gid=1000,mode=0700` : `/workspace:rw,nosuid,nodev,noexec,size=${resources.workspace},uid=1000,gid=1000,mode=0700`,
+    '--tmpfs', codex ? `/workspace:rw,nosuid,nodev,exec,size=${limits.workspace},uid=1000,gid=1000,mode=0700` : `/workspace:rw,nosuid,nodev,noexec,size=${limits.workspace},uid=1000,gid=1000,mode=0700`,
     '--tmpfs', `/tmp:rw,nosuid,nodev,noexec,size=${codex ? 128 : 8}m`, '--workdir', '/workspace', '--env', 'HOME=/workspace',
     ...(codex ? ['--env', 'CODEX_HOME=/workspace/.codex',
       ...Object.entries(harness('codex').env.parse(codex.env ?? {})).flatMap(([key, value]) => value ? ['--env', `${key}=${value}`] : []),
@@ -64,38 +119,72 @@ export async function launch(id: string, imageId: string, pdfPath: string, signa
       : ['--mount', `type=bind,source=${pdfPath},target=/inputs/problems.pdf,readonly`]),
     '--entrypoint', 'node', imageId, codex ? '/app/bridge.js' : '/app/worker.js',
   ];
-  let containerId: string;
   try {
     // Wait for create to finish rather than racing removal against docker run.
     const { stdout } = await docker('docker', args, { timeout: 15_000 });
-    containerId = stdout.trim();
+    const containerId = stdout.trim();
     if (!/^[a-f0-9]{64}$/.test(containerId)) throw new Error('Invalid created container ID');
     signal.throwIfAborted();
+    return containerId;
   } catch (error) {
     try { await removeContainer(id); }
     catch (cause) { throw new SandboxCleanupError(cause); }
     throw error;
   }
+}
+
+export function attachContainer(
+  id: string,
+  containerId: string,
+  opts: {
+    onStderr?: (chunk: Buffer) => void;
+    onStdout?: (chunk: Buffer) => void;
+    isCodex?: boolean;
+  } = {},
+) {
   // Attach by immutable ID; a concurrent remove cannot make start create or
   // attach to a replacement container.
   const child = spawn('docker', ['start', '-a', '-i', containerId], { stdio: ['pipe', 'pipe', 'pipe'] });
-  child.stderr.on('data', (chunk: Buffer) => onStderr?.(chunk)); // Separate from control and scoring.
-  if (codex) child.stdout.on('data', (chunk: Buffer) => codex.onStdout(chunk));
+  child.stderr.on('data', (chunk: Buffer) => opts.onStderr?.(chunk)); // Separate from control and scoring.
+  if (opts.isCodex) child.stdout.on('data', (chunk: Buffer) => opts.onStdout?.(chunk));
   child.stdin.on('error', () => {}); // send() reports write failures.
-  const exited = new Promise<number|null>(resolve => {
+  const exited = new Promise<number | null>(resolve => {
     child.once('error', () => resolve(null));
     child.once('close', code => resolve(code));
   });
   const stop = async (timeoutSec = 2) => { await stopContainer(id, timeoutSec); };
+  const cleanupStreams = () => {
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.kill();
+  };
   const close = async () => {
     try { await removeContainer(id); }
-    finally {
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.kill();
-    }
+    finally { cleanupStreams(); }
   };
-  return { input: child.stdin, frames: frames(child.stdout), exited, stop, close };
+  return { input: child.stdin, frames: frames(child.stdout), exited, stop, close, cleanupStreams };
+}
+
+export async function launch(
+  id: string,
+  imageId: string,
+  pdfPath: string,
+  signal: AbortSignal,
+  onStderr?: (chunk: Buffer) => void,
+  codex?: DockerCodexLaunchOptions,
+) {
+  const containerId = await createContainer(
+    id,
+    imageId,
+    pdfPath,
+    signal,
+    codex ? { input: codex.input, channels: codex.channels, env: codex.env, resources: codex.resources } : undefined,
+  );
+  return attachContainer(id, containerId, {
+    onStderr,
+    onStdout: codex?.onStdout,
+    isCodex: Boolean(codex),
+  });
 }
 
 // Render untrusted PDFs inside a networkless image rather than in the host process.

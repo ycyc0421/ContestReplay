@@ -229,6 +229,23 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     );
     expect(unknown.status).toBe('mismatch');
     expect(unknown.reasons[0]?.code).toBe('unknown_contest');
+
+    const crossBackend = verifyRunConsistency(
+      makeRun({
+        run_id: '30000000-0000-4000-8000-000000000004',
+        source: 'imported',
+        agent_id: 'vexelos-run',
+        environment: {
+          backend: 'vexelos-vm',
+          abi_profile: 'vexelos-x86_64-musl-abi-v1',
+          topology: 'vm_1to1',
+          kernel_sha: `sha256:${DIGEST_1}`,
+        },
+      }),
+      baselines,
+    );
+    expect(crossBackend.status).toBe('mismatch');
+    expect(crossBackend.reasons.map(r => r.code)).toEqual(['environment_mismatch']);
   });
 
   it('implements Policy C grouped view with lossless expandable variants and Policy A flat view', () => {

@@ -5,7 +5,9 @@ import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'n
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Connections } from './connections.js';
-import { removeContainer } from './docker.js';
+import { SandboxCleanupError } from './docker.js';
+import { DockerExecutor } from './executor/docker-executor.js';
+import type { ExecutorV1 } from './executor/types.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { checkRuntime, chunkGroupIdSchema, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
 import { readRunProgress } from './progress.js';
@@ -44,6 +46,7 @@ export type Execute = typeof executeJob;
 export type QueueOptions = {
   store?: Connections;
   concurrency?: number;
+  executor?: ExecutorV1;
   ojAccounts?: OjAccounts;
   ojPool?: OjAccountPool;
   pushDispatcher?: PushDispatcher;
@@ -358,20 +361,48 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
   let persistQueue = Promise.resolve();
   try {
     // A running job left by a previous lock owner was interrupted, not queued.
-    // Stop its sandbox before allowing any new job to launch in this workspace.
-    for (const stale of await listBatches(root)) {
-      let changed = false;
+    // Reconcile and confirm sandbox cleanup before allowing any new job to launch in this workspace.
+    const staleBatches = await listBatches(root);
+    const staleJobs: Array<{ batch: Batch; job: Batch['jobs'][number] }> = [];
+    for (const stale of staleBatches) {
       for (const job of stale.jobs) {
-        if (job.status !== 'running') continue;
-        if (options.recover) await options.recover(job.run_id!);
-        else { await removeContainer(`render-${job.run_id!}`); await removeContainer(job.run_id!); }
+        if (job.status === 'running' && job.run_id) {
+          staleJobs.push({ batch: stale, job });
+        }
+      }
+    }
+    if (staleJobs.length > 0) {
+      if (options.recover) {
+        for (const { job } of staleJobs) {
+          await options.recover(job.run_id!);
+        }
+      } else {
+        const recoveryExecutor: ExecutorV1 = options.executor ?? new DockerExecutor();
+        const reconcileResult = await recoveryExecutor.reconcile(
+          { mode: 'workspace', run_ids: staleJobs.map(({ job }) => job.run_id!), workspace_root: root },
+          signal,
+        );
+        const byRunId = new Map(reconcileResult.results.map(r => [r.run_id, r]));
+        for (const { job } of staleJobs) {
+          const rec = byRunId.get(job.run_id!);
+          if (!rec || rec.status === 'uncertain' || (rec.status === 'alive' && !rec.cleaned) || rec.cleaned === false) {
+            throw new SandboxCleanupError(
+              new Error(`Could not confirm cleanup for stale run ${job.run_id!} during reconcile (status=${rec?.status ?? 'missing'})`),
+            );
+          }
+        }
+      }
+      const changedBatches = new Set<Batch>();
+      for (const { batch: stale, job } of staleJobs) {
         if (await exists(runStop(root, job.run_id!)) || await exists(batchStop(root, stale.id))) {
           job.status = 'cancelled'; job.reason = 'cancelled';
         } else { job.status = 'interrupted'; job.reason = 'executor_lost'; }
         job.finished_at ??= new Date().toISOString();
-        changed = true;
+        changedBatches.add(stale);
       }
-      if (changed) await persist(root, stale);
+      for (const stale of changedBatches) {
+        await persist(root, stale);
+      }
     }
     const batch = await getBatch(root, batchId);
     const concurrency = concurrencySchema.parse(options.concurrency ?? batch.concurrency ?? 1);
@@ -604,6 +635,7 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
               out: root,
               runId,
               signal: subscribed,
+              executor: options.executor,
               store: options.store,
               ojAccounts,
               ojPool,

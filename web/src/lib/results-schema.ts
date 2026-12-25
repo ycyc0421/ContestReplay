@@ -8,10 +8,200 @@ export type SpeedTier = (typeof SPEED_TIERS)[number];
 export const SCORING_MODES = ['icpc', 'cf', 'ioi', 'last_ac'] as const;
 export type ScoringMode = (typeof SCORING_MODES)[number];
 
+export const EXECUTOR_BACKENDS = ['docker', 'vexelos-vm', 'local-mock'] as const;
+export type ExecutorBackend = (typeof EXECUTOR_BACKENDS)[number];
+
+export const EXECUTION_TOPOLOGIES = ['container_1to1', 'vm_1to1', 'shared_vm_multi_domain'] as const;
+export type ExecutionTopology = (typeof EXECUTION_TOPOLOGIES)[number];
+
+export const METRIC_STATUSES = ['ok', 'absent', 'unknown', 'unavailable_crash'] as const;
+export type MetricStatus = (typeof METRIC_STATUSES)[number];
+
+export const METRIC_TRUST_LEVELS = ['host_measured', 'kernel_receipt', 'guest_reported'] as const;
+export type MetricTrustLevel = (typeof METRIC_TRUST_LEVELS)[number];
+
+export const OOM_SCOPES = ['none', 'tool_subdomain', 'session', 'unknown'] as const;
+export type OomScope = (typeof OOM_SCOPES)[number];
+
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/, '必须是 64 位小写十六进制 SHA-256 摘要');
+const prefixedDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const nonNegativeInt = z.number().int().nonnegative();
 const speedTierSchema = z.enum(SPEED_TIERS);
 const scoringModeSchema = z.enum(SCORING_MODES);
+
+function metricSampleSchema<T extends z.ZodTypeAny>(valueSchema: T) {
+  return z
+    .strictObject({
+      status: z.enum(METRIC_STATUSES),
+      value: valueSchema.nullable(),
+      unit: z.string().min(1),
+      trust_level: z.enum(METRIC_TRUST_LEVELS),
+      source: z.string().min(1).optional(),
+    })
+    .superRefine((sample, ctx) => {
+      const value = (sample as unknown as { value: unknown }).value;
+      if (sample.status === 'ok' && value === null) {
+        ctx.addIssue({ code: 'custom', path: ['value'], message: 'status 为 ok 时 value 不可为 null' });
+      }
+      if (sample.status !== 'ok' && value !== null) {
+        ctx.addIssue({ code: 'custom', path: ['value'], message: '非 ok 指标必须为 null（禁止伪零）' });
+      }
+    });
+}
+
+const numberMetricSample = metricSampleSchema(z.number().finite());
+const booleanMetricSample = metricSampleSchema(z.boolean());
+const stringMetricSample = metricSampleSchema(z.string().min(1));
+const oomScopeMetricSample = metricSampleSchema(z.enum(OOM_SCOPES));
+
+export const resourceLimitsV1Schema = z.strictObject({
+  memory: z.string().min(1),
+  cpus: z.string().min(1),
+  pids: z.number().int().positive(),
+  workspace: z.string().min(1),
+  session_memory: z.string().min(1).optional(),
+  tool_subdomain_memory: z.string().min(1).optional(),
+  cpu_weight: z.number().int().positive().optional(),
+});
+
+export const environmentFingerprintV1Schema = z.strictObject({
+  schema_version: z.literal(1),
+  backend: z.enum(EXECUTOR_BACKENDS),
+  backend_version: z.string().min(1),
+  kernel_sha: prefixedDigestSchema.nullable(),
+  image_or_rootfs_sha: prefixedDigestSchema,
+  abi_profile: z.string().min(1),
+  topology: z.enum(EXECUTION_TOPOLOGIES),
+  harness_version: z.string().min(1),
+  toolchain_version: z.string().min(1).nullable(),
+  resource_limits: resourceLimitsV1Schema,
+  protocol_fingerprint: digestSchema,
+  fingerprint_sha256: digestSchema,
+});
+
+export const telemetryProjectionV1Schema = z.strictObject({
+  schema_version: z.literal(1),
+  identity: z.strictObject({
+    run_id: z.string().min(1),
+    backend: z.enum(EXECUTOR_BACKENDS),
+    sandbox_instance_id: z.string().min(1),
+    session_id: z.string().min(1),
+    domain_id: z.string().min(1),
+  }),
+  wall_clock: z.strictObject({
+    wall_ms: numberMetricSample,
+    prepare_ms: numberMetricSample,
+    execution_ms: numberMetricSample,
+    settle_ms: numberMetricSample,
+  }),
+  model: z.strictObject({
+    model_turns: numberMetricSample,
+    model_wait_ms: numberMetricSample,
+    total_input_tokens: numberMetricSample,
+    total_output_tokens: numberMetricSample,
+  }),
+  cpu: z.strictObject({
+    host_user_ms: numberMetricSample,
+    host_system_ms: numberMetricSample,
+    host_cpu_steal_ms: numberMetricSample,
+    guest_oncpu_cycles: numberMetricSample,
+    guest_runnable_wait_cycles: numberMetricSample,
+    clock_khz: numberMetricSample,
+    domain_run_ns: numberMetricSample,
+    domain_ready_wait_ns: numberMetricSample,
+    domain_blocked_ns: numberMetricSample,
+    domain_preemptions: numberMetricSample,
+    context_switches: numberMetricSample,
+    migrations: numberMetricSample,
+    cpu_weight: numberMetricSample,
+    pip_boost_events: numberMetricSample,
+    active_tasks_peak: numberMetricSample,
+    clock_anomaly_flags: numberMetricSample,
+    guest_elapsed_tsc_cycles: numberMetricSample,
+  }),
+  resources: z.strictObject({
+    peak_memory_bytes: numberMetricSample,
+    session_peak_pages: numberMetricSample,
+    tool_peak_pages: numberMetricSample,
+    oom_killed: booleanMetricSample,
+    oom_scope: oomScopeMetricSample,
+    exit_code: numberMetricSample,
+    orphans_reaped: numberMetricSample,
+    files_created: numberMetricSample,
+    files_modified: numberMetricSample,
+    files_deleted: numberMetricSample,
+  }),
+  security: z.strictObject({
+    security_deny_count: numberMetricSample,
+  }),
+  tools: z.strictObject({
+    call_count: numberMetricSample,
+    latency_p50_ms: numberMetricSample,
+    latency_p95_ms: numberMetricSample,
+  }),
+  receipt: z.strictObject({
+    present: z.boolean(),
+    receipt_version: numberMetricSample,
+    receipt_sha256: stringMetricSample,
+  }),
+  guest_diag: z.strictObject({
+    event_count: numberMetricSample,
+    dropped_count: numberMetricSample,
+  }),
+});
+
+export type EnvironmentFingerprintV1 = z.infer<typeof environmentFingerprintV1Schema>;
+export type TelemetryProjectionV1 = z.infer<typeof telemetryProjectionV1Schema>;
+export type MetricSample<T> = {
+  status: MetricStatus;
+  value: T | null;
+  unit: string;
+  trust_level: MetricTrustLevel;
+  source?: string;
+};
+
+export interface NormalizedEnvironmentKey {
+  backend: ExecutorBackend;
+  abi_profile: string;
+  topology: ExecutionTopology;
+  kernel_sha: string | null;
+}
+
+export const LEGACY_DOCKER_ENVIRONMENT_KEY: Readonly<NormalizedEnvironmentKey> = Object.freeze({
+  backend: 'docker',
+  abi_profile: 'linux-x86_64-oci-legacy',
+  topology: 'container_1to1',
+  kernel_sha: null,
+});
+
+export function resolveNormalizedEnvironment(
+  run: Pick<NormalizedResult, 'environment' | 'environment_fingerprint'>,
+): NormalizedEnvironmentKey {
+  if (run.environment_fingerprint) {
+    return {
+      backend: run.environment_fingerprint.backend,
+      abi_profile: run.environment_fingerprint.abi_profile,
+      topology: run.environment_fingerprint.topology,
+      kernel_sha: run.environment_fingerprint.kernel_sha,
+    };
+  }
+  if (run.environment) return { ...run.environment };
+  return { ...LEGACY_DOCKER_ENVIRONMENT_KEY };
+}
+
+/**
+ * Display helper for MetricSample<T>: never renders a fake zero for absent/unknown/crash metrics.
+ */
+export function formatMetricSample<T>(
+  sample: MetricSample<T> | undefined | null,
+  formatOk: (value: T, unit: string) => string = (value, unit) => `${String(value)} ${unit}`.trim(),
+): string {
+  if (!sample) return '— (absent)';
+  if (sample.status === 'ok' && sample.value !== null) return formatOk(sample.value, sample.unit);
+  if (sample.status === 'absent') return '— (absent)';
+  if (sample.status === 'unavailable_crash') return '— (unavailable_crash)';
+  return '— (unknown)';
+}
 
 const legacySubmissionSchema = z.strictObject({
   id: z.string().min(1),
@@ -94,10 +284,16 @@ export const v3ResultSchema = z.strictObject({
   submissions: z.array(submissionSchema),
 });
 
+export const v4ResultSchema = v3ResultSchema.extend({
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
+});
+
 export const resultsBundleSchema = z.discriminatedUnion('schema_version', [
   z.strictObject({ schema_version: z.literal(1), results: z.array(v1ResultSchema) }),
   z.strictObject({ schema_version: z.literal(2), results: z.array(v2ResultSchema) }),
   z.strictObject({ schema_version: z.literal(3), results: z.array(v3ResultSchema) }),
+  z.strictObject({ schema_version: z.literal(4), results: z.array(v4ResultSchema) }),
 ]);
 
 export type RawResultsBundle = z.infer<typeof resultsBundleSchema>;
@@ -112,7 +308,7 @@ export interface ModelFamilyIdentity {
 }
 
 export interface NormalizedResult {
-  schema_version: 1 | 2 | 3;
+  schema_version: 1 | 2 | 3 | 4;
   source: ResultSource;
   run_id: string;
   contest_id: string;
@@ -146,6 +342,9 @@ export interface NormalizedResult {
   max_score: number;
   total_problems?: number;
   telemetry?: ResultTelemetry;
+  environment?: NormalizedEnvironmentKey;
+  environment_fingerprint?: EnvironmentFingerprintV1;
+  execution_telemetry?: TelemetryProjectionV1;
   submissions: ResultSubmission[];
 }
 
@@ -217,7 +416,7 @@ export function normalizeBundle(
   source: ResultSource,
 ): NormalizedResult[] {
   return bundle.results.map(raw => {
-    const v3 = raw as Partial<z.infer<typeof v3ResultSchema>> & z.infer<typeof v1ResultSchema>;
+    const v4 = raw as Partial<z.infer<typeof v4ResultSchema>> & z.infer<typeof v1ResultSchema>;
     const rawModel = raw.model as {
       requested: string;
       observed: string[];
@@ -228,6 +427,14 @@ export function normalizeBundle(
       service_tier?: string;
     };
     const modelFamily = deriveModelFamily(rawModel.family?.trim() || rawModel.requested);
+    const environment: NormalizedEnvironmentKey = v4.environment_fingerprint
+      ? {
+          backend: v4.environment_fingerprint.backend,
+          abi_profile: v4.environment_fingerprint.abi_profile,
+          topology: v4.environment_fingerprint.topology,
+          kernel_sha: v4.environment_fingerprint.kernel_sha,
+        }
+      : { ...LEGACY_DOCKER_ENVIRONMENT_KEY };
     return {
       schema_version: bundle.schema_version,
       source,
@@ -239,11 +446,11 @@ export function normalizeBundle(
       protocol_id: raw.protocol_id,
       protocol_version: raw.protocol_version,
       protocol_sha256: raw.protocol_sha256,
-      ...(v3.protocol_preset !== undefined ? { protocol_preset: v3.protocol_preset } : {}),
-      ...(v3.scoring_mode !== undefined ? { scoring_mode: v3.scoring_mode } : {}),
-      ...(v3.points_known !== undefined ? { points_known: v3.points_known } : {}),
+      ...(v4.protocol_preset !== undefined ? { protocol_preset: v4.protocol_preset } : {}),
+      ...(v4.scoring_mode !== undefined ? { scoring_mode: v4.scoring_mode } : {}),
+      ...(v4.points_known !== undefined ? { points_known: v4.points_known } : {}),
       agent_id: raw.agent_id,
-      agent_name: v3.agent_name?.trim() || raw.agent_id,
+      agent_name: v4.agent_name?.trim() || raw.agent_id,
       agent_revision: raw.agent_revision,
       harness: { kind: raw.harness.kind, version: raw.harness.version },
       model: {
@@ -258,15 +465,18 @@ export function normalizeBundle(
       modelFamily,
       score: raw.score,
       max_score: raw.max_score,
-      ...(v3.total_problems !== undefined ? { total_problems: v3.total_problems } : {}),
-      ...(v3.telemetry !== undefined ? { telemetry: v3.telemetry } : {}),
+      ...(v4.total_problems !== undefined ? { total_problems: v4.total_problems } : {}),
+      ...(v4.telemetry !== undefined ? { telemetry: v4.telemetry } : {}),
+      environment,
+      ...(v4.environment_fingerprint !== undefined ? { environment_fingerprint: v4.environment_fingerprint } : {}),
+      ...(v4.execution_telemetry !== undefined ? { execution_telemetry: v4.execution_telemetry } : {}),
       submissions: raw.submissions.map(sub => ({ ...sub })),
     };
   });
 }
 
 export type ParseBundleResult =
-  | { ok: true; schema_version: 1 | 2 | 3; results: NormalizedResult[] }
+  | { ok: true; schema_version: 1 | 2 | 3 | 4; results: NormalizedResult[] }
   | { ok: false; error: string; details?: string[] };
 
 function formatZodError(err: z.ZodError): { error: string; details: string[] } {
@@ -277,7 +487,7 @@ function formatZodError(err: z.ZodError): { error: string; details: string[] } {
   const versionIssue = err.issues.find(i => i.path.includes('schema_version') || i.code === 'invalid_union');
   if (versionIssue && err.issues.some(i => i.path.length === 0 || i.path[0] === 'schema_version')) {
     return {
-      error: 'results.json 格式不受支持：仅支持 ContestReplay 导出的 schema_version 1 / 2 / 3 结果文件。',
+      error: 'results.json 格式不受支持：仅支持 ContestReplay 导出的 schema_version 1 / 2 / 3 / 4 结果文件。',
       details,
     };
   }
