@@ -14,7 +14,7 @@ import { loadContest, sha256 } from '../dist/config.js';
 import { Connections } from '../dist/connections.js';
 import { saveAgentManifest, saveContest } from '../dist/author.js';
 import { synthesizeTextContestPdf } from '../dist/pdf-synth.js';
-import { chunkMatrixCells, makeChunkedPlans, planSchema } from '../dist/plan.js';
+import { chunkMatrixCells, makeChunkedPlans, MAX_CHUNKED_CELLS, planSchema } from '../dist/plan.js';
 import { startStudio } from '../dist/studio.js';
 
 const execFileAsync = promisify(execFile);
@@ -112,6 +112,17 @@ test('chunkMatrixCells & makeChunkedPlans partition >1,000 cells deterministical
       { agent: 'agents/a.toml', contest: 'contests/c1.json' },
     ]),
     /Duplicate matrix cell/,
+  );
+
+  // Oversized (> MAX_CHUNKED_CELLS) cell schedules must be rejected cleanly
+  assert.equal(MAX_CHUNKED_CELLS, 50_000);
+  const overCapCells = Array.from({ length: MAX_CHUNKED_CELLS + 1 }, (_, i) => ({
+    agent: `agents/a-${i % 200}.toml`,
+    contest: `contests/c-${Math.floor(i / 200)}/contest.json`,
+  }));
+  assert.throws(
+    () => chunkMatrixCells(overCapCells),
+    /Maximum 50000 matrix cells supported per chunked schedule/,
   );
 
   // 2. makeChunkedPlans with 1,250 cells via in-memory loaders (fast, deterministic)

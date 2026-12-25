@@ -471,7 +471,14 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
               previewContest: opts.previewContest,
               probeOjAccount: opts.probeOjAccount,
             },
-            () => body(req, path === '/api/preflight' || path === '/api/matrix' ? 4 * 1024 * 1024 : 512 * 1024),
+            () => body(
+              req,
+              path === '/api/preflight'
+                ? 8 * 1024 * 1024
+                : path === '/api/matrix'
+                  ? 4 * 1024 * 1024
+                  : 512 * 1024,
+            ),
           );
           return json(res, result.data, result.status);
         } catch (error) {

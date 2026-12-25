@@ -1091,7 +1091,8 @@ function MatrixContestPicker({
   );
 }
 
-export const MAX_SERVER_MATRIX_CELLS = 50_000;
+export const MAX_CHUNKED_PLAN_CELLS = 50_000;
+export const MAX_SERVER_MATRIX_CELLS = MAX_CHUNKED_PLAN_CELLS;
 
 export function deriveCatalogCompatibility(
   agent: CatalogAgent,
@@ -1160,6 +1161,7 @@ export function NewBatchPage() {
   const agentPaths = useMemo(() => [...composer.selectedAgents].sort(), [composer.selectedAgents]);
   const contestPaths = useMemo(() => [...composer.selectedContests].sort(), [composer.selectedContests]);
   const exceedsServerMatrixLimit = agentPaths.length * contestPaths.length > MAX_SERVER_MATRIX_CELLS;
+  const exceedsChunkedPlanLimit = selectedCells.size > MAX_CHUNKED_PLAN_CELLS;
 
   const matrix = useQuery({
     queryKey: queryKeys.matrix(agentPaths, contestPaths),
@@ -1191,16 +1193,23 @@ export function NewBatchPage() {
     () => contests.filter(contest => selectedContests.has(contest.path)),
     [contests, selectedContests],
   );
+  const agentByPath = useMemo(
+    () => new Map(agents.map(agent => [agent.path, agent])),
+    [agents],
+  );
   const contestByPath = useMemo(
     () => new Map(contests.map(contest => [contest.path, contest])),
     [contests],
   );
   const compatibility = useMemo(() => {
+    if (composer.stage === 'catalog') {
+      return new Map<string, { agent: string; contest: string; compatible: boolean; reason?: string }>();
+    }
     if (exceedsServerMatrixLimit) {
       return buildCatalogCompatibilityMap(selectedAgentEntries, selectedContestEntries);
     }
     return new Map(matrix.data?.cells.map(cell => [cellKey(cell.agent, cell.contest), cell]));
-  }, [exceedsServerMatrixLimit, selectedAgentEntries, selectedContestEntries, matrix.data]);
+  }, [composer.stage, exceedsServerMatrixLimit, selectedAgentEntries, selectedContestEntries, matrix.data]);
 
   useEffect(() => {
     if (!agentsQuery.isFetchedAfterMount || agentsQuery.isFetching || !agentsQuery.isSuccess) return;
@@ -1211,24 +1220,38 @@ export function NewBatchPage() {
     dispatch({ type: 'RECONCILE_CONTESTS', validPaths: new Set(contestsQuery.data.contests.filter(c => c.valid).map(c => c.path)) });
   }, [contestsQuery.data, contestsQuery.isFetchedAfterMount, contestsQuery.isFetching, contestsQuery.isSuccess]);
   useEffect(() => {
-    sessionStorage.setItem(draftKey, JSON.stringify({
-      agents: composer.selectedAgents,
-      contests: composer.selectedContests,
-      cells: composer.selectedCells,
-    }));
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        agents: composer.selectedAgents,
+        contests: composer.selectedContests,
+        cells: composer.selectedCells.length > MAX_CHUNKED_PLAN_CELLS ? [] : composer.selectedCells,
+      }));
+    } catch {
+      // Ignore sessionStorage quota or availability failures on very large drafts.
+    }
   }, [composer.selectedAgents, composer.selectedContests, composer.selectedCells]);
   useEffect(() => {
+    if (composer.stage === 'catalog') return;
     if (exceedsServerMatrixLimit) {
       if (compatibility.size === 0) return;
-      dispatch({
-        type: 'FILTER_INCOMPATIBLE',
-        compatibleMap: new Map([...compatibility].map(([key, cell]) => [key, cell.compatible])),
-      });
+      let hasIncompatible = false;
+      for (const cell of compatibility.values()) {
+        if (!cell.compatible) {
+          hasIncompatible = true;
+          break;
+        }
+      }
+      if (!hasIncompatible) return;
+      const compatibleMap = new Map<string, boolean>();
+      for (const [key, cell] of compatibility) {
+        if (!cell.compatible) compatibleMap.set(key, false);
+      }
+      dispatch({ type: 'FILTER_INCOMPATIBLE', compatibleMap });
       return;
     }
     if (!matrix.data || matrix.isPlaceholderData) return;
     dispatch({ type: 'FILTER_INCOMPATIBLE', compatibleMap: new Map(matrix.data.cells.map(cell => [cellKey(cell.agent, cell.contest), cell.compatible])) });
-  }, [exceedsServerMatrixLimit, compatibility, matrix.data, matrix.isPlaceholderData]);
+  }, [composer.stage, exceedsServerMatrixLimit, compatibility, matrix.data, matrix.isPlaceholderData]);
 
   useEffect(() => {
     const token = extractRerunToken(location.hash || location.searchStr || '');
@@ -1413,11 +1436,19 @@ export function NewBatchPage() {
     [contests, contestPlatformCounts],
   );
 
-  const selectedPairs = useMemo(() => composer.selectedCells.map(parseCell).map(([agent, contest]) => ({ agent, contest })), [composer.selectedCells]);
+  const buildSelectedPairs = () => composer.selectedCells.map(key => {
+    const [agent, contest] = parseCell(key);
+    return { agent, contest };
+  });
+  const reviewPairs = useMemo(
+    () => (composer.stage === 'review' ? buildSelectedPairs() : []),
+    [composer.stage, composer.selectedCells],
+  );
   const preview = useMutation({
     mutationFn: async (vars: { gen: number; chunkSize: number | null }) => {
+      const pairs = composer.stage === 'review' ? reviewPairs : buildSelectedPairs();
       const result = await studioApi.planCells(
-        selectedPairs.map(cell => ({ ...cell, ...(composer.repeats > 1 ? { repeats: composer.repeats } : {}) })),
+        pairs.map(cell => ({ ...cell, ...(composer.repeats > 1 ? { repeats: composer.repeats } : {}) })),
         vars.chunkSize ?? undefined,
       );
       return { gen: vars.gen, result };
@@ -1427,7 +1458,8 @@ export function NewBatchPage() {
   });
   const preflightCheck = useMutation({
     mutationFn: async (gen: number) => {
-      const report = await studioApi.preflight(selectedPairs);
+      const pairs = composer.stage === 'review' ? reviewPairs : buildSelectedPairs();
+      const report = await studioApi.preflight(pairs);
       return { gen, report };
     },
     onSuccess: ({ gen, report }) => dispatch({ type: 'SET_PREFLIGHT', preflight: report, gen }),
@@ -1438,20 +1470,20 @@ export function NewBatchPage() {
 
   // Re-plan automatically in Step 3 when chunk size changes.
   useEffect(() => {
-    if (composer.stage !== 'review' || planValid || selectedPairs.length === 0) return;
+    if (composer.stage !== 'review' || planValid || composer.selectedCells.length === 0) return;
     if (autoChunkPlanGenRef.current === composer.selectionGen) return;
     autoChunkPlanGenRef.current = composer.selectionGen;
     preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize });
-  }, [composer.stage, composer.selectionGen, composer.chunkSize, planValid, selectedPairs.length]);
+  }, [composer.stage, composer.selectionGen, composer.chunkSize, planValid, composer.selectedCells.length]);
 
   // Auto-run Preflight once upon entering Step 3 for the current selection generation
   useEffect(() => {
-    if (composer.stage !== 'review' || !planValid || selectedPairs.length === 0) return;
+    if (composer.stage !== 'review' || !planValid || composer.selectedCells.length === 0) return;
     if (composer.preflight && composer.preflightGen === composer.selectionGen) return;
     if (autoPreflightGenRef.current === composer.selectionGen) return;
     autoPreflightGenRef.current = composer.selectionGen;
     preflightCheck.mutate(composer.selectionGen);
-  }, [composer.stage, composer.selectionGen, composer.preflight, composer.preflightGen, planValid, selectedPairs.length]);
+  }, [composer.stage, composer.selectionGen, composer.preflight, composer.preflightGen, planValid, composer.selectedCells.length]);
 
   const start = useMutation({
     mutationFn: () => {
@@ -1482,22 +1514,46 @@ export function NewBatchPage() {
   });
 
   const goReview = () => {
+    if (exceedsChunkedPlanLimit) {
+      toast.warning('超出单次分片计划容量上限', {
+        description: `当前已选 ${selectedCells.size.toLocaleString()} 个组合，请缩减至 ${MAX_CHUNKED_PLAN_CELLS.toLocaleString()} 格以内后再核对计划。`,
+      });
+      return;
+    }
     if (planValid) dispatch({ type: 'SET_STAGE', stage: 'review' });
     else preview.mutate({ gen: composer.selectionGen, chunkSize: composer.chunkSize });
   };
   const matrixRecalculating = !exceedsServerMatrixLimit && matrix.isFetching && Boolean(matrix.data);
-  const ready =
-    selectedCells.size > 0 &&
-    (exceedsServerMatrixLimit || (!matrix.isPlaceholderData && !matrix.isFetching)) &&
-    [...selectedCells].every(key => compatibility.get(key)?.compatible);
-  const compatibleKeys = useMemo(
-    () => [...compatibility].filter(([, cell]) => cell.compatible).map(([key]) => key),
-    [compatibility],
-  );
-  const estimatedMs = useMemo(
-    () => composer.selectedCells.reduce((total, key) => total + (contestByPath.get(parseCell(key)[1])?.time_limit_ms ?? 0), 0) * composer.repeats,
-    [composer.selectedCells, contestByPath, composer.repeats],
-  );
+  const ready = useMemo(() => {
+    if (composer.stage !== 'matrix' || selectedCells.size === 0 || exceedsChunkedPlanLimit) return false;
+    if (!exceedsServerMatrixLimit && (matrix.isPlaceholderData || matrix.isFetching)) return false;
+    for (const key of selectedCells) {
+      if (!compatibility.get(key)?.compatible) return false;
+    }
+    return true;
+  }, [
+    composer.stage,
+    selectedCells,
+    exceedsChunkedPlanLimit,
+    exceedsServerMatrixLimit,
+    matrix.isPlaceholderData,
+    matrix.isFetching,
+    compatibility,
+  ]);
+  const hasCompatibleCells = useMemo(() => {
+    for (const cell of compatibility.values()) {
+      if (cell.compatible) return true;
+    }
+    return false;
+  }, [compatibility]);
+  const estimatedMs = useMemo(() => {
+    if (composer.stage !== 'review') return 0;
+    let total = 0;
+    for (const pair of reviewPairs) {
+      total += contestByPath.get(pair.contest)?.time_limit_ms ?? 0;
+    }
+    return total * composer.repeats;
+  }, [composer.stage, reviewPairs, contestByPath, composer.repeats]);
   const totalJobs = selectedCells.size * composer.repeats;
   const isChunkedPlan = Boolean(composer.plan?.chunked && (composer.plan.chunk_count ?? 1) > 1);
   const planTotalJobs = composer.plan?.total_jobs ?? composer.plan?.jobs.length ?? totalJobs;
@@ -1841,8 +1897,26 @@ export function NewBatchPage() {
             </div>
           </div>
 
+          {exceedsChunkedPlanLimit && (
+            <div
+              role="alert"
+              data-testid="batch-cell-cap-warning"
+              className="flex items-start gap-2.5 border-b border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <div className="min-w-0 leading-5">
+                <span className="font-medium">
+                  当前已选 {selectedCells.size.toLocaleString()} 个组合，超出单次分片计划 {MAX_CHUNKED_PLAN_CELLS.toLocaleString()} 格上限。
+                </span>
+                <span className="ml-1 text-foreground/80">
+                  请先清空、改选未覆盖组合或减少 Agent / Contest 选择后再核对执行计划。
+                </span>
+              </div>
+            </div>
+          )}
+
           <AnimatedPanel panelKey={composer.view} role="tabpanel" id={`batch-matrix-panel-${composer.view}`} ariaLabelledBy={`batch-matrix-view-tab-${composer.view}`}>
-            {!selectedCells.size && !compatibleKeys.length && !exceedsServerMatrixLimit && matrix.isLoading && selectedAgentEntries.length > 0 && selectedContestEntries.length > 0 ? (
+            {!selectedCells.size && !hasCompatibleCells && !exceedsServerMatrixLimit && matrix.isLoading && selectedAgentEntries.length > 0 && selectedContestEntries.length > 0 ? (
               <div className="p-12 text-center text-xs text-muted-foreground">正在校验矩阵兼容性…</div>
             ) : composer.view === 'matrix' ? (
               <ExecutionMatrix
@@ -1915,8 +1989,8 @@ export function NewBatchPage() {
                     itemLabel="个组合"
                     renderItem={(key, index) => {
                       const [agentPath, contestPath] = parseCell(key);
-                      const agent = agents.find(item => item.path === agentPath);
-                      const contest = contests.find(item => item.path === contestPath);
+                      const agent = agentByPath.get(agentPath);
+                      const contest = contestByPath.get(contestPath);
                       return (
                         <div className="flex items-center gap-3 px-4 py-3">
                           <span className="w-7 font-mono text-[10px] text-muted-foreground">{String(index + 1).padStart(2, '0')}</span>
@@ -2247,6 +2321,11 @@ export function NewBatchPage() {
           </div>
         </div>
       </Card>
+      {composer.stage === 'catalog' && exceedsChunkedPlanLimit && (
+        <p data-testid="batch-cell-cap-notice" className="mt-2 text-right text-[11px] text-warning">
+          当前组合数（{selectedCells.size.toLocaleString()} 格）超出单次分片计划 {MAX_CHUNKED_PLAN_CELLS.toLocaleString()} 格上限；进入矩阵后可按未覆盖或筛选缩减至上限以内。
+        </p>
+      )}
       {batches.data?.busy && <p className="mt-2 text-right text-[11px] text-warning">已有批次正在执行，请等待完成。</p>}
     </div>
   </div>;

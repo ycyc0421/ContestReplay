@@ -6,7 +6,7 @@ import type { BatchSummary, CatalogAgent, CatalogContest, PlanResponse } from '@
 import { studioApi } from '@/lib/api';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ConfigsPage } from '@/features/configs/configs-page';
-import { NewBatchPage } from '@/features/batches/new-batch-page';
+import { MAX_CHUNKED_PLAN_CELLS, NewBatchPage } from '@/features/batches/new-batch-page';
 import { BatchCard } from '@/features/batches/batch-card';
 
 function makeScaleAgents(count: number): CatalogAgent[] {
@@ -145,11 +145,62 @@ describe('Wave 6 Scale Virtualized Catalog, Chunked Review UI & Batch Chunk Badg
       expect(screen.getByText('500 个结果 · 350 已选')).toBeInTheDocument();
     });
 
-    // Clicking "选择当前结果" for Agents selects ALL 200 valid Agents
+    // Clicking "选择当前结果" for Agents selects ALL 200 valid Agents (200 × 350 = 70,000 cells > 50,000 cap)
     const selectAllButtons = screen.getAllByRole('button', { name: '选择当前结果' });
     fireEvent.click(selectAllButtons[0]!);
     await waitFor(() => {
       expect(screen.getByText('200 个结果 · 200 已选')).toBeInTheDocument();
+      expect(screen.getByTestId('batch-cell-cap-notice')).toHaveTextContent(MAX_CHUNKED_PLAN_CELLS.toLocaleString());
+    });
+  });
+
+  it('enforces the 50,000-cell chunked schedule cap in NewBatchPage Step 2 without calling POST /api/plan over cap', async () => {
+    const agents = makeScaleAgents(200);
+    const contests = makeScaleContests(500);
+
+    vi.spyOn(studioApi, 'catalogAgents').mockResolvedValue({ agents });
+    vi.spyOn(studioApi, 'catalogContests').mockResolvedValue({ contests });
+    vi.spyOn(studioApi, 'batches').mockResolvedValue({ batches: [], error: null, busy: false });
+    vi.spyOn(studioApi, 'coverage').mockResolvedValue({ cells: [] });
+    const matrixSpy = vi.spyOn(studioApi, 'matrix').mockRejectedValue(new Error('Should not call POST /api/matrix above 50,000 cells'));
+    const planSpy = vi.spyOn(studioApi, 'planCells').mockRejectedValue(new Error('Should not call POST /api/plan above 50,000 cells'));
+
+    renderAt('/batches/new', [
+      { path: '/batches/new', component: NewBatchPage },
+      { path: '/configs', component: () => <div>Configs</div> },
+    ]);
+
+    const cfGroupCheckbox = await screen.findByRole('checkbox', { name: '全选平台组 Codeforces' });
+    fireEvent.click(cfGroupCheckbox);
+    const selectAllButtons = screen.getAllByRole('button', { name: '选择当前结果' });
+    fireEvent.click(selectAllButtons[0]!);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-cell-cap-notice')).toBeInTheDocument();
+    });
+
+    // Step 2 remains reachable so users can narrow down a >50,000 selection, but review is blocked until <= 50,000
+    fireEvent.click(screen.getByRole('button', { name: '调整矩阵' }));
+    const warning = await screen.findByTestId('batch-cell-cap-warning');
+    expect(warning).toHaveTextContent('70,000');
+    expect(warning).toHaveTextContent('50,000');
+    expect(matrixSpy).not.toHaveBeenCalled();
+
+    const reviewBtn = screen.getByRole('button', { name: /核对执行计划/ });
+    expect(reviewBtn).toBeDisabled();
+    fireEvent.click(reviewBtn);
+    expect(planSpy).not.toHaveBeenCalled();
+
+    // Clearing the oversized selection clears the cap warning and lets the user pick a bounded subset
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('batch-cell-cap-warning')).not.toBeInTheDocument();
+    });
+    const firstCell = document.querySelector('tbody button[data-state]') as HTMLButtonElement | null;
+    expect(firstCell).not.toBeNull();
+    fireEvent.click(firstCell!);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /核对执行计划/ })).not.toBeDisabled();
     });
   });
 
