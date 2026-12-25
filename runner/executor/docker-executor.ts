@@ -32,6 +32,8 @@ import {
 import { buildDockerTelemetryProjection } from './telemetry.js';
 
 export const DOCKER_ABI_PROFILE_V1 = 'linux-x86_64-oci-v1';
+export const DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_BYTES = 1024 * 1024; // 1 MiB
+export const DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_EVENTS = 256;
 
 export interface DockerExecutorDeps {
   createContainer?: typeof createContainer;
@@ -40,6 +42,8 @@ export interface DockerExecutorDeps {
   removeContainer?: typeof removeContainer;
   inspectContainerState?: typeof inspectContainerState;
   dockerServerVersion?: typeof dockerServerVersion;
+  maxOutputBufferBytes?: number;
+  maxOutputBufferEvents?: number;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -56,6 +60,8 @@ interface DockerSessionState {
   oomKilled: boolean | null;
   attached?: ReturnType<typeof attachContainer>;
   events: ExecutorEvent[];
+  outputEventCount: number;
+  outputBufferedBytes: number;
   seq: number;
   closed: boolean;
   waiters: Set<() => void>;
@@ -67,7 +73,9 @@ interface DockerSessionState {
  * Note: `renderPdf()` remains strictly host-side preprocessing outside ExecutorV1.
  */
 export class DockerExecutor implements ExecutorV1 {
-  private readonly deps: Required<DockerExecutorDeps>;
+  private readonly deps: Required<Omit<DockerExecutorDeps, 'maxOutputBufferBytes' | 'maxOutputBufferEvents'>>;
+  private readonly maxOutputBufferBytes: number;
+  private readonly maxOutputBufferEvents: number;
   private readonly sessions = new Map<string, DockerSessionState>();
   private cachedVersion: string | undefined;
 
@@ -80,11 +88,44 @@ export class DockerExecutor implements ExecutorV1 {
       inspectContainerState: deps.inspectContainerState ?? inspectContainerState,
       dockerServerVersion: deps.dockerServerVersion ?? dockerServerVersion,
     };
+    this.maxOutputBufferBytes = Math.max(0, Math.floor(deps.maxOutputBufferBytes ?? DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_BYTES));
+    this.maxOutputBufferEvents = Math.max(0, Math.floor(deps.maxOutputBufferEvents ?? DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_EVENTS));
   }
 
   private emit(session: DockerSessionState, event: ExecutorEventPayload): void {
+    const isOutputChunk = event.type === 'stdout' || event.type === 'stderr';
+    let payload: ExecutorEventPayload = event;
+
+    if (isOutputChunk) {
+      if (this.maxOutputBufferBytes === 0 || this.maxOutputBufferEvents === 0) {
+        return;
+      }
+      let chunk = event.chunk;
+      if (chunk.byteLength > this.maxOutputBufferBytes) {
+        chunk = Buffer.from(chunk.subarray(chunk.byteLength - this.maxOutputBufferBytes));
+        payload = { type: event.type, chunk };
+      }
+      // Evict oldest stdout/stderr chunks to stay strictly bounded in memory while
+      // ALWAYS retaining lifecycle and control events (state_changed, exited, backend_fault, etc.).
+      while (
+        session.outputEventCount >= this.maxOutputBufferEvents ||
+        session.outputBufferedBytes + chunk.byteLength > this.maxOutputBufferBytes
+      ) {
+        const oldestIdx = session.events.findIndex(ev => ev.type === 'stdout' || ev.type === 'stderr');
+        if (oldestIdx === -1) break;
+        const evicted = session.events[oldestIdx]!;
+        if (evicted.type === 'stdout' || evicted.type === 'stderr') {
+          session.outputEventCount = Math.max(0, session.outputEventCount - 1);
+          session.outputBufferedBytes = Math.max(0, session.outputBufferedBytes - evicted.chunk.byteLength);
+        }
+        session.events.splice(oldestIdx, 1);
+      }
+      session.outputEventCount++;
+      session.outputBufferedBytes += chunk.byteLength;
+    }
+
     const entry = {
-      ...event,
+      ...payload,
       seq: ++session.seq,
       timestamp: new Date().toISOString(),
     } as ExecutorEvent;
@@ -187,6 +228,8 @@ export class DockerExecutor implements ExecutorV1 {
       exitCode: null,
       oomKilled: null,
       events: [],
+      outputEventCount: 0,
+      outputBufferedBytes: 0,
       seq: 0,
       closed: false,
       waiters: new Set(),
@@ -245,12 +288,17 @@ export class DockerExecutor implements ExecutorV1 {
   async *events(handle: ExecutionHandle, opts?: ExecutorEventsOptions): AsyncIterable<ExecutorEvent> {
     const session = this.sessions.get(handle.run_id);
     if (!session) return;
-    let index = 0;
-    const afterSeq = opts?.afterSeq ?? 0;
+    let lastDeliveredSeq = opts?.afterSeq ?? 0;
     while (true) {
-      while (index < session.events.length) {
-        const ev = session.events[index++]!;
-        if (ev.seq > afterSeq) yield ev;
+      // Snapshot pending events strictly above lastDeliveredSeq so ring-buffer eviction
+      // of old stdout/stderr chunks never drifts cursor indices or skips lifecycle events.
+      const batch = session.events.filter(ev => ev.seq > lastDeliveredSeq);
+      if (batch.length > 0) {
+        for (const ev of batch) {
+          lastDeliveredSeq = ev.seq;
+          yield ev;
+        }
+        continue;
       }
       if (session.closed || opts?.signal?.aborted) break;
       await new Promise<void>(resolve => {

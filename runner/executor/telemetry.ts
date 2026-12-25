@@ -186,6 +186,7 @@ export interface HostTelemetryMeasurements {
   prepare_ms?: number | null;
   execution_ms?: number | null;
   settle_ms?: number | null;
+  settle_absent?: boolean;
   model_turns?: number | null;
   model_wait_ms?: number | null;
   total_input_tokens?: number | null;
@@ -209,11 +210,16 @@ export function buildHostWallClock(m?: HostTelemetryMeasurements): TelemetryProj
     typeof v === 'number' && Number.isFinite(v) && v >= 0
       ? metricOk(Math.round(v), 'ms', 'host_measured', source)
       : metricUnknown('ms', 'host_measured', source);
+  const settle = typeof m?.settle_ms === 'number' && Number.isFinite(m.settle_ms) && m.settle_ms >= 0
+    ? metricOk(Math.round(m.settle_ms), 'ms', 'host_measured', 'host.monotonic')
+    : m?.settle_absent
+      ? metricAbsent('ms', 'host_measured', 'host.monotonic')
+      : metricUnknown('ms', 'host_measured', 'host.monotonic');
   return {
     wall_ms: numOrUnknown(m?.wall_ms, 'host.monotonic'),
     prepare_ms: numOrUnknown(m?.prepare_ms, 'host.monotonic'),
     execution_ms: numOrUnknown(m?.execution_ms, 'host.monotonic'),
-    settle_ms: numOrUnknown(m?.settle_ms, 'host.monotonic'),
+    settle_ms: settle,
   };
 }
 
@@ -439,7 +445,9 @@ export function mergeHostMeasurementsIntoTelemetry(
   const nextTools = buildHostToolsTelemetry(host);
   const nextDiag = buildGuestDiagTelemetry(host);
   const prefer = <T>(incoming: MetricSample<T>, existing: MetricSample<T>) =>
-    incoming.status === 'ok' ? incoming : existing;
+    incoming.status === 'ok' || (incoming.status === 'absent' && existing.status === 'unknown')
+      ? incoming
+      : existing;
   return telemetryProjectionV1Schema.parse({
     ...base,
     wall_clock: {

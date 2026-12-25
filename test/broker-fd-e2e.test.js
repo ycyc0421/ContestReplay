@@ -14,9 +14,13 @@ import {
   DIAG_EVENT_MAX_BYTES,
   DIAG_EVENT_RATE_LIMIT_PER_SEC,
   MAX_WIRE_FRAME_BYTES,
+  attachHostBroker,
+  createBrokerRelayInfer,
   encodeBrokerFrame,
   runBrokerFdSession,
 } from '../dist/executor/index.js';
+import { PassThrough } from 'node:stream';
+import { performance } from 'node:perf_hooks';
 
 const IMAGE_SHA = 'sha256:' + 'f'.repeat(64);
 
@@ -207,6 +211,10 @@ process.exit(0);
   assert.equal(observedLockedReq.locked_max_output_tokens, 4096);
   assert.equal(observedLockedReq.locked_temperature, inputs.profile.temperature);
 
+  // Verify tool_latencies_ms counts ONLY tool ops (judge.submit / judge.status / contest.finish),
+  // never session.init or model.infer (Hardening #9).
+  assert.equal(result.telemetry.tools.call_count.value, 7); // 4 submit + 2 status + 1 finish
+
   // Verify diag.event cap & rate limit drops never voided the run and credentials were redacted
   assert.equal(result.telemetry.guest_diag.event_count.status, 'ok');
   assert.equal(result.telemetry.guest_diag.event_count.value, DIAG_EVENT_RATE_LIMIT_PER_SEC);
@@ -390,6 +398,8 @@ process.exit(0);
   assert.equal(turnLimitRes.telemetry.model.model_turns.value, 64);
 
   // 6. Duplicate active req_id (sent concurrently while infer is pending) -> fail-closed sandbox_protocol_error -> void
+  // Must abort in-flight model.infer immediately (P1 #2) rather than stalling for 10s!
+  const dupStart = performance.now();
   const dupReqGuest = spawnFd3Guest(`
 ${GUEST_FD3_HELPERS}
 sendMsg({ v: 1, kind: 'req', req_id: 'r1', seq: 1, op: 'session.init', params: { agent_name: 'a', agent_version: '1' } });
@@ -398,6 +408,7 @@ sendMsg({ v: 1, kind: 'req', req_id: 'dup', seq: 2, op: 'model.infer', params: {
 sendMsg({ v: 1, kind: 'req', req_id: 'dup', seq: 3, op: 'judge.status', params: {} });
 setTimeout(() => process.exit(0), 5000);
 `);
+  let inferAborted = false;
   const dupReqRes = await runBrokerFdSession({
     inputs,
     out,
@@ -407,10 +418,326 @@ setTimeout(() => process.exit(0), 5000);
     guestExited: dupReqGuest.exited,
     cancelGuest: dupReqGuest.cancel,
     infer: async (_req, sig) => new Promise((_res, rej) => {
-      sig.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+      sig.addEventListener('abort', () => {
+        inferAborted = true;
+        rej(new Error('aborted'));
+      }, { once: true });
     }),
   });
+  const dupElapsedMs = performance.now() - dupStart;
   assert.equal(dupReqRes.status, 'void');
   assert.equal(dupReqRes.reason, 'sandbox_protocol_error');
   assert.equal(dupReqRes.score, null);
+  assert.equal(inferAborted, true, 'in-flight model.infer must be aborted immediately on terminal transition');
+  assert.ok(dupElapsedMs < 2_500, `dupReqGuest teardown took ${Math.round(dupElapsedMs)}ms, expected < 2500ms`);
+});
+
+test('CR_BROKER_FD=3 P1 regressions: time_limit settlement, concurrent submit idempotency & deadlock prevention, oversized reply, split writable error, exit(0) protocol race, and relay service_tier', async t => {
+  const out = await mkdtemp(join(tmpdir(), 'cr-broker-fd-p1-'));
+  t.after(() => rm(out, { recursive: true, force: true }));
+  const baseInputs = await loadInputs('examples/demo/contest.json', 'examples/demo/agent.json');
+
+  // --- P1 #1: time_limit_ms expiry ends as completed (time_limit), cancels guest, and settles solved problems ---
+  const shortContestPath = join(out, 'short-deadline-contest.json');
+  await writeFile(shortContestPath, JSON.stringify({
+    schema_version: 2,
+    contest_id: 'cf-deadline-broker',
+    data_version: 1,
+    title: 'CF Deadline Broker',
+    source: { name: 'Fixture' },
+    materials: { entrypoint: { kind: 'pdf', path: join(process.cwd(), 'examples/demo/problems.pdf') } },
+    problems: [{ id: 'A', max_points: 100 }],
+    judge: {
+      kind: 'codeforces',
+      contest_id: 1,
+      handle: 'tester',
+      languages: { cpp20: '54' },
+    },
+    rules: { time_limit_ms: 60_000, max_submissions: 10 },
+  }));
+  const loadedDeadline = await loadInputs(shortContestPath, 'examples/demo/agent.json');
+  const deadlineInputs = {
+    ...loadedDeadline,
+    contest: {
+      ...loadedDeadline.contest,
+      rules: { ...loadedDeadline.contest.rules, time_limit_ms: 250 },
+    },
+  };
+
+  let deadlineCancelCalled = false;
+  let deadlineInferAborted = false;
+  const settlingJudge = {
+    kind: 'codeforces',
+    settlementMs: 5_000,
+    async submit() {
+      return 'remote-sub-1';
+    },
+    async verdicts(ids) {
+      const m = new Map();
+      for (const id of ids) {
+        m.set(id, { remote_submission_id: id, verdict: 'accepted', raw_verdict: 'OK', score: 100, max_score: 100, final: true });
+      }
+      return m;
+    },
+  };
+  const deadlineGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+let seq = 1;
+const req = (op, params) => {
+  sendMsg({ v: 1, kind: 'req', req_id: 'r' + seq, seq: seq++, op, params });
+  return recvMsg();
+};
+req('session.init', { agent_name: 'deadline-agent', agent_version: '1' });
+const sub = req('judge.submit', { idempotency_key: 'sub-1', problem_id: 'A', language: 'cpp20', source: 'int main(){}' });
+if (!sub.ok) throw new Error('submit failed');
+// Stall in model.infer until contest time_limit_ms expires
+sendMsg({ v: 1, kind: 'req', req_id: 'r' + seq, seq: seq++, op: 'model.infer', params: { messages: [{ role: 'user', content: 'wait' }] } });
+setTimeout(() => process.exit(0), 5000);
+`);
+  const deadlineRes = await runBrokerFdSession({
+    inputs: deadlineInputs,
+    out,
+    image: IMAGE_SHA,
+    programJudge: settlingJudge,
+    signal: AbortSignal.timeout(10_000),
+    transport: deadlineGuest.transport,
+    guestExited: deadlineGuest.exited,
+    cancelGuest: async () => {
+      deadlineCancelCalled = true;
+      await deadlineGuest.cancel();
+    },
+    infer: async (_req, sig) => new Promise((_res, rej) => {
+      sig.addEventListener('abort', () => {
+        deadlineInferAborted = true;
+        rej(new Error('deadline aborted'));
+      }, { once: true });
+    }),
+  });
+  assert.equal(deadlineRes.status, 'completed');
+  assert.equal(deadlineRes.reason, 'time_limit');
+  assert.equal(deadlineRes.score, 100);
+  assert.equal(deadlineCancelCalled, true);
+  assert.equal(deadlineInferAborted, true);
+
+  // --- P1 #3a: Concurrent pipelined judge.submit requests with same idempotency_key (same payload & mismatched payload) ---
+  const remoteContestPath = join(out, 'remote-concurrent-contest.json');
+  await writeFile(remoteContestPath, JSON.stringify({
+    schema_version: 2,
+    contest_id: 'cf-concurrent-broker',
+    data_version: 1,
+    title: 'CF Concurrent Broker',
+    source: { name: 'Fixture' },
+    materials: { entrypoint: { kind: 'pdf', path: join(process.cwd(), 'examples/demo/problems.pdf') } },
+    problems: [{ id: 'A', max_points: 100 }],
+    judge: { kind: 'codeforces', contest_id: 2, handle: 'tester', languages: { cpp20: '54' } },
+    rules: { time_limit_ms: 60_000, max_submissions: 10 },
+  }));
+  const remoteInputs = await loadInputs(remoteContestPath, 'examples/demo/agent.json');
+
+  let concurrentSubmitCalls = 0;
+  const delayedRemoteJudge = {
+    kind: 'codeforces',
+    settlementMs: 5_000,
+    async submit() {
+      concurrentSubmitCalls++;
+      await new Promise(r => setTimeout(r, 60));
+      return `rem-${concurrentSubmitCalls}`;
+    },
+    async verdicts(ids) {
+      const m = new Map();
+      for (const id of ids) {
+        m.set(id, { remote_submission_id: id, verdict: 'accepted', raw_verdict: 'OK', score: 100, max_score: 100, final: true });
+      }
+      return m;
+    },
+  };
+  const pipelinedGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'init', seq: 1, op: 'session.init', params: { agent_name: 'pipe', agent_version: '1' } });
+const init = recvMsg();
+if (!init.ok) throw new Error('init failed');
+// Send 3 pipelined judge.submit frames back-to-back BEFORE reading any response!
+sendMsg({ v: 1, kind: 'req', req_id: 's1', seq: 2, op: 'judge.submit', params: { idempotency_key: 'same-key', problem_id: 'A', language: 'cpp20', source: 'int main(){return 0;}' } });
+sendMsg({ v: 1, kind: 'req', req_id: 's2', seq: 3, op: 'judge.submit', params: { idempotency_key: 'same-key', problem_id: 'A', language: 'cpp20', source: 'int main(){return 0;}' } });
+sendMsg({ v: 1, kind: 'req', req_id: 's3', seq: 4, op: 'judge.submit', params: { idempotency_key: 'same-key', problem_id: 'A', language: 'cpp20', source: 'int main(){return 1;}' } });
+const replies = [recvMsg(), recvMsg(), recvMsg()];
+const byId = Object.fromEntries(replies.map(r => [r.req_id, r]));
+if (!byId.s1?.ok || byId.s1.result.deduplicated !== false) throw new Error('bad s1: ' + JSON.stringify(byId.s1));
+if (!byId.s2?.ok || byId.s2.result.deduplicated !== true || byId.s2.result.submission_id !== byId.s1.result.submission_id) {
+  throw new Error('bad s2: ' + JSON.stringify(byId.s2));
+}
+if (byId.s3?.ok !== false || byId.s3.error?.code !== 'idempotency_conflict') {
+  throw new Error('bad s3: ' + JSON.stringify(byId.s3));
+}
+sendMsg({ v: 1, kind: 'req', req_id: 'fin', seq: 5, op: 'contest.finish', params: {} });
+const fin = recvMsg();
+if (!fin.ok) throw new Error('finish failed');
+process.exit(0);
+`);
+  const pipeRes = await runBrokerFdSession({
+    inputs: remoteInputs,
+    out,
+    image: IMAGE_SHA,
+    programJudge: delayedRemoteJudge,
+    signal: AbortSignal.timeout(10_000),
+    transport: pipelinedGuest.transport,
+    guestExited: pipelinedGuest.exited,
+    cancelGuest: pipelinedGuest.cancel,
+    infer: async () => assert.fail('must not infer'),
+  });
+  assert.equal(pipeRes.status, 'completed', JSON.stringify(pipelinedGuest.logs()));
+  assert.equal(pipeRes.score, 100);
+  assert.equal(concurrentSubmitCalls, 1, 'concurrent duplicate judge.submit must execute remote submit only once');
+
+  // --- P1 #3b: Queued remote judge.submit when earlier upload faults must NOT deadlock broker.close() ---
+  const faultStart = performance.now();
+  let faultedCalls = 0;
+  const faultFirstJudge = {
+    kind: 'codeforces',
+    settlementMs: 5_000,
+    async submit() {
+      faultedCalls++;
+      await new Promise(r => setTimeout(r, 30));
+      throw new JudgeInfrastructureError('submission_unconfirmed', 'First submit unconfirmed', { platform: 'codeforces' });
+    },
+    async verdicts() { return new Map(); },
+  };
+  const queuedFaultGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'init', seq: 1, op: 'session.init', params: { agent_name: 'qf', agent_version: '1' } });
+recvMsg();
+// Pipeline 2 distinct remote submissions; first faults and match.ts skips second!
+sendMsg({ v: 1, kind: 'req', req_id: 'q1', seq: 2, op: 'judge.submit', params: { idempotency_key: 'k1', problem_id: 'A', language: 'cpp20', source: 'int main(){return 1;}' } });
+sendMsg({ v: 1, kind: 'req', req_id: 'q2', seq: 3, op: 'judge.submit', params: { idempotency_key: 'k2', problem_id: 'A', language: 'cpp20', source: 'int main(){return 2;}' } });
+const r1 = recvMsg();
+const r2 = recvMsg();
+if (r1.ok !== false || r2.ok !== false) throw new Error('Expected both queued submits to fail cleanly');
+process.exit(0);
+`);
+  const queuedFaultRes = await runBrokerFdSession({
+    inputs: remoteInputs,
+    out,
+    image: IMAGE_SHA,
+    programJudge: faultFirstJudge,
+    signal: AbortSignal.timeout(10_000),
+    transport: queuedFaultGuest.transport,
+    guestExited: queuedFaultGuest.exited,
+    cancelGuest: queuedFaultGuest.cancel,
+    infer: async () => assert.fail('must not infer'),
+  });
+  assert.equal(queuedFaultRes.status, 'void');
+  assert.equal(queuedFaultRes.reason, 'judge_error');
+  assert.equal(faultedCalls, 1);
+  assert.ok(performance.now() - faultStart < 2_500, 'broker.close() must settle cleanly without deadlocking on pendingDeliveries');
+
+  // --- P1 #5a: Oversized model.infer response (> 512 KiB) fails closed with zero unhandled rejections ---
+  const unhandled = [];
+  const onUnhandled = err => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const oversizedReplyGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'r1', seq: 1, op: 'session.init', params: { agent_name: 'big', agent_version: '1' } });
+recvMsg();
+sendMsg({ v: 1, kind: 'req', req_id: 'r2', seq: 2, op: 'model.infer', params: { messages: [{ role: 'user', content: 'huge' }] } });
+setTimeout(() => process.exit(0), 5000);
+`);
+    const bigRes = await runBrokerFdSession({
+      inputs: baseInputs,
+      out,
+      image: IMAGE_SHA,
+      signal: AbortSignal.timeout(10_000),
+      transport: oversizedReplyGuest.transport,
+      guestExited: oversizedReplyGuest.exited,
+      cancelGuest: oversizedReplyGuest.cancel,
+      infer: async () => ({
+        model: baseInputs.profile.model,
+        text: 'A'.repeat(BROKER_FD_MAX_PAYLOAD_BYTES + 1024),
+        finish_reason: 'stop',
+      }),
+    });
+    assert.equal(bigRes.status, 'void');
+    assert.equal(bigRes.reason, 'sandbox_protocol_error');
+    assert.equal(unhandled.length, 0, 'oversized outbound broker frame must never cause unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  // --- P1 #5b: Split-stream writable 'error' event fails closed cleanly without crashing Node ---
+  const splitRead = new PassThrough();
+  const splitWrite = new PassThrough();
+  const splitBroker = attachHostBroker(
+    { readable: splitRead, writable: splitWrite },
+    {
+      inputs: baseInputs,
+      runId: 'split-run-1',
+      event: () => {},
+      infer: async () => ({ model: baseInputs.profile.model, text: 'ok', finish_reason: 'stop' }),
+      signal: new AbortController().signal,
+    },
+  );
+  splitWrite.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' }));
+  const splitOutcome = await splitBroker.terminal;
+  assert.deepEqual(splitOutcome, { status: 'void', reason: 'sandbox_exited' });
+  await splitBroker.close();
+
+  // --- P1 #6: Race between guestExited(0) and truncated trailing bytes -> MUST be void (sandbox_protocol_error) ---
+  const raceGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'r1', seq: 1, op: 'session.init', params: { agent_name: 'racer', agent_version: '1' } });
+recvMsg();
+// Write a truncated frame header + partial body and immediately exit 0!
+const corrupt = Buffer.from([0x20, 0x00, 0x00, 0x00, 0x7b, 0x22]);
+writeAll(corrupt);
+process.exit(0);
+`);
+  const raceRes = await runBrokerFdSession({
+    inputs: baseInputs,
+    out,
+    image: IMAGE_SHA,
+    signal: AbortSignal.timeout(10_000),
+    transport: raceGuest.transport,
+    guestExited: raceGuest.exited,
+    cancelGuest: raceGuest.cancel,
+    infer: async () => assert.fail('must not infer'),
+  });
+  assert.equal(raceRes.status, 'void');
+  assert.equal(raceRes.reason, 'sandbox_protocol_error');
+  assert.equal(raceRes.score, null);
+
+  // --- Hardening #10: createBrokerRelayInfer forwards locked_service_tier ---
+  let capturedBody;
+  let capturedAuth;
+  const relayInfer = createBrokerRelayInfer({
+    baseUrl: 'http://127.0.0.1:9999/v1',
+    apiKey: 'secret-relay-token',
+    model: 'gpt-5.3-codex',
+    fetchImpl: async (_url, init) => {
+      capturedAuth = init.headers.authorization;
+      capturedBody = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          id: 'resp-1',
+          model: 'gpt-5.3-codex',
+          choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const relayOut = await relayInfer(
+    {
+      turn: 1,
+      model: 'gpt-5.3-codex',
+      messages: [{ role: 'user', content: 'hi' }],
+      locked_max_output_tokens: 1024,
+      locked_reasoning_effort: 'high',
+      locked_service_tier: 'priority',
+    },
+    new AbortController().signal,
+  );
+  assert.equal(relayOut.text, 'done');
+  assert.equal(capturedAuth, 'Bearer secret-relay-token');
+  assert.equal(capturedBody.service_tier, 'priority');
+  assert.equal(capturedBody.reasoning_effort, 'high');
 });

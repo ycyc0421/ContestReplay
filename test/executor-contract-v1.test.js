@@ -243,6 +243,20 @@ test('locked binary codecs: 72B ExecutionReceipt, 56B DomainCpuStats, and VexelO
   assert.equal(sharedProjected.cpu.domain_run_ns.value, null);
   assert.equal(sharedProjected.cpu.domain_ready_wait_ns.status, 'unknown');
 
+  // Hardening #7: float clock_khz in (0, 1) must NOT throw RangeError: Division by zero
+  const subOneKhz = projectVexelReceiptToTelemetry({
+    run_id: randomUUID(),
+    sandbox_instance_id: 'vm-float-khz',
+    topology: 'vm_1to1',
+    receipt: receiptInput,
+    cpuStats: cpuInput,
+    clock_khz: 0.5,
+  });
+  assert.equal(subOneKhz.cpu.clock_khz.status, 'unknown');
+  assert.equal(subOneKhz.cpu.clock_khz.value, null);
+  assert.equal(subOneKhz.cpu.domain_run_ns.status, 'unknown');
+  assert.equal(subOneKhz.cpu.domain_ready_wait_ns.status, 'unknown');
+
   // Crash projection uses unavailable_crash with value === null (no fake zero)
   const crashProj = buildCrashTelemetryProjection({
     run_id: randomUUID(),
@@ -383,6 +397,40 @@ test('locked 40B VxCrFrameHeader, crc32_ieee, and 64 KiB chunk reassembler (524,
     session_domain_id: 9n,
     seq: s++,
   }, Buffer.alloc(5))), VxCrProtocolError);
+
+  // Hardening #8: bound max chunk count (reject 0-byte STREAM_CHUNK spam) + hasTrailingBytes / hasIncompleteStreams
+  const spamR = new VxCrChunkReassembler({ initialSeq: 1n, maxChunksPerStream: 4 });
+  assert.equal(spamR.hasTrailingBytes(), false);
+  assert.equal(spamR.hasIncompleteStreams(), false);
+  for (let i = 1n; i <= 3n; i++) {
+    spamR.pushBytes(encodeVxCrFrame({
+      msg_type: VXCR_MSG_TYPE.BROKER_IPC_MSG,
+      flags: VXCR_FLAG_STREAM_CHUNK,
+      boot_id: bootId,
+      session_domain_id: 11n,
+      seq: i,
+    }, Buffer.alloc(0)));
+  }
+  assert.equal(spamR.hasIncompleteStreams(), true);
+  // 4th non-EOF chunk reaches maxChunksPerStream=4; 5th exceeds cap => fail-closed!
+  spamR.pushBytes(encodeVxCrFrame({
+    msg_type: VXCR_MSG_TYPE.BROKER_IPC_MSG,
+    flags: VXCR_FLAG_STREAM_CHUNK,
+    boot_id: bootId,
+    session_domain_id: 11n,
+    seq: 4n,
+  }, Buffer.alloc(0)));
+  assert.throws(() => spamR.pushBytes(encodeVxCrFrame({
+    msg_type: VXCR_MSG_TYPE.BROKER_IPC_MSG,
+    flags: VXCR_FLAG_STREAM_CHUNK | VXCR_FLAG_STREAM_EOF,
+    boot_id: bootId,
+    session_domain_id: 11n,
+    seq: 5n,
+  }, Buffer.alloc(0))), VxCrProtocolError);
+
+  const trailingR = new VxCrChunkReassembler({ initialSeq: 1n });
+  trailingR.pushBytes(rawHello.subarray(0, 12));
+  assert.equal(trailingR.hasTrailingBytes(), true);
 });
 
 test('MetricSample no-fake-zero invariant, Docker v1 projection, and results.json v4 anti-mixing', () => {
@@ -856,4 +904,172 @@ test('fault, cancel, SandboxCleanupError queue halt, reconcile (alive/stopped/un
   assert.deepEqual(outcome.affected_session_domain_ids, ['101', '102']);
   assert.equal(coord.listCoResident('vm-A').length, 0);
   assert.equal(coord.listCoResident('vm-B').length, 1);
+
+  // 8. P1 #4: DockerExecutor bounds buffered stdout/stderr chunks while preserving all lifecycle events
+  let emitStdout;
+  let emitStderr;
+  let resolveBoundedExit;
+  const boundedExec = new DockerExecutor({
+    dockerServerVersion: async () => '27.0.0',
+    maxOutputBufferBytes: 1024,
+    maxOutputBufferEvents: 4,
+    createContainer: async () => '9'.repeat(64),
+    attachContainer: (_id, _cid, opts) => {
+      emitStdout = opts.onStdout;
+      emitStderr = opts.onStderr;
+      return {
+        input: new PassThrough(),
+        frames: (async function* () {})(),
+        exited: new Promise(r => { resolveBoundedExit = r; }),
+        stop: async () => {},
+        close: async () => {},
+        cleanupStreams: () => {},
+      };
+    },
+    removeContainer: async () => {},
+  });
+  const prepBounded = await boundedExec.prepare({
+    run_id: randomUUID(),
+    harness: 'codex',
+    harness_version: '0.170.0',
+    image_or_rootfs: IMAGE_A,
+    pdf_path: '/tmp/sample.pdf',
+    protocol_fingerprint: PROTO_SHA,
+    resource_limits: { memory: '256m', cpus: '1', pids: 64, workspace: '32m' },
+  }, new AbortController().signal);
+  await boundedExec.start(prepBounded.handle, {}, new AbortController().signal);
+  // Flood 100 chunks x 256 B = 25 KiB with no active subscriber
+  for (let i = 0; i < 50; i++) {
+    emitStdout(Buffer.alloc(256, 0x41));
+    emitStderr(Buffer.alloc(256, 0x42));
+  }
+  resolveBoundedExit(0);
+  await new Promise(r => setImmediate(r));
+  await boundedExec.destroy(prepBounded.handle);
+  // Re-test with a consumer reading before destroy (destroy removes session map entry):
+  const boundedExec2 = new DockerExecutor({
+    dockerServerVersion: async () => '27.0.0',
+    maxOutputBufferBytes: 1024,
+    maxOutputBufferEvents: 4,
+    createContainer: async () => '8'.repeat(64),
+    attachContainer: (_id, _cid, opts) => {
+      emitStdout = opts.onStdout;
+      emitStderr = opts.onStderr;
+      return {
+        input: new PassThrough(),
+        frames: (async function* () {})(),
+        exited: new Promise(r => { resolveBoundedExit = r; }),
+        stop: async () => {},
+        close: async () => {},
+        cleanupStreams: () => {},
+      };
+    },
+    removeContainer: async () => {},
+  });
+  const prepBounded2 = await boundedExec2.prepare({
+    run_id: randomUUID(),
+    harness: 'codex',
+    harness_version: '0.170.0',
+    image_or_rootfs: IMAGE_A,
+    pdf_path: '/tmp/sample.pdf',
+    protocol_fingerprint: PROTO_SHA,
+    resource_limits: { memory: '256m', cpus: '1', pids: 64, workspace: '32m' },
+  }, new AbortController().signal);
+  await boundedExec2.start(prepBounded2.handle, {}, new AbortController().signal);
+  for (let i = 0; i < 50; i++) {
+    emitStdout(Buffer.alloc(256, 0x41));
+    emitStderr(Buffer.alloc(256, 0x42));
+  }
+  resolveBoundedExit(0);
+  await new Promise(r => setImmediate(r));
+  const collectedEvents = [];
+  const evAbort = new AbortController();
+  const evLoop = (async () => {
+    for await (const ev of boundedExec2.events(prepBounded2.handle, { signal: evAbort.signal })) {
+      collectedEvents.push(ev);
+      if (ev.type === 'state_changed' && ev.state === 'terminal') break;
+    }
+  })();
+  await boundedExec2.destroy(prepBounded2.handle);
+  await evLoop;
+  const outputEvents = collectedEvents.filter(e => e.type === 'stdout' || e.type === 'stderr');
+  const outputBytes = outputEvents.reduce((sum, e) => sum + e.chunk.byteLength, 0);
+  assert.ok(outputEvents.length <= 4, `expected <= 4 buffered output events, got ${outputEvents.length}`);
+  assert.ok(outputBytes <= 1024, `expected <= 1024 buffered output bytes, got ${outputBytes}`);
+  const lifecycleStatesSeen = collectedEvents.filter(e => e.type === 'state_changed').map(e => e.state);
+  assert.deepEqual(lifecycleStatesSeen, ['preparing', 'running', 'terminal']);
+  assert.ok(collectedEvents.some(e => e.type === 'exited' && e.exit_code === 0));
+
+  // 9. Hardening #11: non-Docker collect() failure falls back to unavailable_crash AND unreached settle_ms is absent (not fake 0)
+  const crashCollectExec = {
+    async describe() {
+      return {
+        backend: 'vexelos-vm',
+        backend_version: '0.1.0',
+        abi_profile: 'vexelos-x86_64-musl-abi-v1',
+        platform: 'linux/x64',
+        capabilities: {
+          multi_session_shared_host: false,
+          execution_receipt_v1: true,
+          domain_cpu_stats_v1: true,
+          host_cpu_steal: true,
+          reconcile_after_restart: true,
+          broker_fd_v1: true,
+          uds_channels: false,
+          graceful_stop_signal: true,
+          session_archive_stream: false,
+          max_concurrent_sessions: 1,
+        },
+      };
+    },
+    async prepare(spec) {
+      const handle = {
+        backend: 'vexelos-vm',
+        run_id: spec.run_id,
+        sandbox_instance_id: 'vm-crash-1',
+        session_domain_id: '42',
+        topology: 'vm_1to1',
+        prepared_at: new Date().toISOString(),
+      };
+      const fingerprint = computeEnvironmentFingerprint({
+        backend: 'vexelos-vm',
+        backend_version: '0.1.0',
+        kernel_sha: KERNEL_A,
+        image_or_rootfs_sha: spec.image_or_rootfs,
+        abi_profile: 'vexelos-x86_64-musl-abi-v1',
+        topology: 'vm_1to1',
+        harness_version: spec.harness_version,
+        toolchain_version: null,
+        resource_limits: spec.resource_limits,
+        protocol_fingerprint: spec.protocol_fingerprint,
+      });
+      return { handle, fingerprint, prepare_ms: 5 };
+    },
+    async start(h) {
+      const w = createMockBuiltinWorkerStream({ exitCode: 0 });
+      return { handle: h, started_at: new Date().toISOString(), input: w.input, frames: w.frames, exited: w.exited };
+    },
+    async *events() {},
+    async cancel() {},
+    async collect() {
+      throw new Error('QEMU crashed before terminal receipt');
+    },
+    async destroy(h) {
+      return { confirmed: true, handle: h, destroyed_at: new Date().toISOString() };
+    },
+    async reconcile() { return { results: [] }; },
+  };
+  const crashCollectRes = await runBench(inputs, {
+    out: tmp,
+    image: IMAGE_A,
+    executor: crashCollectExec,
+    infer: async () => ({ model, status: 'completed', output: [{ type: 'function_call', call_id: 'f1', name: 'finish', arguments: '{}' }] }),
+    signal: new AbortController().signal,
+  });
+  const crashRunMeta = JSON.parse(await readFile(join(crashCollectRes.directory, 'run.json'), 'utf8'));
+  assert.equal(crashRunMeta.execution_telemetry.resources.exit_code.status, 'unavailable_crash');
+  assert.equal(crashRunMeta.execution_telemetry.resources.exit_code.value, null);
+  assert.equal(crashRunMeta.execution_telemetry.receipt.receipt_sha256.status, 'unavailable_crash');
+  assert.equal(crashRunMeta.execution_telemetry.wall_clock.settle_ms.status, 'absent');
+  assert.equal(crashRunMeta.execution_telemetry.wall_clock.settle_ms.value, null);
 });

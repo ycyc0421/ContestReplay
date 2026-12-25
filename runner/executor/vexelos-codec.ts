@@ -240,9 +240,10 @@ export function projectVexelReceiptToTelemetry(input: ProjectVexelReceiptInput):
   const receiptSha = input.receipt_sha256
     ?? `sha256:${createHash('sha256').update(rawReceiptBytes).update(rawCpuBytes).digest('hex')}`;
 
-  const validClockKhz = typeof input.clock_khz === 'number' && Number.isFinite(input.clock_khz) && input.clock_khz > 0
+  const truncatedClockKhz = typeof input.clock_khz === 'number' && Number.isFinite(input.clock_khz)
     ? Math.trunc(input.clock_khz)
-    : null;
+    : 0;
+  const validClockKhz = truncatedClockKhz > 0 ? truncatedClockKhz : null;
 
   const oomHit = Boolean(receipt.flags & RECEIPT_FLAG_OOM_HIT);
   const resolvedOomScope: OomScope = input.oom_scope !== undefined
@@ -537,10 +538,13 @@ export interface ReassembledVxCrMessage {
   payload: Buffer;
 }
 
+export const VXCR_MAX_STREAM_CHUNKS = 512;
+
 interface ActiveStreamBuffer {
   msg_type: VxCrMsgType;
   first_seq: bigint;
   chunks: Buffer[];
+  chunkCount: number;
   totalBytes: number;
 }
 
@@ -550,18 +554,29 @@ interface ActiveStreamBuffer {
  * - Strict +1 monotonic connection-level `seq` per direction
  * - Consistent `boot_id` across frames once locked
  * - Non-interleaving of multi-chunk streams per `session_domain_id`
+ * - Bounded chunk count per active stream (prevents unbounded 0-byte STREAM_CHUNK spam)
  * - Hard 524,292-byte (512 KiB + 4B) reassembly cap
  */
 export class VxCrChunkReassembler {
   private pending: Buffer = Buffer.alloc(0);
   private expectedSeq: bigint;
   private lockedBootId: bigint | null;
+  private readonly maxChunksPerStream: number;
   private readonly activeBySession = new Map<bigint, ActiveStreamBuffer>();
   private poisoned = false;
 
-  constructor(opts: { initialSeq?: bigint; expectedBootId?: bigint | null } = {}) {
+  constructor(opts: { initialSeq?: bigint; expectedBootId?: bigint | null; maxChunksPerStream?: number } = {}) {
     this.expectedSeq = opts.initialSeq ?? 1n;
     this.lockedBootId = opts.expectedBootId ?? null;
+    this.maxChunksPerStream = Math.max(1, Math.floor(opts.maxChunksPerStream ?? VXCR_MAX_STREAM_CHUNKS));
+  }
+
+  hasTrailingBytes(): boolean {
+    return this.pending.length > 0;
+  }
+
+  hasIncompleteStreams(): boolean {
+    return this.activeBySession.size > 0;
   }
 
   private fail(message: string): never {
@@ -663,6 +678,12 @@ export class VxCrChunkReassembler {
           `VXCR stream interleaving forbidden on session_domain_id=${header.session_domain_id} (active msg_type=0x${active.msg_type.toString(16)}, incoming=0x${header.msg_type.toString(16)})`,
         );
       }
+      const nextChunkCount = active.chunkCount + 1;
+      if (nextChunkCount > this.maxChunksPerStream) {
+        this.fail(
+          `VXCR stream chunk count ${nextChunkCount} exceeds max ${this.maxChunksPerStream} on session_domain_id=${header.session_domain_id}`,
+        );
+      }
       const nextBytes = active.totalBytes + payload.byteLength;
       if (nextBytes > VXCR_MAX_REASSEMBLED_BYTES) {
         this.fail(
@@ -670,6 +691,7 @@ export class VxCrChunkReassembler {
         );
       }
       active.chunks.push(payload);
+      active.chunkCount = nextChunkCount;
       active.totalBytes = nextBytes;
       if (!isEof) return null;
 
@@ -699,10 +721,16 @@ export class VxCrChunkReassembler {
         payload,
       };
     }
+    if (1 >= this.maxChunksPerStream) {
+      this.fail(
+        `VXCR stream chunk count exceeds max ${this.maxChunksPerStream} on session_domain_id=${header.session_domain_id}`,
+      );
+    }
     this.activeBySession.set(header.session_domain_id, {
       msg_type: header.msg_type,
       first_seq: header.seq,
       chunks: [payload],
+      chunkCount: 1,
       totalBytes: payload.byteLength,
     });
     return null;

@@ -246,6 +246,30 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     );
     expect(crossBackend.status).toBe('mismatch');
     expect(crossBackend.reasons.map(r => r.code)).toEqual(['environment_mismatch']);
+
+    const diffProtocolId = verifyRunConsistency(
+      makeRun({
+        run_id: '30000000-0000-4000-8000-000000000005',
+        source: 'imported',
+        agent_id: 'diff-proto-id',
+        protocol_id: 'broker-fd-v1',
+      }),
+      baselines,
+    );
+    expect(diffProtocolId.status).toBe('mismatch');
+    expect(diffProtocolId.reasons.map(r => r.code)).toEqual(['protocol_mismatch']);
+
+    const diffProtocolVersion = verifyRunConsistency(
+      makeRun({
+        run_id: '30000000-0000-4000-8000-000000000006',
+        source: 'imported',
+        agent_id: 'diff-proto-ver',
+        protocol_version: 2,
+      }),
+      baselines,
+    );
+    expect(diffProtocolVersion.status).toBe('mismatch');
+    expect(diffProtocolVersion.reasons.map(r => r.code)).toEqual(['protocol_mismatch']);
   });
 
   it('implements Policy C grouped view with lossless expandable variants and Policy A flat view', () => {

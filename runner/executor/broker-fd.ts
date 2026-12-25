@@ -278,6 +278,7 @@ export function createBrokerRelayInfer(opts: {
       max_tokens: req.locked_max_output_tokens,
       ...(req.locked_temperature !== undefined ? { temperature: req.locked_temperature } : {}),
       ...(req.locked_reasoning_effort !== undefined ? { reasoning_effort: req.locked_reasoning_effort } : {}),
+      ...(req.locked_service_tier !== undefined ? { service_tier: req.locked_service_tier } : {}),
     };
     const response = await fetchFn(`${base}/chat/completions`, {
       method: 'POST',
@@ -327,6 +328,7 @@ export interface HostBrokerOptions {
   onTerminal?: (outcome: { status: 'completed' | 'void'; reason: string }) => void;
   now?: () => number;
   signal: AbortSignal;
+  deadlineSignal?: AbortSignal;
 }
 
 export interface HostBrokerStats {
@@ -344,14 +346,15 @@ export interface HostBrokerHandle {
   readonly sessionId: string;
   readonly match: ReturnType<typeof match>;
   readonly terminal: Promise<{ status: 'completed' | 'void'; reason: string }>;
+  hasProtocolError(): boolean;
+  drainReadable(timeoutMs?: number): Promise<void>;
   stats(): HostBrokerStats;
   close(): Promise<void>;
 }
 
-interface CachedSubmissionEntry {
+interface IdempotencyRecord {
   payloadSha256: string;
-  submission_id?: string;
-  verdict: string;
+  resultPromise: Promise<{ submission_id?: string; verdict: string }>;
 }
 
 function submitPayloadSha256(params: z.infer<typeof judgeSubmitParamsSchema>): string {
@@ -397,20 +400,34 @@ export function attachHostBroker(
     resolveTerminal = resolve;
   });
 
-  const endSession = (status: 'completed' | 'void', reason: string) => {
-    if (terminalResolved) return;
-    terminalResolved = true;
-    closedForWork = true;
-    contestMatch.close();
-    opts.onTerminal?.({ status, reason });
-    resolveTerminal({ status, reason });
-  };
+  const sessionAbort = new AbortController();
 
   // Track remote submit deliveries so uncertain submits fail closed immediately without blind retry.
   const pendingDeliveries: Array<{
     resolve: () => void;
     reject: (err: unknown) => void;
   }> = [];
+
+  const rejectAllPendingDeliveries = (err: unknown) => {
+    while (pendingDeliveries.length > 0) {
+      const waiter = pendingDeliveries.shift()!;
+      waiter.reject(err);
+    }
+  };
+
+  let contestMatch!: ReturnType<typeof match>;
+
+  const endSession = (status: 'completed' | 'void', reason: string) => {
+    if (terminalResolved) return;
+    terminalResolved = true;
+    closedForWork = true;
+    contestMatch?.close();
+    sessionAbort.abort();
+    rejectAllPendingDeliveries(new Error(`Broker session ended (${reason}) before remote submission was delivered`));
+    opts.onTerminal?.({ status, reason });
+    resolveTerminal({ status, reason });
+  };
+
   const wrappedJudge: AnyProgramJudge | undefined = opts.programJudge
     ? {
         ...opts.programJudge,
@@ -429,8 +446,11 @@ export function attachHostBroker(
       } as AnyProgramJudge
     : undefined;
 
-  const contestMatch = match(opts.inputs, opts.event, wrappedJudge, now, undefined, {
-    onFault: () => endSession('void', 'judge_error'),
+  contestMatch = match(opts.inputs, opts.event, wrappedJudge, now, undefined, {
+    onFault: err => {
+      rejectAllPendingDeliveries(err ?? new Error('Judge faulted before submission delivery'));
+      endSession('void', 'judge_error');
+    },
   });
 
   const decoder = new BrokerFrameDecoder();
@@ -442,7 +462,7 @@ export function attachHostBroker(
   let inFlightTotal = 0;
   let inFlightModelInfer = 0;
   const activeReqIds = new Set<string>();
-  const idempotencyCache = new Map<string, CachedSubmissionEntry>();
+  const idempotencyCache = new Map<string, IdempotencyRecord>();
   const activeTasks = new Set<Promise<void>>();
 
   // Telemetry counters (strictly host-measured; diag.event never participates in scoring)
@@ -485,7 +505,13 @@ export function attachHostBroker(
       op,
       ...(payload.ok ? { ok: true, result: payload.result } : { ok: false, error: payload.error }),
     };
-    const encoded = encodeBrokerFrame(envelope);
+    let encoded: Buffer;
+    try {
+      encoded = encodeBrokerFrame(envelope);
+    } catch (err) {
+      failClosedProtocol(err instanceof Error ? err.message : 'Outbound broker frame exceeds protocol limits');
+      return Promise.resolve();
+    }
     writeChain = writeChain.then(
       () =>
         new Promise<void>(resolveWrite => {
@@ -493,7 +519,12 @@ export function attachHostBroker(
             resolveWrite();
             return;
           }
-          writable.write(encoded, () => resolveWrite());
+          writable.write(encoded, err => {
+            if (err && !terminalResolved && !protocolFailed) {
+              endSession('void', 'sandbox_exited');
+            }
+            resolveWrite();
+          });
         }),
     );
     return writeChain;
@@ -627,7 +658,12 @@ export function attachHostBroker(
         const profile = opts.inputs.profile;
         opts.event({ type: 'model_request', turn, model: profile.model });
         const turnStart = now();
-        const apiSignal = AbortSignal.any([opts.signal, AbortSignal.timeout(requestTimeoutMs)]);
+        const apiSignal = AbortSignal.any([
+          opts.signal,
+          sessionAbort.signal,
+          ...(opts.deadlineSignal ? [opts.deadlineSignal] : []),
+          AbortSignal.timeout(requestTimeoutMs),
+        ]);
         let inferResult: BrokerModelInferResult;
         try {
           inferResult = await opts.infer(
@@ -650,7 +686,7 @@ export function attachHostBroker(
         } catch (err) {
           const durationMs = Math.max(0, Math.round(now() - turnStart));
           modelWaitMs += durationMs;
-          if (!opts.signal.aborted && !closedForWork) {
+          if (!opts.signal.aborted && !sessionAbort.signal.aborted && !closedForWork) {
             endSession('void', 'model_request_failed');
           }
           await sendResponse(reqId, op, {
@@ -735,14 +771,27 @@ export function attachHostBroker(
             });
             return;
           }
-          await sendResponse(reqId, op, {
-            ok: true,
-            result: {
-              ...(existing.submission_id !== undefined ? { submission_id: existing.submission_id } : {}),
-              verdict: existing.verdict,
-              deduplicated: true,
-            },
-          });
+          try {
+            const cached = await existing.resultPromise;
+            await sendResponse(reqId, op, {
+              ok: true,
+              result: {
+                ...(cached.submission_id !== undefined ? { submission_id: cached.submission_id } : {}),
+                verdict: cached.verdict,
+                deduplicated: true,
+              },
+            });
+          } catch (err) {
+            const isUnconfirmed = err instanceof JudgeInfrastructureError && err.code === 'submission_unconfirmed';
+            await sendResponse(reqId, op, {
+              ok: false,
+              error: {
+                code: isUnconfirmed ? 'submission_unconfirmed' : 'judge_error',
+                message: err instanceof Error ? err.message : 'Remote submission could not be confirmed',
+                retryable: false,
+              },
+            });
+          }
           return;
         }
 
@@ -753,6 +802,17 @@ export function attachHostBroker(
           });
           return;
         }
+
+        // Synchronously reserve idempotency_key BEFORE any await so concurrent pipelined
+        // judge.submit requests with the same key deduplicate or report idempotency_conflict cleanly.
+        let resolveEntry!: (val: { submission_id?: string; verdict: string }) => void;
+        let rejectEntry!: (err: unknown) => void;
+        const resultPromise = new Promise<{ submission_id?: string; verdict: string }>((res, rej) => {
+          resolveEntry = res;
+          rejectEntry = rej;
+        });
+        void resultPromise.catch(() => {});
+        idempotencyCache.set(key, { payloadSha256: payloadHash, resultPromise });
 
         let deliveryPromise: Promise<void> | undefined;
         if (wrappedJudge && 'source' in parsed.data) {
@@ -778,6 +838,7 @@ export function attachHostBroker(
               await deliveryPromise;
             } catch (err) {
               // Uncertain or failed remote submit: NEVER blind retry, NEVER return WA -> void (judge_error).
+              rejectEntry(err);
               endSession('void', 'judge_error');
               const isUnconfirmed = err instanceof JudgeInfrastructureError && err.code === 'submission_unconfirmed';
               await sendResponse(reqId, op, {
@@ -793,18 +854,17 @@ export function attachHostBroker(
           }
         }
 
-        const entry: CachedSubmissionEntry = {
-          payloadSha256: payloadHash,
+        const entry = {
           ...(submitted.submission_id !== undefined ? { submission_id: submitted.submission_id } : {}),
           verdict: submitted.verdict,
         };
-        idempotencyCache.set(key, entry);
+        resolveEntry(entry);
 
         await sendResponse(reqId, op, {
           ok: true,
           result: {
-            ...(submitted.submission_id !== undefined ? { submission_id: submitted.submission_id } : {}),
-            verdict: submitted.verdict,
+            ...(entry.submission_id !== undefined ? { submission_id: entry.submission_id } : {}),
+            verdict: entry.verdict,
             deduplicated: false,
           },
         });
@@ -841,7 +901,9 @@ export function attachHostBroker(
         return;
       }
     } finally {
-      toolLatenciesMs.push(Math.max(0, Math.round(now() - startMs)));
+      if (op === 'judge.submit' || op === 'judge.status' || op === 'contest.finish') {
+        toolLatenciesMs.push(Math.max(0, Math.round(now() - startMs)));
+      }
       inFlightTotal--;
       if (op === 'model.infer') inFlightModelInfer--;
       activeReqIds.delete(reqId);
@@ -920,9 +982,27 @@ export function attachHostBroker(
     inFlightTotal++;
     if (op === 'model.infer') inFlightModelInfer++;
 
-    const task = handleRequest(reqId, op as Exclude<BrokerOp, 'diag.event'>, raw.params ?? {});
+    const task = handleRequest(reqId, op as Exclude<BrokerOp, 'diag.event'>, raw.params ?? {}).catch(err => {
+      if (err instanceof BrokerProtocolError) {
+        failClosedProtocol(err.message);
+      } else {
+        opts.event({ type: 'broker_internal_error', reason: err instanceof Error ? err.message : String(err) });
+        endSession('void', 'runner_error');
+      }
+    });
     activeTasks.add(task);
     void task.finally(() => activeTasks.delete(task));
+  };
+
+  let readableFinished = false;
+  let resolveReadableDone!: () => void;
+  const readableDone = new Promise<void>(resolve => {
+    resolveReadableDone = resolve;
+  });
+  const markReadableDone = () => {
+    if (readableFinished) return;
+    readableFinished = true;
+    resolveReadableDone();
   };
 
   readable.on('data', (chunk: Buffer) => {
@@ -944,13 +1024,30 @@ export function attachHostBroker(
     if (!protocolFailed && decoder.hasTrailingBytes()) {
       failClosedProtocol('Truncated trailing broker frame at EOF');
     }
+    markReadableDone();
+  });
+
+  readable.on('close', () => {
+    if (!protocolFailed && decoder.hasTrailingBytes()) {
+      failClosedProtocol('Truncated trailing broker frame at close');
+    }
+    markReadableDone();
   });
 
   readable.on('error', () => {
+    markReadableDone();
     if (!terminalResolved && !protocolFailed) {
       endSession('void', 'sandbox_exited');
     }
   });
+
+  if ((writable as unknown) !== (readable as unknown)) {
+    writable.on('error', () => {
+      if (!terminalResolved && !protocolFailed) {
+        endSession('void', 'sandbox_exited');
+      }
+    });
+  }
 
   const onAbort = () => {
     if (!terminalResolved) {
@@ -960,10 +1057,31 @@ export function attachHostBroker(
   if (opts.signal.aborted) onAbort();
   else opts.signal.addEventListener('abort', onAbort, { once: true });
 
+  const onDeadline = () => {
+    if (!terminalResolved) {
+      endSession('completed', 'time_limit');
+    }
+  };
+  if (opts.deadlineSignal) {
+    if (opts.deadlineSignal.aborted) onDeadline();
+    else opts.deadlineSignal.addEventListener('abort', onDeadline, { once: true });
+  }
+
   return {
     sessionId,
     match: contestMatch,
     terminal,
+    hasProtocolError: () => protocolFailed,
+    async drainReadable(timeoutMs = 250) {
+      if (readableFinished || protocolFailed || readable.readableEnded || readable.destroyed) return;
+      await Promise.race([
+        readableDone,
+        new Promise<void>(resolveTimeout => {
+          const t = setTimeout(resolveTimeout, timeoutMs);
+          t.unref();
+        }),
+      ]);
+    },
     stats: () => ({
       model_turns: modelTurns,
       model_wait_ms: Math.round(modelWaitMs),
@@ -976,7 +1094,10 @@ export function attachHostBroker(
     }),
     async close() {
       opts.signal.removeEventListener('abort', onAbort);
+      opts.deadlineSignal?.removeEventListener('abort', onDeadline);
       closedForWork = true;
+      sessionAbort.abort();
+      rejectAllPendingDeliveries(new Error('Broker closed before remote submission was delivered'));
       await Promise.allSettled([...activeTasks, writeChain]);
       diagRedactor.end();
       if (diagLineBuffer.trim().length > 0) {
@@ -1115,7 +1236,6 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
   };
 
   const deadline = new AbortController();
-  const combinedSignal = AbortSignal.any([opts.signal, deadline.signal]);
   const broker = attachHostBroker(opts.transport, {
     inputs: opts.inputs,
     runId,
@@ -1130,7 +1250,8 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
     onDiagLine: line => {
       if (!diagStream.destroyed) diagStream.write(line + '\n');
     },
-    signal: combinedSignal,
+    signal: opts.signal,
+    deadlineSignal: deadline.signal,
   });
   elapsed = broker.match.elapsed;
 
@@ -1141,7 +1262,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
   let status: 'completed' | 'void' = 'void';
   let reason = 'runner_error';
   let exitCode: number | null = null;
-  let settleMs = 0;
+  let settleMs: number | null = null;
   let telemetry!: TelemetryProjectionV1;
 
   try {
@@ -1159,7 +1280,22 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
     status = outcome.status;
     reason = outcome.reason;
 
-    if (reason === 'sandbox_protocol_error' || reason === 'judge_error' || reason === 'interrupted') {
+    // Drain any already-queued bytes / EOF on readable before finalizing agent_ended,
+    // so corrupt or truncated trailing frames from a guest exiting 0 always fail closed.
+    if (reason === 'agent_ended' && !broker.hasProtocolError()) {
+      await broker.drainReadable(250);
+    }
+    if (broker.hasProtocolError()) {
+      status = 'void';
+      reason = 'sandbox_protocol_error';
+    }
+
+    if (
+      reason === 'sandbox_protocol_error' ||
+      reason === 'judge_error' ||
+      reason === 'interrupted' ||
+      reason === 'time_limit'
+    ) {
       await opts.cancelGuest?.().catch(() => {});
     }
 
@@ -1173,8 +1309,8 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
       ]);
     }
 
-    const settleStart = performance.now();
-    if (status === 'completed') {
+    if (status === 'completed' && !broker.hasProtocolError()) {
+      const settleStart = performance.now();
       if (!broker.match.failed() && broker.match.hasPending()) event({ type: 'settling' });
       try {
         await broker.match.settle(AbortSignal.any([opts.signal, AbortSignal.timeout(preset.settlementMs)]));
@@ -1182,9 +1318,13 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
         status = 'void';
         reason = opts.signal.aborted ? 'interrupted' : broker.match.failed() ? 'judge_error' : 'judge_unsettled';
       }
+      settleMs = Math.max(0, Math.round(performance.now() - settleStart));
     }
-    settleMs = Math.max(0, Math.round(performance.now() - settleStart));
     await broker.close();
+    if (broker.hasProtocolError()) {
+      status = 'void';
+      reason = 'sandbox_protocol_error';
+    }
 
     const s = broker.stats();
     telemetry = buildDockerTelemetryProjection({
@@ -1199,6 +1339,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
         prepare_ms: 0,
         execution_ms: executionMs,
         settle_ms: settleMs,
+        settle_absent: settleMs === null,
         model_turns: s.model_turns,
         model_wait_ms: s.model_wait_ms,
         total_input_tokens: s.total_input_tokens,

@@ -381,7 +381,11 @@ export function verifyRunConsistency(
 
   const reasons: ConsistencyReason[] = [];
 
-  if (run.protocol_sha256 !== baseline.protocol_sha256) {
+  if (
+    run.protocol_sha256 !== baseline.protocol_sha256 ||
+    run.protocol_id !== baseline.protocol_id ||
+    run.protocol_version !== baseline.protocol_version
+  ) {
     reasons.push({
       code: 'protocol_mismatch',
       label: '评测协议摘要不一致',

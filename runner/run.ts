@@ -23,6 +23,7 @@ import {
 import { renderPdf, resources, SandboxCleanupError } from './docker.js';
 import { DockerExecutor } from './executor/docker-executor.js';
 import {
+  buildCrashTelemetryProjection,
   buildDockerTelemetryProjection,
   mergeHostMeasurementsIntoTelemetry,
   type HostTelemetryMeasurements,
@@ -613,11 +614,13 @@ export async function runBench(inputs: Inputs, opts: {
       executionEndPerf = performance.now();
     }
     let collected: ExecutorCollectResult | undefined;
+    let collectThrew = false;
     if (handle) {
       try {
         collected = await executor.collect(handle, AbortSignal.timeout(5_000));
       } catch {
         // Best-effort telemetry collection must never block cleanup.
+        collectThrew = true;
       }
     }
     let sandboxCleanupFailed = reason === 'sandbox_cleanup_failed';
@@ -653,8 +656,8 @@ export async function runBench(inputs: Inputs, opts: {
     try { if (stage) await rm(stage, { recursive: true, force: true }); }
     catch { status = 'void'; if (reason !== 'sandbox_cleanup_failed') reason = 'staging_cleanup_failed'; }
     if (contestMatch) {
-      const settleStartPerf = performance.now();
       if (status === 'completed') {
+        const settleStartPerf = performance.now();
         if (!contestMatch.failed() && contestMatch.hasPending()) event({ type: 'settling' });
         const explicitSettlementMs =
           inputs.contest.judge.kind !== 'local' ? inputs.contest.judge.settlement_ms : undefined;
@@ -665,8 +668,8 @@ export async function runBench(inputs: Inputs, opts: {
         const settlementMs = explicitSettlementMs ?? Math.max(preset.settlementMs, judgeSettlementMs);
         try { await contestMatch.settle(AbortSignal.any([opts.signal, AbortSignal.timeout(settlementMs)])); }
         catch { status = 'void'; reason = opts.signal.aborted ? 'interrupted' : contestMatch.failed() ? 'judge_error' : 'judge_unsettled'; }
+        settleMs = Math.max(0, Math.round(performance.now() - settleStartPerf));
       }
-      settleMs = Math.max(0, Math.round(performance.now() - settleStartPerf));
       await contestMatch.dispose();
     }
     try { await ownedJudge?.dispose?.(); } catch { /* ignore dispose errors */ }
@@ -692,7 +695,8 @@ export async function runBench(inputs: Inputs, opts: {
       execution_ms: executionStartPerf !== null && executionEndPerf !== null
         ? Math.max(0, Math.round(executionEndPerf - executionStartPerf))
         : null,
-      settle_ms: settleMs ?? 0,
+      settle_ms: settleMs,
+      settle_absent: settleMs === null,
       model_turns: hostModelTurns,
       model_wait_ms: Math.round(hostModelWaitMs),
       total_input_tokens: hasInputTokens ? totalInputTokens : null,
@@ -704,14 +708,23 @@ export async function runBench(inputs: Inputs, opts: {
     if (collected?.telemetry) {
       executionTelemetry = mergeHostMeasurementsIntoTelemetry(collected.telemetry, hostMeasurements);
     } else if (handle) {
-      executionTelemetry = buildDockerTelemetryProjection({
-        run_id: handle.run_id,
-        sandbox_instance_id: handle.sandbox_instance_id,
-        session_id: handle.session_domain_id,
-        domain_id: handle.session_domain_id,
-        backend: handle.backend,
-        host: hostMeasurements,
-      });
+      executionTelemetry = collectThrew && handle.backend !== 'docker'
+        ? buildCrashTelemetryProjection({
+            run_id: handle.run_id,
+            backend: handle.backend,
+            sandbox_instance_id: handle.sandbox_instance_id,
+            session_id: handle.session_domain_id,
+            domain_id: handle.session_domain_id,
+            host: hostMeasurements,
+          })
+        : buildDockerTelemetryProjection({
+            run_id: handle.run_id,
+            sandbox_instance_id: handle.sandbox_instance_id,
+            session_id: handle.session_domain_id,
+            domain_id: handle.session_domain_id,
+            backend: handle.backend,
+            host: hostMeasurements,
+          });
     }
 
     const finishedAt = new Date().toISOString();
