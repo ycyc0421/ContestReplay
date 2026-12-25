@@ -705,6 +705,69 @@ process.exit(0);
   assert.equal(raceRes.reason, 'sandbox_protocol_error');
   assert.equal(raceRes.score, null);
 
+  // --- Round-2 P1a: Guest solves problem, writes partial frame on FD 3, stalls until time_limit_ms kills it mid-write -> MUST remain completed (time_limit) with score preserved ---
+  const shortLocalInputs = {
+    ...baseInputs,
+    contest: {
+      ...baseInputs.contest,
+      rules: { ...baseInputs.contest.rules, time_limit_ms: 250 },
+    },
+  };
+  let midWriteCancelCalled = false;
+  const midWriteDeadlineGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'r1', seq: 1, op: 'session.init', params: { agent_name: 'midwrite', agent_version: '1' } });
+recvMsg();
+sendMsg({ v: 1, kind: 'req', req_id: 'r2', seq: 2, op: 'judge.submit', params: { idempotency_key: 'mw-ac', problem_id: '1', answer: '3' } });
+const sub = recvMsg();
+if (!sub.ok || sub.result.verdict !== 'accepted') throw new Error('expected accepted');
+// Write an incomplete/partial frame header + body on FD 3 and stall until host time_limit kills us mid-write
+writeAll(Buffer.from([0x40, 0x00, 0x00, 0x00, 0x7b, 0x22]));
+setTimeout(() => process.exit(0), 5000);
+`);
+  const midWriteDeadlineRes = await runBrokerFdSession({
+    inputs: shortLocalInputs,
+    out,
+    image: IMAGE_SHA,
+    signal: AbortSignal.timeout(10_000),
+    transport: midWriteDeadlineGuest.transport,
+    guestExited: midWriteDeadlineGuest.exited,
+    cancelGuest: async () => {
+      midWriteCancelCalled = true;
+      await midWriteDeadlineGuest.cancel();
+    },
+    infer: async () => assert.fail('must not infer'),
+  });
+  assert.equal(midWriteCancelCalled, true);
+  assert.equal(midWriteDeadlineRes.status, 'completed');
+  assert.equal(midWriteDeadlineRes.reason, 'time_limit');
+  assert.equal(midWriteDeadlineRes.score, 3);
+
+  // --- Round-2 P1b: External cancel (interrupted) mid-write -> MUST stay void (interrupted), NOT sandbox_protocol_error ---
+  const extAbort = new AbortController();
+  const midWriteAbortGuest = spawnFd3Guest(`
+${GUEST_FD3_HELPERS}
+sendMsg({ v: 1, kind: 'req', req_id: 'r1', seq: 1, op: 'session.init', params: { agent_name: 'midwrite-abort', agent_version: '1' } });
+recvMsg();
+writeAll(Buffer.from([0x40, 0x00, 0x00, 0x00, 0x7b, 0x22]));
+setTimeout(() => process.exit(0), 5000);
+`);
+  const abortTimer = setTimeout(() => extAbort.abort(), 120);
+  t.after(() => clearTimeout(abortTimer));
+  const midWriteAbortRes = await runBrokerFdSession({
+    inputs: baseInputs,
+    out,
+    image: IMAGE_SHA,
+    signal: extAbort.signal,
+    transport: midWriteAbortGuest.transport,
+    guestExited: midWriteAbortGuest.exited,
+    cancelGuest: midWriteAbortGuest.cancel,
+    infer: async () => assert.fail('must not infer'),
+  });
+  assert.equal(midWriteAbortRes.status, 'void');
+  assert.equal(midWriteAbortRes.reason, 'interrupted');
+  assert.equal(midWriteAbortRes.score, null);
+
   // --- Hardening #10: createBrokerRelayInfer forwards locked_service_tier ---
   let capturedBody;
   let capturedAuth;

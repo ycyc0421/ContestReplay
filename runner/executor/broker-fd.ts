@@ -827,7 +827,14 @@ export function attachHostBroker(
           ? { problem_id: parsed.data.problem_id, answer: parsed.data.answer }
           : { problem_id: parsed.data.problem_id, language: parsed.data.language, source: parsed.data.source };
 
-        const submitted = contestMatch.submit(submitPayload);
+        let submitted: ReturnType<typeof contestMatch.submit>;
+        try {
+          submitted = contestMatch.submit(submitPayload);
+        } catch (err) {
+          if (deliveryPromise) pendingDeliveries.pop();
+          rejectEntry(err);
+          throw err;
+        }
 
         if (deliveryPromise) {
           if (submitted.verdict !== 'pending') {
@@ -1006,7 +1013,7 @@ export function attachHostBroker(
   };
 
   readable.on('data', (chunk: Buffer) => {
-    if (protocolFailed) return;
+    if (protocolFailed || closedForWork) return;
     let frames: DecodedBrokerFrame[];
     try {
       frames = decoder.push(chunk);
@@ -1016,19 +1023,19 @@ export function attachHostBroker(
     }
     for (const frame of frames) {
       ingestFrame(frame);
-      if (protocolFailed) break;
+      if (protocolFailed || closedForWork) break;
     }
   });
 
   readable.on('end', () => {
-    if (!protocolFailed && decoder.hasTrailingBytes()) {
+    if (!protocolFailed && !closedForWork && decoder.hasTrailingBytes()) {
       failClosedProtocol('Truncated trailing broker frame at EOF');
     }
     markReadableDone();
   });
 
   readable.on('close', () => {
-    if (!protocolFailed && decoder.hasTrailingBytes()) {
+    if (!protocolFailed && !closedForWork && decoder.hasTrailingBytes()) {
       failClosedProtocol('Truncated trailing broker frame at close');
     }
     markReadableDone();
