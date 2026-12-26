@@ -69,6 +69,7 @@ export const environmentFingerprintV1Schema = z.strictObject({
   backend: z.enum(EXECUTOR_BACKENDS),
   backend_version: z.string().min(1),
   kernel_sha: prefixedDigestSchema.nullable(),
+  workspace_exec: z.boolean().optional(),
   image_or_rootfs_sha: prefixedDigestSchema,
   abi_profile: z.string().min(1),
   topology: z.enum(EXECUTION_TOPOLOGIES),
@@ -165,6 +166,7 @@ export interface NormalizedEnvironmentKey {
   abi_profile: string;
   topology: ExecutionTopology;
   kernel_sha: string | null;
+  workspace_exec?: boolean;
 }
 
 export const LEGACY_DOCKER_ENVIRONMENT_KEY: Readonly<NormalizedEnvironmentKey> = Object.freeze({
@@ -183,6 +185,7 @@ export function resolveNormalizedEnvironment(
       abi_profile: run.environment_fingerprint.abi_profile,
       topology: run.environment_fingerprint.topology,
       kernel_sha: run.environment_fingerprint.kernel_sha,
+      ...(run.environment_fingerprint.workspace_exec ? { workspace_exec: true } : {}),
     };
   }
   if (run.environment) return { ...run.environment };
@@ -433,6 +436,7 @@ export function normalizeBundle(
           abi_profile: v4.environment_fingerprint.abi_profile,
           topology: v4.environment_fingerprint.topology,
           kernel_sha: v4.environment_fingerprint.kernel_sha,
+          ...(v4.environment_fingerprint.workspace_exec ? { workspace_exec: true } : {}),
         }
       : { ...LEGACY_DOCKER_ENVIRONMENT_KEY };
     return {

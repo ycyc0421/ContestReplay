@@ -416,6 +416,7 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
       vmFingerprint,
       { ...vmFingerprint, kernel_sha: `sha256:${DIGEST_DIFF}` },
       { ...vmFingerprint, abi_profile: 'other-abi' },
+      { ...vmFingerprint, workspace_exec: true },
       { ...vmFingerprint, topology: 'shared_vm_multi_domain' as const },
     ].map((fingerprint, index) => makeRun({
       ...consistentImport,
@@ -433,7 +434,7 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
 
     const preview = buildLeaderboard(officialRuns, imports, baselines, { ...query, includeInconsistentImports: true });
     const entries = preview.rows.filter(row => row.result.source === 'imported');
-    expect(entries.map(row => row.runs.length).sort()).toEqual([1, 1, 1, 2]);
+    expect(entries.map(row => row.runs.length).sort()).toEqual([1, 1, 1, 1, 2]);
     expect(entries.every(row => row.isUnranked && row.rank === null)).toBe(true);
     expect(preview.rows.at(-1)?.isUnranked).toBe(true);
   });

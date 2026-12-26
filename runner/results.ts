@@ -593,7 +593,7 @@ export function rankResults(bundle: unknown, familyOrOpts?: string | RankOptions
   for (const rawResult of resultsSchema.parse(bundle).results) {
     const result = rawResult as Result;
     if ((opts.family && result.model.family !== opts.family) || (opts.vendor && (!('vendor' in result.model) || result.model.vendor !== opts.vendor))) continue;
-    // Locked v1 anti-mixing key: extend protocol key with (backend, abi_profile, topology, kernel_sha).
+    // Locked v1 anti-mixing key: extend protocol key with (backend, abi_profile, topology, kernel_sha, workspace_exec).
     // Legacy v1-v3 results without environment_fingerprint normalize to
     // ('docker', 'linux-x86_64-oci-legacy', 'container_1to1', null).
     const env = environmentAntiMixingKey(result.environment_fingerprint);
@@ -608,6 +608,7 @@ export function rankResults(bundle: unknown, familyOrOpts?: string | RankOptions
       env.abi_profile,
       env.topology,
       env.kernel_sha,
+      env.workspace_exec ?? false,
     ]);
     const rows = group.get(key) ?? [];
     rows.push(result);

@@ -239,7 +239,7 @@ export function auditImportedResults(
 // Both ranking layers must keep incompatible preview runs in separate groups.
 function aggregationKey({ result, isUnranked }: ScoredRun, identity: string): string {
   const env = resolveNormalizedEnvironment(result);
-  const environmentKey = [env.backend, env.abi_profile, env.topology, env.kernel_sha];
+  const environmentKey = [env.backend, env.abi_profile, env.topology, env.kernel_sha, env.workspace_exec ?? false];
   const previewKey = isUnranked ? [
     result.data_version,
     result.contest_revision,

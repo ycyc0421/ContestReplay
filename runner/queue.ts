@@ -401,8 +401,9 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
     for (const job of batch.plan.jobs) {
       const spec = job.execution;
       if (spec?.backend !== 'vexelos-vm') continue;
-      if (spec.topology === 'vm_1to1' && concurrency > 1) throw new Error('Dedicated VM requires concurrency 1');
-      executors.set(spec.socket_path, selectExecutor(spec, executors.get(spec.socket_path) ?? options.executor));
+      if ('socket_path' in spec && spec.topology === 'vm_1to1' && concurrency > 1) throw new Error('Dedicated VM requires concurrency 1');
+      const key = 'socket_path' in spec ? spec.socket_path : JSON.stringify(spec);
+      executors.set(key, selectExecutor(spec, executors.get(key) ?? options.executor));
     }
     if (options.concurrency !== undefined && batch.concurrency !== concurrency) {
       batch.concurrency = concurrency;
@@ -634,7 +635,7 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
               runId,
               signal: subscribed,
               executor: planJob.execution?.backend === 'vexelos-vm'
-                ? executors.get(planJob.execution.socket_path) : options.executor,
+                ? executors.get('socket_path' in planJob.execution ? planJob.execution.socket_path : JSON.stringify(planJob.execution)) : options.executor,
               store: options.store,
               ojAccounts,
               ojPool,

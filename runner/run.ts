@@ -403,7 +403,7 @@ export async function runBench(inputs: Inputs, opts: {
       transitionLifecycle('preparing');
       const prepared = await executor.prepare({
         run_id: runId, harness: 'broker-fd', harness_version: vm.harness_version,
-        image_or_rootfs: opts.image, topology: vm.topology, toolchain_version: vm.toolchain_version,
+        image_or_rootfs: opts.image, workspace_exec: vm.workspace_exec, topology: vm.topology, toolchain_version: vm.toolchain_version,
         pdf_path: pdfPath, attachments: inputs.attachments, env: inputs.env, protocol_fingerprint: effectiveProtocolDigest,
         resource_limits: sandboxResources, on_allocated: allocated => transitionLifecycle('preparing', allocated),
       }, opts.signal);

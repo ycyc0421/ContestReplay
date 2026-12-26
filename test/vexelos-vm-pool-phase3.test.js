@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  VexelVmPool, VXCR_MSG_TYPE as M, decodeInputFilePutPayload, environmentAntiMixingKey,
+  selectExecutor, connectVxCrUnixSocket,
+} from '../dist/executor/index.js';
+import { makePlan, verifyJob } from '../dist/plan.js';
+import { Guest, helloAck, json } from './vxcr-guest.js';
+
+const sha = data => 'sha256:' + createHash('sha256').update(data).digest('hex');
+const spec = {
+  run_id: 'a', harness: 'broker-fd', harness_version: '1', image_or_rootfs: sha('root'),
+  pdf_path: 'examples/demo/problems.pdf', protocol_fingerprint: 'c'.repeat(64),
+  resource_limits: { memory: '128m', cpus: '1', pids: 64, workspace: '32m' },
+};
+const ok = json({ confirmed: true, domain_destroyed: true, sandbox_destroyed: false, used_pages_after: 0 });
+
+async function fixture(t, overrides = {}, extensions = {}) {
+  const dir = await mkdtemp('/tmp/cr-test-');
+  const kernel_path = join(dir, 'kernel');
+  const rootfs_path = join(dir, 'root');
+  await writeFile(kernel_path, 'kernel');
+  await writeFile(rootfs_path, 'root');
+  const config = {
+    backend: 'vexelos-vm', kernel_sha: sha('kernel'), rootfs_sha: sha('root'),
+    backend_version: 'M3', harness_version: '1', bin_path: '/bin/agent', rpc_timeout_ms: 1500,
+    managed: { kernel_path, rootfs_path, kernel_cmdline: 'quiet', direct_boot_broker: true, shutdown_grace_ms: 50 },
+    ...overrides,
+  };
+  const boots = [];
+  const driver = ({ socketPath, directory, args }) => {
+    const server = createServer();
+    const child = spawn(process.execPath, ['-e',
+      "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000)"]);
+    const guest = (async () => {
+      const [socket] = await once(server, 'connection');
+      const guest = new Guest(socket);
+      await guest.read(M.HELLO_REQ, 0n);
+      const fields = JSON.stringify(extensions);
+      guest.send(M.HELLO_ACK, 0n, fields === '{}' ? helloAck :
+        Buffer.from(fields.slice(0, -1) + ',' + helloAck.toString().slice(1)));
+      return guest;
+    })();
+    boots.push({ directory, args, guest, child, server });
+    server.listen(socketPath);
+    child.once('close', () => server.close());
+    return child;
+  };
+  const pool = new VexelVmPool(config, driver);
+  t.after(async () => {
+    await pool.close();
+    await rm(dir, { recursive: true, force: true });
+    for (const { directory, child } of boots) {
+      assert.equal(existsSync(directory), false);
+      assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
+    }
+  });
+  async function peer(index = 0) {
+    while (!boots[index]) await delay(5, undefined, { signal: t.signal });
+    return boots[index].guest;
+  }
+  return { pool, config, driver, boots, peer };
+}
+
+async function allocate(guest, id = 1n) {
+  const request = JSON.parse(await guest.read(M.SESSION_PREPARE, 0n));
+  guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1 }));
+  const file = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, id));
+  guest.send(M.INPUT_FILE_PUT_ACK, id, json({ ok: true, bytes: file.data.length }));
+  return request;
+}
+
+async function finish(pool, guest, handle) {
+  const pending = pool.destroy(handle);
+  const id = BigInt(handle.session_domain_id);
+  await guest.read(M.SESSION_DESTROY, id);
+  guest.send(M.DESTROY_CONFIRMED, id, ok);
+  assert.equal((await pending).confirmed, true);
+}
+
+test('managed VM hashes every boot source before spawn and locks workspace policy in plans', async t => {
+  const { config, driver, boots } = await fixture(t);
+  const { kernel_path, rootfs_path } = config.managed;
+  for (const change of [
+    { kernel_sha: sha('wrong') },
+    { managed: { iso_path: rootfs_path, rootfs_path } },
+    { managed: { kernel_path, rootfs_path: kernel_path } },
+  ]) {
+    const pool = new VexelVmPool({ ...config, ...change }, driver);
+    await assert.rejects(pool.prepare(spec, t.signal), /SHA-256 mismatch/);
+    await pool.close();
+  }
+  assert.equal(boots.length, 0);
+  const plan = await makePlan({
+    schema_version: 1, execution: { ...config, workspace_exec: true },
+    agents: ['agent.json'], contests: ['contest.json'],
+  }, 'examples/demo', () => assert.fail());
+  const job = plan.jobs[0];
+  await verifyJob(plan, job);
+  await assert.rejects(verifyJob(plan, { ...job, execution: { ...job.execution, workspace_exec: false } }), /changed/);
+  const selected = selectExecutor(job.execution);
+  assert.ok(selected instanceof VexelVmPool);
+  await selected.close();
+});
+
+test('dedicated VM stages direct boot, reaps stubborn children and isolates workspace fingerprints', { timeout: 5000 }, async t => {
+  const { pool, config, driver, boots, peer } = await fixture(t, {}, { workspace_exec_supported: true });
+  const other = new VexelVmPool({ ...config, workspace_exec: true }, driver);
+  t.after(() => other.close());
+  const fingerprints = [];
+  for (const [index, executor] of [pool, other].entries()) {
+    const pending = executor.prepare(spec, t.signal);
+    const guest = await peer(index);
+    const request = await allocate(guest);
+    assert.equal(request.workspace_exec, index ? true : undefined);
+    const { handle, fingerprint } = await pending;
+    fingerprints.push(fingerprint);
+    const { child, directory, args } = boots[index];
+    assert.ok(args.includes('quiet init=/bin/vexel_brokerd.elf'));
+    if (!child.stdout.readableLength) await once(child.stdout, 'readable');
+    await finish(executor, guest, handle);
+    assert.equal(child.signalCode, 'SIGKILL');
+    assert.equal(existsSync(directory), false);
+  }
+  assert.notEqual(fingerprints[0].fingerprint_sha256, fingerprints[1].fingerprint_sha256);
+  assert.notDeepEqual(...fingerprints.map(environmentAntiMixingKey));
+});
+
+test('shared VM caps concurrent leases, propagates fatal faults and rebuilds for waiting runs', { timeout: 5000 }, async t => {
+  const { pool, boots, peer } = await fixture(t, { topology: 'shared_vm_multi_domain' }, { max_sessions: 2 });
+  const first = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const a = await first;
+  const second = pool.prepare({ ...spec, run_id: 'b' }, t.signal);
+  await allocate(guest, 2n);
+  const b = await second;
+  const third = pool.prepare({ ...spec, run_id: 'c' }, t.signal);
+  await delay(25);
+  assert.equal(boots.length, 1);
+  assert.equal(guest.pending.length + guest.stream.readableLength, 0);
+  guest.stream.destroy();
+  const rebuilt = await peer(1);
+  assert.equal(existsSync(boots[0].directory), false);
+  for (const { handle } of [a, b]) {
+    assert.equal((await pool.collect(handle, t.signal)).fault_reason, 'sandbox_exited');
+    await pool.destroy(handle);
+  }
+  await allocate(rebuilt);
+  await finish(pool, rebuilt, (await third).handle);
+  await pool.close();
+  assert.equal(existsSync(boots[1].directory), false);
+});
+
+test('v1 defaults and v1.1 reject unsupported exec, quota and files before allocation', { timeout: 5000 }, async t => {
+  const { pool, peer, config } = await fixture(t, { workspace_exec: true });
+  await assert.rejects(pool.prepare(spec, t.signal), /workspace_exec_supported/);
+  assert.equal((await peer()).pending.length, 0);
+  const path = join(config.managed.rootfs_path, '..', 'hello.sock');
+  const server = createServer().listen(path);
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const connected = once(server, 'connection');
+  const host = await connectVxCrUnixSocket(path);
+  const guest = new Guest((await connected)[0]);
+  const hello = host.hello();
+  await guest.read(M.HELLO_REQ, 0n);
+  guest.send(M.HELLO_ACK, 0n, helloAck);
+  const limits = await hello;
+  assert.deepEqual([limits.max_session_quota_pages, limits.max_sessions, limits.max_input_files,
+    limits.max_input_path_bytes, limits.workspace_exec_supported], [32768, 4, 16, 90, false]);
+  await assert.rejects(host.prepareSession({ workspace_exec: true }), /workspace_exec_supported/);
+  await assert.rejects(host.prepareSession({ session_quota_pages: 32769 }), /max_session_quota_pages/);
+  host.close();
+  guest.stream.destroy();
+  for (const extension of [{ max_input_files: 1 }, { max_input_path_bytes: 8 }]) {
+    const fixture2 = await fixture(t, {}, extension);
+    await assert.rejects(fixture2.pool.prepare({ ...spec, attachments: [{ name: 'x', bytes: Buffer.alloc(1) }] }, t.signal),
+      /input limits/);
+  }
+});
+
+test('abort during boot reaps the child and removes staged images', { timeout: 5000 }, async t => {
+  const { config } = await fixture(t);
+  const controller = new AbortController();
+  let child, dir;
+  const pool = new VexelVmPool(config, ({ directory }) => {
+    dir = directory;
+    child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    setImmediate(() => controller.abort());
+    return child;
+  });
+  await assert.rejects(pool.prepare(spec, controller.signal), { name: 'AbortError' });
+  assert.ok(child.signalCode);
+  assert.equal(existsSync(dir), false);
+  await pool.close();
+});
+
+test('shared VM reuses one handshake, drops cancelled waiters and expires when idle', { timeout: 5000 }, async t => {
+  const { config, boots, peer, driver } = await fixture(t, { topology: 'shared_vm_multi_domain' }, { max_sessions: 1 });
+  const pool = new VexelVmPool({ ...config, managed: { ...config.managed, idle_timeout_ms: 100 } }, driver);
+  const pending = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const first = await pending;
+  const controller = new AbortController();
+  const waiting = pool.prepare({ ...spec, run_id: 'waiting' }, controller.signal);
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await finish(pool, guest, first.handle);
+  const second = pool.prepare({ ...spec, run_id: 'second' }, t.signal);
+  await allocate(guest, 2n);
+  await finish(pool, guest, (await second).handle);
+  assert.equal(boots.length, 1);
+  while (existsSync(boots[0].directory)) await delay(10, undefined, { signal: t.signal });
+  await pool.close();
+});
+
+test('child death faults a live shared domain even with the test UDS still connected', { timeout: 5000 }, async t => {
+  const { pool, peer, boots } = await fixture(t, { topology: 'shared_vm_multi_domain' });
+  const pending = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const { handle } = await pending;
+  boots[0].child.kill('SIGKILL');
+  await once(boots[0].child, 'close');
+  assert.equal((await pool.collect(handle, t.signal)).fault_reason, 'sandbox_exited');
+  await pool.destroy(handle);
+  assert.equal(existsSync(boots[0].directory), false);
+});

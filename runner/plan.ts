@@ -596,7 +596,7 @@ function verifyAgent(job: PlanJob, input: AgentInput, contest: ContestInput['con
     throw new Error('Plan predates credential source pinning; regenerate the plan');
   }
   // Display metadata such as `name` may change without invalidating an existing plan;
-  // verify execution-affecting identity, credential source, speed_tier, and digests.
+  // executionRevision also locks the complete VM boot configuration and workspace_exec policy.
   if (input.agent.agent_id !== job.agent_id ||
       input.profile.harness !== job.harness || input.profile.model_family_id !== job.model_family_id ||
       (job.speed_tier ?? 'standard') !== (input.speedTier ?? 'standard') ||
