@@ -29,7 +29,7 @@ import { checkPdfLimits, inspectPdf, synthesizeTextContestPdf } from './pdf-synt
 import { PushDispatcher, PushTargetError, PushTargets, pushAuthModeSchema } from './push.js';
 import { toBatchSpec, toChunkedBatchSpecs, WorkspaceIndex } from './sqlite-index.js';
 import { serveWorkbenchMcp } from './mcp-server.js';
-import { vexelDoctor } from './vexel-doctor.js';
+import { redact, vexelDoctor } from './vexel-doctor.js';
 
 const usage = `Usage:
   cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--out <dir>] [--json]
@@ -846,9 +846,9 @@ async function main(args: string[]) {
     if (group === 'vexel' && command === 'doctor') {
       const { positionals, values: v } = parseArgs({ args: rest, allowPositionals: true, options: { json: bool, share: bool, 'staging-dir': str, 'socket-path': str, iso: str, rootfs: str } });
       if (positionals.length) throw new CliError(usage, 3, 'validation_error');
-      for (const value of [v['staging-dir'], v['socket-path'], v.iso, v.rootfs]) if (value === '') throw new CliError('Option values must not be empty', 3, 'validation_error');
+      for (const value of [v['staging-dir'], v['socket-path'], v.iso, v.rootfs]) if (value !== undefined && !value.trim()) throw new CliError('Option values must not be blank', 3, 'validation_error');
       const report = await vexelDoctor({ stagingDir: v['staging-dir'], socketPath: v['socket-path'], isoPath: v.iso, rootfsPath: v.rootfs, share: v.share });
-      if (v.json) print(report); else console.log(report.checks.map(c => (c.ok ? 'OK ' : 'FAIL ') + c.name + ': ' + c.detail + (c.remedy ? ' — ' + c.remedy : '')).join('\n'));
+      if (v.json) print(v.share ? JSON.parse(redact(JSON.stringify(report), true)) : report); else console.log(report.checks.map(c => (c.ok ? 'OK ' : 'FAIL ') + c.name + ': ' + c.detail + (!c.ok && c.remedy ? ' — ' + c.remedy : '')).join('\n'));
       return report.ok ? 0 : 1;
     }
     if (group === 'studio') {
@@ -865,7 +865,7 @@ async function main(args: string[]) {
     if (wantsJson && !isMcp) {
       print({ ok: false, error: classified.message, code: classified.code });
     } else {
-      console.error(args.includes('--share') ? shareError(classified.message) : classified.message);
+      console.error(args.includes('--share') ? redact(classified.message, true) : classified.message);
     }
     return classified.exitCode;
   }
