@@ -529,7 +529,7 @@ export function App({
         {/* Quiet Single-Line Archival Footer */}
         <footer className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3 pb-4 text-[11.5px] text-muted-foreground">
           <span>
-            ContestReplay 公开静态榜单 · 零 Runner 依赖 · 兼容 <code className="font-mono">results.json</code> v1–v3
+            ContestReplay 公开静态榜单 · 零 Runner 依赖 · 兼容 <code className="font-mono">results.json</code> v1–v4
           </span>
           <span className="font-mono text-[11px]">
             官方结果与本机自跑结果共用同一公开格式与前端

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { EnvironmentFingerprintV1, NormalizedResult } from './results-schema';
+import { makeVmFingerprint } from '../test/vm-fingerprint';
+import type { NormalizedResult } from './results-schema';
 import {
   extractContestBaselines,
   scoreResult,
@@ -379,20 +380,7 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
     expect(standardOnly.rows.some(r => r.result.agent_id === 'legacy-mismatched')).toBe(false);
   });
 
-  const vmFingerprint: EnvironmentFingerprintV1 = {
-    schema_version: 1,
-    backend: 'vexelos-vm',
-    backend_version: '0.1.0',
-    kernel_sha: `sha256:${DIGEST_1}`,
-    image_or_rootfs_sha: `sha256:${DIGEST_2}`,
-    abi_profile: 'vexelos-x86_64-musl-abi-v1',
-    topology: 'vm_1to1',
-    harness_version: '0.170.0',
-    toolchain_version: 'musl-1.2.5',
-    resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
-    protocol_fingerprint: DIGEST_2,
-    fingerprint_sha256: REV_IMPORT_SELF,
-  };
+  const vmFingerprint = makeVmFingerprint(DIGEST_2);
 
   it('detects v4 topology conflicts within imports and against official runs', () => {
     const original = makeRun({
@@ -411,7 +399,18 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
       .toMatchObject([{ kind: 'collides_with_official_conflict' }]);
   });
 
-  it('isolates v4 environment mismatches and aggregates only matching repeats in preview', () => {
+  const previewQuery = {
+    contestId: 'icpc-2025',
+    viewMode: 'flat',
+    speedTrack: 'all',
+    scoringMode: 'auto',
+    vendor: 'all',
+    harness: 'all',
+    search: '',
+    includeInconsistentImports: false,
+  } as const;
+
+  it.each(['flat', 'grouped'] as const)('isolates v4 environments and aggregates matching repeats in %s preview', viewMode => {
     const imports = [
       vmFingerprint,
       vmFingerprint,
@@ -424,16 +423,7 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
       run_id: `40000000-0000-4000-8000-00000000000${index}`,
       environment_fingerprint: fingerprint,
     }));
-    const query = {
-      contestId: 'icpc-2025',
-      viewMode: 'flat',
-      speedTrack: 'all',
-      scoringMode: 'auto',
-      vendor: 'all',
-      harness: 'all',
-      search: '',
-      includeInconsistentImports: false,
-    } as const;
+    const query = { ...previewQuery, viewMode };
     const isolated = buildLeaderboard(officialRuns, imports, baselines, query);
     expect(isolated.mismatchedContestImports).toHaveLength(imports.length);
     for (const item of isolated.mismatchedContestImports) {
@@ -446,6 +436,56 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
     expect(entries.map(row => row.runs.length).sort()).toEqual([1, 1, 1, 2]);
     expect(entries.every(row => row.isUnranked && row.rank === null)).toBe(true);
     expect(preview.rows.at(-1)?.isUnranked).toBe(true);
+  });
+
+  it.each(['flat', 'grouped'] as const)('separates protocol, data and harness changes in %s preview', viewMode => {
+    const changes: Partial<NormalizedResult>[] = [
+      {},
+      { protocol_id: 'other' },
+      { protocol_version: 2 },
+      { protocol_sha256: DIGEST_DIFF },
+      { data_version: 3 },
+      { contest_revision: DIGEST_DIFF },
+      { harness: { ...consistentImport.harness, version: '0.180.0' } },
+      { environment_fingerprint: { ...vmFingerprint, harness_version: '0.180.0' } },
+    ];
+    const imports = changes.map((change, index) => makeRun({
+      ...consistentImport,
+      schema_version: 4,
+      run_id: `50000000-0000-4000-8000-00000000000${index}`,
+      environment_fingerprint: vmFingerprint,
+      ...change,
+    }));
+    const preview = buildLeaderboard(officialRuns, imports, baselines, {
+      ...previewQuery, viewMode, includeInconsistentImports: true,
+    });
+    const rows = preview.rows.filter(row => row.isUnranked);
+    expect(rows).toHaveLength(imports.length);
+    for (const row of rows) {
+      expect(row.variants).toHaveLength(1);
+      expect(row.runs).toHaveLength(1);
+    }
+  });
+
+  it('only shows isolated problem IDs in preview and excludes previews from problem statistics', () => {
+    const extra = makeRun({
+      ...mismatchedImport,
+      submissions: [
+        { id: 'existing', problem_id: 'A', elapsed_ms: 1000, verdict: 'AC' },
+        { id: 'extra', problem_id: 'Z', elapsed_ms: 5000, verdict: 'AC' },
+      ],
+    });
+    const clean = buildLeaderboard(officialRuns, [], baselines, previewQuery);
+    const hidden = buildLeaderboard(officialRuns, [extra], baselines, previewQuery);
+    expect(hidden.problemIds).toEqual(clean.problemIds);
+    const preview = buildLeaderboard(officialRuns, [extra], baselines, {
+      ...previewQuery, includeInconsistentImports: true,
+    });
+    expect(preview.problemIds).toContain('Z');
+    expect(preview.problemStats).toEqual({
+      ...clean.problemStats,
+      Z: { problem_id: 'Z', ac_configs: 0, total_submissions: 0, total_configs: clean.summaryStats.ranked_configs },
+    });
   });
 
   it('explicitly distinguishes identical vs conflicting duplicate run_ids (within import and colliding with official)', () => {
