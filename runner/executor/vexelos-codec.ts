@@ -379,7 +379,14 @@ function isDataPlaneMsgType(msgType: number): boolean {
   return (msgType & 0xff00) === 0x0200;
 }
 
-const FRAME_ACK_BYTES = 8;
+export const VXCR_FRAME_ACK_PAYLOAD_BYTES = 8;
+export const VXCR_FLAGS_KNOWN = VXCR_FLAG_ACK_REQ | VXCR_FLAG_STREAM_CHUNK | VXCR_FLAG_STREAM_EOF;
+
+function validateFlags(flags: number): void {
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffff_ffff || (flags & ~VXCR_FLAGS_KNOWN) !== 0) {
+    throw new VxCrProtocolError('Unknown VXCR flags');
+  }
+}
 
 function assertPositiveU64(value: bigint, field: string): void {
   if (typeof value !== 'bigint' || value < 1n || value > 0xffff_ffff_ffff_ffffn) {
@@ -389,13 +396,13 @@ function assertPositiveU64(value: bigint, field: string): void {
 
 export function encodeVxCrFrameAckPayload(ackSeq: bigint): Buffer {
   assertPositiveU64(ackSeq, 'ack_seq');
-  const payload = Buffer.alloc(FRAME_ACK_BYTES);
+  const payload = Buffer.alloc(VXCR_FRAME_ACK_PAYLOAD_BYTES);
   payload.writeBigUInt64LE(ackSeq);
   return payload;
 }
 
 export function decodeVxCrFrameAckPayload(payload: Uint8Array): bigint {
-  if (payload.byteLength !== FRAME_ACK_BYTES) {
+  if (payload.byteLength !== VXCR_FRAME_ACK_PAYLOAD_BYTES) {
     throw new VxCrProtocolError('FRAME_ACK payload_len must be 8');
   }
   const ackSeq = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).readBigUInt64LE();
@@ -412,6 +419,8 @@ export function encodeVxCrFrameAckFrame(input: { boot_id: bigint; seq: bigint; a
     seq: input.seq,
   }, encodeVxCrFrameAckPayload(input.ack_seq));
 }
+
+export const encodeVxCrFrameAck = encodeVxCrFrameAckFrame;
 
 function validateFrameAck(
   header: Pick<VxCrFrameHeader, 'session_domain_id' | 'flags' | 'seq'>,
@@ -434,6 +443,7 @@ export function encodeVxCrFrame(
   if (!VALID_MSG_TYPES.has(input.msg_type)) {
     throw new VxCrProtocolError(`Unknown VXCR msg_type: 0x${input.msg_type.toString(16)}`);
   }
+  validateFlags(input.flags);
   if (input.msg_type === VXCR_MSG_TYPE.FRAME_ACK) validateFrameAck(input, payload);
   if (isDataPlaneMsgType(input.msg_type) && input.session_domain_id === 0n) {
     throw new VxCrProtocolError(`Data-plane msg_type 0x${input.msg_type.toString(16)} requires non-zero session_domain_id`);
@@ -479,6 +489,7 @@ export function decodeVxCrFrame(buf: Uint8Array): VxCrFrame & { frameLength: num
     throw new VxCrProtocolError(`Unknown VXCR msg_type: 0x${msgType.toString(16)}`);
   }
   const flags = view.readUInt32LE(8);
+  validateFlags(flags);
   const payloadLen = view.readUInt32LE(12);
   if (payloadLen > VXCR_MAX_FRAME_PAYLOAD_BYTES) {
     throw new VxCrProtocolError(
@@ -596,6 +607,16 @@ interface ActiveStreamBuffer {
   totalBytes: number;
 }
 
+export interface VxCrReassemblerOptions {
+  initialSeq?: bigint;
+  expectedBootId?: bigint | null;
+  maxChunksPerStream?: number;
+  requireNonZeroBootId?: boolean;
+  consumeFrameAck?: boolean;
+  onFrameAckRequired?: (frameSeq: bigint, header: VxCrFrameHeader) => void;
+  onFrameAck?: (ackSeq: bigint, header: VxCrFrameHeader) => void;
+}
+
 /**
  * Stateful fail-closed frame decoder + 64 KiB chunk reassembler enforcing:
  * - CRC32 verification on every frame
@@ -612,12 +633,17 @@ export class VxCrChunkReassembler {
   private readonly maxChunksPerStream: number;
   private readonly activeBySession = new Map<bigint, ActiveStreamBuffer>();
   private poisoned = false;
+  private lastAckSeq = 0n;
 
-  constructor(opts: { initialSeq?: bigint; expectedBootId?: bigint | null; maxChunksPerStream?: number } = {}) {
+  constructor(private readonly opts: VxCrReassemblerOptions = {}) {
     this.expectedSeq = opts.initialSeq ?? 1n;
     this.lockedBootId = opts.expectedBootId ?? null;
     this.maxChunksPerStream = Math.max(1, Math.floor(opts.maxChunksPerStream ?? VXCR_MAX_STREAM_CHUNKS));
   }
+
+  getExpectedSeq() { return this.expectedSeq; }
+  getLockedBootId() { return this.lockedBootId; }
+  getLastAckSeq() { return this.lastAckSeq; }
 
   hasTrailingBytes(): boolean {
     return this.pending.length > 0;
@@ -651,8 +677,9 @@ export class VxCrChunkReassembler {
       if (version !== VXCR_VERSION) {
         this.fail(`Unsupported VXCR version: ${version}`);
       }
+      if (this.pending.readUInt32LE(8) & ~VXCR_FLAGS_KNOWN) this.fail('Unknown VXCR flags');
       const payloadLen = this.pending.readUInt32LE(12);
-      if (this.pending.readUInt16LE(6) === VXCR_MSG_TYPE.FRAME_ACK && payloadLen !== FRAME_ACK_BYTES) {
+      if (this.pending.readUInt16LE(6) === VXCR_MSG_TYPE.FRAME_ACK && payloadLen !== VXCR_FRAME_ACK_PAYLOAD_BYTES) {
         this.fail('FRAME_ACK payload_len must be 8');
       }
       if (payloadLen > VXCR_MAX_FRAME_PAYLOAD_BYTES) {
@@ -672,7 +699,7 @@ export class VxCrChunkReassembler {
         throw err;
       }
 
-      const msg = this.ingestValidatedFrame(decoded);
+      const msg = this.acceptFrame(decoded, true);
       if (msg) messages.push(msg);
     }
 
@@ -683,16 +710,33 @@ export class VxCrChunkReassembler {
     if (this.poisoned) {
       throw new VxCrProtocolError('VxCrChunkReassembler is in fail-closed error state');
     }
-    if (frame.header.msg_type === VXCR_MSG_TYPE.FRAME_ACK) {
-      if (frame.header.payload_len !== frame.payload.byteLength) this.fail('FRAME_ACK payload_len mismatch');
-      try {
-        validateFrameAck(frame.header, frame.payload);
-      } catch (err) {
-        this.poisoned = true;
-        throw err;
+    return this.acceptFrame(frame, false);
+  }
+
+  private acceptFrame(frame: VxCrFrame, decoded: boolean): ReassembledVxCrMessage | null {
+    const { header, payload } = frame;
+    try {
+      if (!decoded) {
+        validateFlags(header.flags);
+        if (header.msg_type === VXCR_MSG_TYPE.FRAME_ACK) {
+          if (header.payload_len !== payload.byteLength) this.fail('FRAME_ACK payload_len mismatch');
+          validateFrameAck(header, payload);
+        }
       }
+      const message = this.ingestValidatedFrame(frame);
+      if (header.msg_type === VXCR_MSG_TYPE.FRAME_ACK) {
+        const ackSeq = decodeVxCrFrameAckPayload(payload);
+        if (ackSeq > this.lastAckSeq) this.lastAckSeq = ackSeq;
+        this.opts.onFrameAck?.(ackSeq, header);
+        if (this.opts.consumeFrameAck) return null;
+      } else if (header.flags & (VXCR_FLAG_ACK_REQ | VXCR_FLAG_STREAM_CHUNK)) {
+        this.opts.onFrameAckRequired?.(header.seq, header);
+      }
+      return message;
+    } catch (err) {
+      this.poisoned = true;
+      throw err;
     }
-    return this.ingestValidatedFrame(frame);
   }
 
   private ingestValidatedFrame(frame: VxCrFrame): ReassembledVxCrMessage | null {
@@ -703,6 +747,7 @@ export class VxCrChunkReassembler {
     }
     this.expectedSeq += 1n;
 
+    if (this.opts.requireNonZeroBootId && header.boot_id === 0n) this.fail('Expected non-zero boot_id');
     if (this.lockedBootId === null) {
       this.lockedBootId = header.boot_id;
     } else if (header.boot_id !== this.lockedBootId) {
@@ -801,3 +846,146 @@ export class VxCrChunkReassembler {
 }
 
 export { VxCrChunkReassembler as VxCrFrameDecoder };
+
+export const DOMAIN_QUOTA_SNAPSHOT_BYTES = 64;
+export const DOMAIN_OOM_SCOPE_NONE = 0;
+export const DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN = 1;
+export const DOMAIN_OOM_SCOPE_SESSION = 2;
+export const VXCR_RECEIPT_SNAPSHOT_BYTES = 196;
+
+export interface DomainQuotaSnapshotV1 {
+  version: number;
+  oom_scope: number;
+  tool_limit_pages: number;
+  tool_used_pages: number;
+  tool_peak_pages: number;
+  session_limit_pages: number;
+  session_used_pages: number;
+  session_peak_pages: number;
+  tool_quota_hits: bigint;
+  session_quota_hits_total: bigint;
+  session_quota_hits_delta: bigint;
+  reserved: bigint;
+}
+
+export function mapVexelOomScope(code: number): OomScope {
+  switch (code) {
+    case DOMAIN_OOM_SCOPE_NONE: return 'none';
+    case DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN: return 'tool_subdomain';
+    case DOMAIN_OOM_SCOPE_SESSION: return 'session';
+    default: return 'unknown';
+  }
+}
+
+export function encodeDomainQuotaSnapshot(q: DomainQuotaSnapshotV1): Buffer {
+  if (q.version !== 1) throw new VxCrProtocolError('Unsupported DomainQuotaSnapshot version');
+  const buf = Buffer.alloc(DOMAIN_QUOTA_SNAPSHOT_BYTES);
+  buf.writeUInt32LE(q.version, 0);
+  buf.writeUInt32LE(q.oom_scope, 4);
+  buf.writeUInt32LE(q.tool_limit_pages, 8);
+  buf.writeUInt32LE(q.tool_used_pages, 12);
+  buf.writeUInt32LE(q.tool_peak_pages, 16);
+  buf.writeUInt32LE(q.session_limit_pages, 20);
+  buf.writeUInt32LE(q.session_used_pages, 24);
+  buf.writeUInt32LE(q.session_peak_pages, 28);
+  buf.writeBigUInt64LE(q.tool_quota_hits, 32);
+  buf.writeBigUInt64LE(q.session_quota_hits_total, 40);
+  buf.writeBigUInt64LE(q.session_quota_hits_delta, 48);
+  buf.writeBigUInt64LE(q.reserved, 56);
+  return buf;
+}
+
+export function decodeDomainQuotaSnapshot(bytes: Uint8Array): DomainQuotaSnapshotV1 {
+  if (bytes.length !== DOMAIN_QUOTA_SNAPSHOT_BYTES) throw new VxCrProtocolError('Invalid DomainQuotaSnapshot length');
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = buf.readUInt32LE(0);
+  if (version !== 1) throw new VxCrProtocolError('Unsupported DomainQuotaSnapshot version');
+  return {
+    version,
+    oom_scope: buf.readUInt32LE(4),
+    tool_limit_pages: buf.readUInt32LE(8),
+    tool_used_pages: buf.readUInt32LE(12),
+    tool_peak_pages: buf.readUInt32LE(16),
+    session_limit_pages: buf.readUInt32LE(20),
+    session_used_pages: buf.readUInt32LE(24),
+    session_peak_pages: buf.readUInt32LE(28),
+    tool_quota_hits: buf.readBigUInt64LE(32),
+    session_quota_hits_total: buf.readBigUInt64LE(40),
+    session_quota_hits_delta: buf.readBigUInt64LE(48),
+    reserved: buf.readBigUInt64LE(56),
+  };
+}
+
+export interface ReceiptSnapshotV1 {
+  receipt: ExecutionReceiptV1;
+  cpuStats: DomainCpuStatsV1;
+  quota: DomainQuotaSnapshotV1;
+  clock_khz: number;
+}
+
+export function encodeReceiptSnapshotV1(snapshot: ReceiptSnapshotV1): Buffer {
+  const bytes = Buffer.alloc(VXCR_RECEIPT_SNAPSHOT_BYTES);
+  encodeExecutionReceipt(snapshot.receipt).copy(bytes, 0);
+  encodeDomainCpuStats(snapshot.cpuStats).copy(bytes, 72);
+  encodeDomainQuotaSnapshot(snapshot.quota).copy(bytes, 128);
+  bytes.writeUInt32LE(snapshot.clock_khz, 192);
+  return bytes;
+}
+
+export function decodeReceiptSnapshotV1(bytes: Uint8Array): ReceiptSnapshotV1 {
+  if (bytes.length !== VXCR_RECEIPT_SNAPSHOT_BYTES) throw new VxCrProtocolError('Invalid RECEIPT_SNAPSHOT length');
+  return {
+    receipt: decodeExecutionReceipt(bytes.subarray(0, 72)),
+    cpuStats: decodeDomainCpuStats(bytes.subarray(72, 128)),
+    quota: decodeDomainQuotaSnapshot(bytes.subarray(128, 192)),
+    clock_khz: Buffer.from(bytes.subarray(192)).readUInt32LE(),
+  };
+}
+
+export function projectVexelReceiptSnapshotToTelemetry(input: Omit<ProjectVexelReceiptInput,
+  'receipt' | 'cpuStats' | 'clock_khz' | 'oom_scope' | 'session_peak_pages' | 'tool_peak_pages'
+> & { snapshot: ReceiptSnapshotV1 | Uint8Array }): TelemetryProjectionV1 {
+  const { receipt, cpuStats, quota, clock_khz } = input.snapshot instanceof Uint8Array
+    ? decodeReceiptSnapshotV1(input.snapshot) : input.snapshot;
+  return projectVexelReceiptToTelemetry({
+    ...input, receipt, cpuStats, clock_khz,
+    oom_scope: mapVexelOomScope(quota.oom_scope),
+    session_peak_pages: quota.session_peak_pages,
+    tool_peak_pages: quota.tool_peak_pages,
+  });
+}
+
+function validateInputPath(path: string): void {
+  if (Buffer.byteLength(path) > 90 || path.includes('\0') || Buffer.from(path).toString() !== path ||
+      path.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new VxCrProtocolError('Invalid INPUT_FILE_PUT relative path');
+  }
+}
+
+export function encodeInputFilePutPayload(relPath: string, data: Uint8Array, mode = 0o644): Buffer {
+  validateInputPath(relPath);
+  const path = Buffer.from(relPath);
+  const header = Buffer.alloc(38);
+  header.writeUInt16LE(path.length, 0);
+  header.writeUInt32LE(mode, 2);
+  createHash('sha256').update(data).digest().copy(header, 6);
+  return Buffer.concat([header, path, data]);
+}
+
+export function decodeInputFilePutPayload(bytes: Uint8Array) {
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < 38) throw new VxCrProtocolError('Truncated INPUT_FILE_PUT header');
+  const pathLength = buf.readUInt16LE();
+  if (pathLength > 90) throw new VxCrProtocolError('Invalid INPUT_FILE_PUT path length');
+  const end = 38 + pathLength;
+  if (end > buf.length) throw new VxCrProtocolError('Truncated INPUT_FILE_PUT path');
+  const path = buf.subarray(38, end);
+  const relPath = path.toString();
+  if (!Buffer.from(relPath).equals(path)) throw new VxCrProtocolError('Invalid UTF-8 path');
+  validateInputPath(relPath);
+  const data = buf.subarray(end);
+  if (!createHash('sha256').update(data).digest().equals(buf.subarray(6, 38))) {
+    throw new VxCrProtocolError('INPUT_FILE_PUT SHA-256 mismatch');
+  }
+  return { relPath, mode: buf.readUInt32LE(2), data };
+}

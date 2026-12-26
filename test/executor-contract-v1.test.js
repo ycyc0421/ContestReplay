@@ -19,6 +19,18 @@ import {
   CPU_STATS_FLAG_FROZEN,
   CPU_STATS_FLAG_HIERARCHICAL_SCHED,
   DOCKER_ABI_PROFILE_V1,
+  DOMAIN_QUOTA_SNAPSHOT_BYTES,
+  VXCR_RECEIPT_SNAPSHOT_BYTES,
+  VXCR_FRAME_ACK_PAYLOAD_BYTES,
+  VXCR_FLAGS_KNOWN,
+  encodeVxCrFrameAck,
+  encodeDomainQuotaSnapshot,
+  decodeDomainQuotaSnapshot,
+  encodeReceiptSnapshotV1,
+  decodeReceiptSnapshotV1,
+  encodeInputFilePutPayload,
+  decodeInputFilePutPayload,
+  mapVexelOomScope,
   DOMAIN_CPU_STATS_BYTES,
   DOMAIN_CPU_STATS_VERSION,
   DockerExecutor,
@@ -188,6 +200,28 @@ test('locked binary codecs: 72B ExecutionReceipt, 56B DomainCpuStats, and VexelO
   assert.equal(cpuBuf.readUInt32LE(52), cpuInput.flags);
   assert.deepEqual(decodeDomainCpuStats(cpuBuf), cpuInput);
   assert.throws(() => decodeDomainCpuStats(cpuBuf.subarray(0, 55)), VxCrProtocolError);
+  const quota = {
+    version: 1, oom_scope: 2, tool_limit_pages: 3, tool_used_pages: 4, tool_peak_pages: 5,
+    session_limit_pages: 6, session_used_pages: 7, session_peak_pages: 8,
+    tool_quota_hits: 2n ** 60n, session_quota_hits_total: 10n, session_quota_hits_delta: 11n, reserved: 12n,
+  };
+  assert.deepEqual([0, 1, 2, 3].map(mapVexelOomScope), ['none', 'tool_subdomain', 'session', 'unknown']);
+  assert.equal(DOMAIN_QUOTA_SNAPSHOT_BYTES, 64);
+  const wire = Buffer.alloc(64);
+  for (let i = 0; i < 8; i++) wire.writeUInt32LE(i + 1, i * 4);
+  [2n ** 60n, 10n, 11n, 12n].forEach((v, i) => wire.writeBigUInt64LE(v, 32 + i * 8));
+  assert.deepEqual(encodeDomainQuotaSnapshot(quota), wire);
+  assert.deepEqual(decodeDomainQuotaSnapshot(wire), quota);
+  assert.throws(() => decodeDomainQuotaSnapshot(wire.subarray(1)), VxCrProtocolError);
+  assert.throws(() => encodeDomainQuotaSnapshot({ ...quota, version: 2 }), VxCrProtocolError);
+  assert.throws(() => decodeDomainQuotaSnapshot(Buffer.alloc(64)), VxCrProtocolError);
+  const snapshot = { receipt: receiptInput, cpuStats: cpuInput, quota, clock_khz: 0x01020304 };
+  assert.equal(VXCR_RECEIPT_SNAPSHOT_BYTES, 196);
+  const full = Buffer.concat([receiptBuf, cpuBuf, wire, Buffer.from([4, 3, 2, 1])]);
+  assert.deepEqual(encodeReceiptSnapshotV1(snapshot), full);
+  assert.deepEqual(decodeReceiptSnapshotV1(full), snapshot);
+  assert.throws(() => decodeReceiptSnapshotV1(full.subarray(1)), VxCrProtocolError);
+  assert.throws(() => decodeReceiptSnapshotV1(Buffer.concat([full, wire])), VxCrProtocolError);
   const badVer = Buffer.from(cpuBuf);
   badVer.writeUInt32LE(2, 0);
   assert.throws(() => decodeDomainCpuStats(badVer), VxCrProtocolError);
@@ -312,8 +346,9 @@ test('FRAME_ACK rejects malformed frames with valid CRC and poisons both decoder
     const invalid = { ...header, ...changes, payload_len: body.length };
     assert.throws(() => encodeVxCrFrame(invalid, body), error);
     // Construct invalid wire input independently of the ACK encoder's checks.
-    const raw = encodeVxCrFrame({ ...invalid, msg_type: VXCR_MSG_TYPE.HELLO_REQ }, body);
+    const raw = encodeVxCrFrame({ ...invalid, flags: 0, msg_type: VXCR_MSG_TYPE.HELLO_REQ }, body);
     raw.writeUInt16LE(0x010f, 6);
+    raw.writeUInt32LE(invalid.flags, 8);
     raw.writeUInt32LE(crc32Ieee(raw.subarray(0, -VXCR_CRC_BYTES)), raw.length - VXCR_CRC_BYTES);
     assert.throws(() => decodeVxCrFrame(raw), error);
     const decoder = new VxCrFrameDecoder();
@@ -1156,4 +1191,61 @@ test('fault, cancel, SandboxCleanupError queue halt, reconcile (alive/stopped/un
   assert.equal(crashRunMeta.execution_telemetry.receipt.receipt_sha256.status, 'unavailable_crash');
   assert.equal(crashRunMeta.execution_telemetry.wall_clock.settle_ms.status, 'absent');
   assert.equal(crashRunMeta.execution_telemetry.wall_clock.settle_ms.value, null);
+});
+
+test('INPUT_FILE_PUT locks LE offsets, UTF-8 paths and data digest', () => {
+  const data = Buffer.from([0, 0xff, 1]);
+  const path = '例/a';
+  const raw = encodeInputFilePutPayload(path, data, 0o600);
+  assert.deepEqual(raw, Buffer.concat([
+    Buffer.from([5, 0, 128, 1, 0, 0]), createHash('sha256').update(data).digest(), Buffer.from(path), data,
+  ]));
+  assert.deepEqual(decodeInputFilePutPayload(raw), { relPath: path, mode: 0o600, data });
+  assert.equal(decodeInputFilePutPayload(encodeInputFilePutPayload('文'.repeat(30), data)).mode, 0o644);
+  for (const bad of ['', '/a', 'a//b', 'a/', './a', 'a/../b', 'a/.', '..', 'a\0', '文'.repeat(31)]) {
+    assert.throws(() => encodeInputFilePutPayload(bad, data), VxCrProtocolError);
+    const header = Buffer.from(raw.subarray(0, 38));
+    header.writeUInt16LE(Buffer.byteLength(bad));
+    assert.throws(() => decodeInputFilePutPayload(Buffer.concat([header, Buffer.from(bad), data])), VxCrProtocolError);
+  }
+  for (const offset of [6, 38, raw.length - 1]) {
+    const corrupt = Buffer.from(raw);
+    corrupt[offset] ^= 255;
+    assert.throws(() => decodeInputFilePutPayload(corrupt), VxCrProtocolError);
+  }
+  for (const n of [0, 37, 42]) assert.throws(() => decodeInputFilePutPayload(raw.subarray(0, n)), VxCrProtocolError);
+});
+
+test('domain-zero flow control acknowledges before EOF and consumes only FRAME_ACK', () => {
+  assert.equal(VXCR_FRAME_ACK_PAYLOAD_BYTES, 8);
+  assert.equal(VXCR_FLAGS_KNOWN, 7);
+  const events = [];
+  const decoder = new VxCrChunkReassembler({
+    requireNonZeroBootId: true, consumeFrameAck: true,
+    onFrameAckRequired: (seq, h) => events.push(['tx', seq, h.flags]),
+    onFrameAck: (seq, h) => events.push(['rx', seq, h.seq]),
+  });
+  const frame = (seq, flags, boot_id = 7n) => encodeVxCrFrame({
+    msg_type: VXCR_MSG_TYPE.SESSION_PREPARE, session_domain_id: 0n, seq, flags, boot_id,
+  }, Buffer.from('a'));
+  const ack = (seq, ack_seq) => encodeVxCrFrameAck({ seq, ack_seq, boot_id: 7n });
+  assert.equal(decoder.getLastAckSeq(), 0n);
+  assert.equal(decoder.getLockedBootId(), null);
+  assert.deepEqual(decoder.pushBytes(frame(1n, 2)), []);
+  assert.deepEqual(events, [['tx', 1n, 2]]);
+  assert.equal(decoder.ingestFrame(decodeVxCrFrame(ack(2n, 8n))), null);
+  assert.deepEqual(decoder.pushBytes(ack(3n, 7n)), []);
+  assert.equal(decoder.pushBytes(frame(4n, 7))[0].payload.toString(), 'aa');
+  decoder.pushBytes(frame(5n, 1));
+  assert.deepEqual(events, [['tx', 1n, 2], ['rx', 8n, 2n], ['rx', 7n, 3n], ['tx', 4n, 7], ['tx', 5n, 1]]);
+  assert.equal(decoder.getLastAckSeq(), 8n);
+  assert.equal(decoder.getExpectedSeq(), 6n);
+  assert.equal(decoder.getLockedBootId(), 7n);
+  assert.throws(() => decoder.pushBytes(encodeVxCrFrameAck({ seq: 6n, ack_seq: 9n, boot_id: 8n })), /boot_id/);
+  assert.throws(() => new VxCrChunkReassembler({ requireNonZeroBootId: true }).pushBytes(frame(1n, 0, 0n)), /boot_id/);
+  assert.throws(() => frame(1n, 8), /flags/);
+  const unknown = frame(1n, 0);
+  unknown.writeUInt32LE(8, 8);
+  unknown.writeUInt32LE(crc32Ieee(unknown.subarray(0, -4)), unknown.length - 4);
+  assert.throws(() => decodeVxCrFrame(unknown), /flags/);
 });
