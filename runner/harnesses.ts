@@ -19,9 +19,9 @@ const temperature = z.number().min(0).max(2);
 const builtinOptions = z.strictObject({ temperature: z.preprocess(value => typeof value === 'string' && value.trim() ? Number(value) : value, temperature.default(0)) });
 const locale = z.enum(['C', 'C.UTF-8', 'POSIX']);
 const localeOptions = locale.options.map(value => ({ value, label: value }));
-const codexEnv = z.strictObject({ LANG: locale.optional(), LC_ALL: locale.optional() });
+export const harnessEnvSchema = z.strictObject({ LANG: locale.optional(), LC_ALL: locale.optional() });
 const emptyEnv = z.strictObject({});
-export type HarnessEnv = z.infer<typeof codexEnv>;
+export type HarnessEnv = z.infer<typeof harnessEnvSchema>;
 const override = z.strictObject({ model_verbosity: z.enum(['low', 'medium', 'high']).optional() });
 export type NativeOverride = z.infer<typeof override>;
 export const builtinModel = z.literal('gpt-4.1-2025-04-14');
@@ -34,7 +34,7 @@ const adapters = {
       { id: 'reasoning_effort', label: '推理强度', kind: 'select', required: false, default: 'default',
         options: ['default', ...efforts].map(value => ({ value, label: value === 'default' ? '使用模型默认值' : value })) },
     ],
-    options: codexOptions, model: codexModel, env: codexEnv,
+    options: codexOptions, model: codexModel, env: harnessEnvSchema,
   },
   'builtin-responses': {
     label: '内置 Responses', version: '0.1.0', image: 'cr-bench:0.1.0', native_format: 'json', supports_overrides: false,

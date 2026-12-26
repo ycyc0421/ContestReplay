@@ -1,5 +1,5 @@
 import { EventEmitter, once } from 'node:events';
-import { createConnection } from 'node:net';
+import { createConnection, Socket } from 'node:net';
 import { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -34,6 +34,7 @@ const helloReply = z.object({
   v: z.literal(1), boot_id: z.string(), boot_id_u64: domain,
   abi_profile: z.literal('vexelos-x86_64-musl-abi-v1'),
   clock_khz: z.int().positive(), clock_calibrated: z.boolean(),
+  max_session_quota_pages: z.uint32().positive().optional(),
   max_concurrent_sessions: z.int().positive(), capabilities: z.array(z.string()),
 });
 const ok = z.literal(true);
@@ -47,7 +48,7 @@ const destroyReply = z.discriminatedUnion('confirmed', [
   destroyed,
   z.object({
     confirmed: z.literal(false), domain_destroyed: z.boolean(), sandbox_destroyed: z.literal(false),
-    used_pages_after: z.uint32().optional(), error: z.string(),
+    used_pages_after: z.uint32().optional(), error: z.string().optional(),
   }),
 ]);
 const exitFields = z.object({
@@ -87,6 +88,7 @@ export interface VxCrSessionBridge {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly receiptSnapshot?: ReceiptSnapshotV1;
+  readonly hostCancelled: boolean;
   readonly completion: Promise<Completion>;
 }
 
@@ -123,6 +125,11 @@ class M1MockAgentAdapter {
   }
 }
 
+interface BridgeOptions {
+  m1MockAgent?: boolean;
+  onOutput?: (type: 'stdout' | 'stderr', chunk: Buffer) => void;
+}
+
 class SessionBridge implements VxCrSessionBridge {
   readonly brokerStream: Duplex;
   readonly completion: Promise<Completion>;
@@ -136,7 +143,8 @@ class SessionBridge implements VxCrSessionBridge {
   get stdout() { return Buffer.concat(this.out); }
   get stderr() { return Buffer.concat(this.err); }
 
-  constructor(send: (payload: Buffer) => Promise<void>, private readonly mock?: M1MockAgentAdapter) {
+  constructor(send: (payload: Buffer) => Promise<void>,
+              private readonly options: BridgeOptions, private readonly mock?: M1MockAgentAdapter) {
     this.completion = new Promise((resolve, reject) => {
       this.resolve = resolve;
       this.reject = reject;
@@ -186,14 +194,23 @@ class SessionBridge implements VxCrSessionBridge {
           this.fail(err instanceof Error ? err : new Error(String(err)));
         }
         break;
-      case M.STDOUT_CHUNK: this.out.push(payload); break;
-      case M.STDERR_CHUNK: this.err.push(payload); break;
+      case M.STDOUT_CHUNK:
+      case M.STDERR_CHUNK: {
+        const stdout = msg_type === M.STDOUT_CHUNK;
+        if (this.options.onOutput) this.options.onOutput(stdout ? 'stdout' : 'stderr', payload);
+        else (stdout ? this.out : this.err).push(payload);
+        break;
+      }
     }
   }
 
-  finish(result: Completion) {
+  hostCancelled = false;
+
+  finish(result: Completion, hostCancelled = false) {
+    if (this.state === 'finished' && 'exit_code' in result) throw new VxCrProtocolError('Duplicate SESSION_EXITED');
     if (this.state !== 'open') return;
     this.state = 'finished';
+    this.hostCancelled = hostCancelled;
     this.brokerStream.end();
     this.brokerStream.push(null);
     this.resolve(result);
@@ -259,7 +276,14 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   get faulted() { return !!this.failure && !this.closed; }
+  get usable() { return this.ready && !this.failure && !this.stream.destroyed; }
   get bootId() { return this.decoder.getLockedBootId(); }
+
+  setReferenced(active: boolean) {
+    if (!(this.stream instanceof Socket)) return;
+    if (active) this.stream.ref();
+    else this.stream.unref();
+  }
 
   close() {
     if (this.failure) return;
@@ -269,7 +293,9 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 
   private fail(reason: unknown) {
     if (this.failure) return;
-    const error = reason instanceof Error ? reason : new VxCrProtocolError(String(reason));
+    const error = reason instanceof z.ZodError || reason instanceof SyntaxError || reason instanceof TypeError
+      ? new VxCrProtocolError('Malformed VXCR message')
+      : reason instanceof Error ? reason : new VxCrProtocolError('VXCR transport failure');
     this.failure = error;
     for (const reject of this.pendingWrites) reject(error);
     this.pendingWrites.clear();
@@ -351,7 +377,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   private async send(type: VxCrMsgType, id: bigint, payload: Buffer) {
     try {
       const chunked = payload.length > VXCR_MAX_FRAME_PAYLOAD_BYTES;
-      for (let offset = 0; offset < payload.length; offset += VXCR_MAX_FRAME_PAYLOAD_BYTES) {
+      for (let offset = 0; offset === 0 || offset < payload.length; offset += VXCR_MAX_FRAME_PAYLOAD_BYTES) {
         if (this.failure) throw this.failure;
         const end = Math.min(offset + VXCR_MAX_FRAME_PAYLOAD_BYTES, payload.length);
         const flags = chunked ? VXCR_FLAG_STREAM_CHUNK | VXCR_FLAG_ACK_REQ |
@@ -448,15 +474,24 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     return this.rpc(id, M.SESSION_START, M.SESSION_STARTED, started);
   }
 
-  async cancelSession(id: bigint) {
-    const result = await this.rpc(id, M.SESSION_CANCEL, M.SESSION_CANCEL_ACK, cancelled);
-    this.bridges.get(id)?.finish(result);
-    return result;
+  async cancelSession(id: bigint, graceMs?: number) {
+    // A wedged FD 3 transfer can block both cancel and force destroy before
+    // their RPC clocks start. The supervisor's grace period covers that wait.
+    const deadline = graceMs === undefined ? undefined : setTimeout(
+      () => this.fail(new VxCrProtocolError('VXCR cancellation timeout')), graceMs,
+    );
+    try {
+      const result = await this.rpc(id, M.SESSION_CANCEL, M.SESSION_CANCEL_ACK, cancelled);
+      this.bridges.get(id)?.finish(result, result.aborted);
+      return result;
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   async destroySession(id: bigint) {
     const result = await this.rpc(id, M.SESSION_DESTROY, M.DESTROY_CONFIRMED, destroyReply);
-    if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + result.error);
+    if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + (result.error ?? 'unconfirmed'));
     this.bridges.get(id)?.finish(result);
     this.bridges.delete(id);
     return result;
@@ -467,7 +502,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   /** Bind before SESSION_START so even the first FD 3 write reaches the host broker. */
-  openSessionBridge(id: bigint, opts: { m1MockAgent?: boolean } = {}): VxCrSessionBridge {
+  openSessionBridge(id: bigint, opts: BridgeOptions = {}): VxCrSessionBridge {
     if (this.failure) throw this.failure;
     if (!this.ready) throw new VxCrProtocolError('HELLO required');
     domain.parse(id);
@@ -476,10 +511,15 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
       payload => this.enqueue(id, () => this.enqueue('tx', async () => {
         // A cancellation can finish while the broker is preparing its response.
         if (!bridge.brokerStream.writableEnded && !bridge.brokerStream.destroyed) {
-          await this.send(M.BROKER_IPC_MSG, id, payload);
+          const timer = setTimeout(() => this.fail(new VxCrProtocolError('Broker write timeout')), this.opts.rpcTimeoutMs ?? 60_000);
+          try {
+            await this.send(M.BROKER_IPC_MSG, id, payload);
+          } finally {
+            clearTimeout(timer);
+          }
         }
       })),
-      opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,
+      opts, opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,
     );
     this.bridges.set(id, bridge);
     return bridge;
@@ -487,17 +527,19 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 }
 
 export async function connectVxCrUnixSocket(socketPath: string, opts: VxCrTransportOptions & {
+  signal?: AbortSignal;
   connectTimeoutMs?: number;
   retryIntervalMs?: number;
 } = {}): Promise<VxCrTransport> {
   const deadline = performance.now() + (opts.connectTimeoutMs ?? 15_000);
   while (true) {
+    opts.signal?.throwIfAborted();
     const timeout = deadline - performance.now();
     if (timeout <= 0) throw new Error('VXCR connect timeout');
     const socket = createConnection(socketPath);
     const timer = setTimeout(() => socket.destroy(new Error('VXCR connect timeout')), timeout);
     try {
-      await once(socket, 'connect');
+      await once(socket, 'connect', { signal: opts.signal });
       return new VxCrTransport(socket, opts);
     } catch (err) {
       socket.destroy();
@@ -506,6 +548,6 @@ export async function connectVxCrUnixSocket(socketPath: string, opts: VxCrTransp
     } finally {
       clearTimeout(timer);
     }
-    await delay(Math.max(0, Math.min(deadline - performance.now(), opts.retryIntervalMs ?? 50)));
+    await delay(Math.max(0, Math.min(deadline - performance.now(), opts.retryIntervalMs ?? 50)), undefined, { signal: opts.signal });
   }
 }

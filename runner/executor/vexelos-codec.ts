@@ -955,7 +955,7 @@ export function projectVexelReceiptSnapshotToTelemetry(input: Omit<ProjectVexelR
   });
 }
 
-function validateInputPath(path: string): void {
+export function validateInputPath(path: string): void {
   if (Buffer.byteLength(path) > 90 || path.includes('\0') || Buffer.from(path).toString() !== path ||
       path.split('/').some(part => !part || part === '.' || part === '..')) {
     throw new VxCrProtocolError('Invalid INPUT_FILE_PUT relative path');

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Writable } from 'node:stream';
+import type { Duplex, Writable } from 'node:stream';
 import { z } from 'zod';
 import { canonical } from '../serialization.js';
 import type { HarnessEnv } from '../harnesses.js';
@@ -159,6 +159,10 @@ export function environmentAntiMixingKey(
 // --- ExecutorV1 (8 Methods) ---
 
 export interface ExecutorPrepareSpec {
+  /** Record the allocation before staging inputs, including partial prepares. */
+  readonly on_allocated?: (handle: ExecutionHandle) => void;
+  readonly attachments?: readonly { name: string; bytes: Uint8Array }[];
+  readonly env?: HarnessEnv;
   readonly run_id: string;
   readonly harness: 'builtin-responses' | 'codex' | 'broker-fd';
   readonly harness_version: string;
@@ -183,6 +187,7 @@ export interface PreparedExecution {
 }
 
 export interface ExecutorStartSpec {
+  readonly bind_broker?: (stream: Duplex) => void;
   readonly deadline_ms?: number;
   readonly initial_input?: string;
   readonly on_stdout?: (chunk: Buffer) => void;
@@ -222,6 +227,9 @@ export type ExecutorCancelReason =
   | (string & {});
 
 export interface ExecutorCollectResult {
+  readonly cancelled?: boolean;
+  readonly guest_aborted?: boolean;
+  readonly fault_reason?: string;
   readonly handle: ExecutionHandle;
   readonly exit_code: number | null;
   readonly oom_killed: boolean | null;
@@ -241,7 +249,7 @@ export interface ExecutorDestroyResult {
 
 export type ReconcileSpec =
   | { readonly mode: 'handle'; readonly handle: ExecutionHandle }
-  | { readonly mode: 'workspace'; readonly run_ids: readonly string[]; readonly workspace_root?: string };
+  | { readonly mode: 'workspace'; readonly run_ids: readonly string[]; readonly workspace_root?: string; readonly handles?: readonly ExecutionHandle[] };
 
 export interface ReconcileHandleResult {
   readonly run_id: string;
@@ -280,6 +288,7 @@ export interface SharedVmSessionFaultNotification {
 export interface SharedVmSessionRegistration {
   readonly handle: ExecutionHandle;
   readonly onFault: (notification: SharedVmSessionFaultNotification) => void | Promise<void>;
+  readonly onTeardown?: (confirmation: Promise<void>) => void;
 }
 
 export interface SharedVmBlastRadiusOutcome {
@@ -333,33 +342,25 @@ export class SharedVmBlastRadiusCoordinator {
     const affectedRunIds = registrations.map(r => r.handle.run_id);
     const affectedDomainIds = registrations.map(r => r.handle.session_domain_id);
 
-    await Promise.allSettled(
-      registrations.map(reg =>
-        Promise.resolve(
-          reg.onFault({
-            handle: reg.handle,
-            status: 'void',
-            reason: 'sandbox_exited',
-            backend_fault_reason: backendFaultReason,
-            telemetry_status: 'unavailable_crash',
-          }),
-        ),
-      ),
-    );
-
-    let confirmed = false;
-    try {
-      const result = await teardownVm(sandboxInstanceId);
-      confirmed = result !== false;
-    } catch (cause) {
-      throw new SandboxCleanupError(cause);
-    }
-    if (!confirmed) {
-      throw new SandboxCleanupError(
-        new Error(`Full VM teardown for ${sandboxInstanceId} was not confirmed after backend_fault (${backendFaultReason})`),
-      );
-    }
-
+    const notifications = registrations.map(async reg => reg.onFault({
+      handle: reg.handle,
+      status: 'void',
+      reason: 'sandbox_exited',
+      backend_fault_reason: backendFaultReason,
+      telemetry_status: 'unavailable_crash',
+    }));
+    const confirmation = Promise.allSettled(notifications).then(async () => {
+      try {
+        if (await teardownVm(sandboxInstanceId) === false) {
+          throw new Error(`Full VM teardown for ${sandboxInstanceId} was not confirmed after backend_fault (${backendFaultReason})`);
+        }
+      } catch (cause) {
+        throw new SandboxCleanupError(cause);
+      }
+    });
+    // All co-resident destroy calls must observe the same VM teardown result.
+    for (const reg of registrations) reg.onTeardown?.(confirmation);
+    await confirmation;
     this.sessionsByInstance.delete(sandboxInstanceId);
     return {
       sandbox_instance_id: sandboxInstanceId,

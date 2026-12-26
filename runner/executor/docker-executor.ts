@@ -1,3 +1,4 @@
+import { ExecutionEvents } from './execution-events.js';
 import { performance } from 'node:perf_hooks';
 import {
   attachContainer,
@@ -46,9 +47,6 @@ export interface DockerExecutorDeps {
   maxOutputBufferEvents?: number;
 }
 
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-type ExecutorEventPayload = DistributiveOmit<ExecutorEvent, 'seq' | 'timestamp'>;
-
 interface DockerSessionState {
   handle: ExecutionHandle;
   spec: ExecutorPrepareSpec;
@@ -59,12 +57,7 @@ interface DockerSessionState {
   exitCode: number | null;
   oomKilled: boolean | null;
   attached?: ReturnType<typeof attachContainer>;
-  events: ExecutorEvent[];
-  outputEventCount: number;
-  outputBufferedBytes: number;
-  seq: number;
-  closed: boolean;
-  waiters: Set<() => void>;
+  events: ExecutionEvents;
 }
 
 /**
@@ -90,54 +83,6 @@ export class DockerExecutor implements ExecutorV1 {
     };
     this.maxOutputBufferBytes = Math.max(0, Math.floor(deps.maxOutputBufferBytes ?? DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_BYTES));
     this.maxOutputBufferEvents = Math.max(0, Math.floor(deps.maxOutputBufferEvents ?? DOCKER_EXECUTOR_MAX_OUTPUT_BUFFER_EVENTS));
-  }
-
-  private emit(session: DockerSessionState, event: ExecutorEventPayload): void {
-    const isOutputChunk = event.type === 'stdout' || event.type === 'stderr';
-    let payload: ExecutorEventPayload = event;
-
-    if (isOutputChunk) {
-      if (this.maxOutputBufferBytes === 0 || this.maxOutputBufferEvents === 0) {
-        return;
-      }
-      let chunk = event.chunk;
-      if (chunk.byteLength > this.maxOutputBufferBytes) {
-        chunk = Buffer.from(chunk.subarray(chunk.byteLength - this.maxOutputBufferBytes));
-        payload = { type: event.type, chunk };
-      }
-      // Evict oldest stdout/stderr chunks to stay strictly bounded in memory while
-      // ALWAYS retaining lifecycle and control events (state_changed, exited, backend_fault, etc.).
-      while (
-        session.outputEventCount >= this.maxOutputBufferEvents ||
-        session.outputBufferedBytes + chunk.byteLength > this.maxOutputBufferBytes
-      ) {
-        const oldestIdx = session.events.findIndex(ev => ev.type === 'stdout' || ev.type === 'stderr');
-        if (oldestIdx === -1) break;
-        const evicted = session.events[oldestIdx]!;
-        if (evicted.type === 'stdout' || evicted.type === 'stderr') {
-          session.outputEventCount = Math.max(0, session.outputEventCount - 1);
-          session.outputBufferedBytes = Math.max(0, session.outputBufferedBytes - evicted.chunk.byteLength);
-        }
-        session.events.splice(oldestIdx, 1);
-      }
-      session.outputEventCount++;
-      session.outputBufferedBytes += chunk.byteLength;
-    }
-
-    const entry = {
-      ...payload,
-      seq: ++session.seq,
-      timestamp: new Date().toISOString(),
-    } as ExecutorEvent;
-    session.events.push(entry);
-    for (const wake of session.waiters) wake();
-    session.waiters.clear();
-  }
-
-  private closeEvents(session: DockerSessionState): void {
-    session.closed = true;
-    for (const wake of session.waiters) wake();
-    session.waiters.clear();
   }
 
   private async resolveVersion(signal?: AbortSignal): Promise<string> {
@@ -227,15 +172,10 @@ export class DockerExecutor implements ExecutorV1 {
       prepareMs,
       exitCode: null,
       oomKilled: null,
-      events: [],
-      outputEventCount: 0,
-      outputBufferedBytes: 0,
-      seq: 0,
-      closed: false,
-      waiters: new Set(),
+      events: new ExecutionEvents(this.maxOutputBufferBytes, this.maxOutputBufferEvents),
     };
     this.sessions.set(handle.run_id, session);
-    this.emit(session, { type: 'state_changed', state: 'preparing' });
+    session.events.emit({ type: 'state_changed', state: 'preparing' });
 
     return { handle, fingerprint, prepare_ms: prepareMs };
   }
@@ -252,23 +192,23 @@ export class DockerExecutor implements ExecutorV1 {
       isCodex,
       onStderr: chunk => {
         spec.on_stderr?.(chunk);
-        this.emit(session, { type: 'stderr', chunk });
+        session.events.emit({ type: 'stderr', chunk });
       },
       onStdout: chunk => {
         spec.on_stdout?.(chunk);
-        this.emit(session, { type: 'stdout', chunk });
+        session.events.emit({ type: 'stdout', chunk });
       },
     });
     session.attached = attached;
     session.startPerfMs = performance.now();
     session.state = 'running';
     const startedAt = new Date().toISOString();
-    this.emit(session, { type: 'state_changed', state: 'running' });
+    session.events.emit({ type: 'state_changed', state: 'running' });
 
     const exited = attached.exited.then(code => {
       session.exitCode = code;
       session.exitPerfMs = performance.now();
-      this.emit(session, { type: 'exited', exit_code: code, oom_killed: session.oomKilled });
+      session.events.emit({ type: 'exited', exit_code: code, oom_killed: session.oomKilled });
       return code;
     });
 
@@ -288,36 +228,14 @@ export class DockerExecutor implements ExecutorV1 {
   async *events(handle: ExecutionHandle, opts?: ExecutorEventsOptions): AsyncIterable<ExecutorEvent> {
     const session = this.sessions.get(handle.run_id);
     if (!session) return;
-    let lastDeliveredSeq = opts?.afterSeq ?? 0;
-    while (true) {
-      // Snapshot pending events strictly above lastDeliveredSeq so ring-buffer eviction
-      // of old stdout/stderr chunks never drifts cursor indices or skips lifecycle events.
-      const batch = session.events.filter(ev => ev.seq > lastDeliveredSeq);
-      if (batch.length > 0) {
-        for (const ev of batch) {
-          lastDeliveredSeq = ev.seq;
-          yield ev;
-        }
-        continue;
-      }
-      if (session.closed || opts?.signal?.aborted) break;
-      await new Promise<void>(resolve => {
-        const wake = () => {
-          session.waiters.delete(wake);
-          opts?.signal?.removeEventListener('abort', wake);
-          resolve();
-        };
-        session.waiters.add(wake);
-        opts?.signal?.addEventListener('abort', wake, { once: true });
-      });
-    }
+    yield* session.events.read(opts);
   }
 
   async cancel(handle: ExecutionHandle, reason: ExecutorCancelReason, graceMs = 2_000): Promise<void> {
     const session = this.sessions.get(handle.run_id);
     if (session && session.state === 'running') {
       session.state = 'settling';
-      this.emit(session, { type: 'state_changed', state: 'settling', detail: reason });
+      session.events.emit({ type: 'state_changed', state: 'settling', detail: reason });
     }
     const timeoutSec = Math.max(1, Math.ceil(graceMs / 1_000));
     await this.deps.stopContainer(handle.run_id, timeoutSec);
@@ -384,7 +302,7 @@ export class DockerExecutor implements ExecutorV1 {
     } catch (cause) {
       if (session) {
         session.state = 'cleanup_pending';
-        this.emit(session, { type: 'state_changed', state: 'cleanup_pending', detail: 'sandbox_cleanup_failed' });
+        session.events.emit({ type: 'state_changed', state: 'cleanup_pending', detail: 'sandbox_cleanup_failed' });
       }
       throw new SandboxCleanupError(cause);
     } finally {
@@ -399,8 +317,8 @@ export class DockerExecutor implements ExecutorV1 {
 
     if (session) {
       session.state = 'terminal';
-      this.emit(session, { type: 'state_changed', state: 'terminal' });
-      this.closeEvents(session);
+      session.events.emit({ type: 'state_changed', state: 'terminal' });
+      session.events.close();
       this.sessions.delete(handle.run_id);
     }
 
