@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { loadInputs } from '../dist/config.js';
 import {
   VXCR_MSG_TYPE as M, VxCrTransport, VxCrProtocolError, VxCrRequestError, attachHostBroker, connectVxCrUnixSocket,
-  crc32Ieee, decodeInputFilePutPayload, decodeVxCrFrame, encodeBrokerFrame, encodeVxCrFrame,
+  crc32Ieee, decodeInputFilePutPayload, encodeBrokerFrame,
   encodeVxCrFrameAck, projectVexelReceiptSnapshotToTelemetry, telemetryProjectionV1Schema,
 } from '../dist/executor/index.js';
 
