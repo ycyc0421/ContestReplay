@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { makeVmFingerprint } from './test/vm-fingerprint';
 import { App } from './App';
-import { datasetMetaSchema, parseResultsBundleText, type NormalizedResult } from './lib/results-schema';
+import { datasetMetaSchema, MAX_IMPORT_BYTES, parseResultsBundleText, type NormalizedResult } from './lib/results-schema';
 
 function loadFixtures() {
   const officialRaw = readFileSync(resolve(import.meta.dirname, '../public/data/official-results.json'), 'utf8');
@@ -39,7 +40,8 @@ describe('Classic XCPCIO Precision Board App', () => {
     const runsBadge = screen.getByTestId('runs-badge-codex-gpt53-high-fast');
     expect(runsBadge).toHaveTextContent('×3');
     await user.click(runsBadge);
-    expect(screen.getByTestId('entrant-runs-popover-codex-gpt53-high-fast')).toBeInTheDocument();
+    expect(screen.getByTestId('entrant-runs-popover-codex-gpt53-high-fast'))
+      .toHaveTextContent('docker / linux-x86_64-oci-legacy / container_1to1');
     await user.click(screen.getByTestId('select-repeat-run-codex-gpt53-high-fast-3'));
     expect(within(topRow).getByText('8')).toBeInTheDocument();
     expect(within(topRow).getByText('930')).toBeInTheDocument();
@@ -74,6 +76,57 @@ describe('Classic XCPCIO Precision Board App', () => {
     // Switch to Team Rank (全部配置（队排）) -> all distinct configs ranked independently
     await user.click(screen.getByRole('tab', { name: '全部配置（队排）' }));
     expect(screen.getByTestId('standings-row-codex-gpt53-low-std')).toBeInTheDocument();
+  });
+
+  it('reports oversized, malformed and empty imports and recovers on a valid file', async () => {
+    const user = userEvent.setup();
+    const { official, meta, sampleRaw } = loadFixtures();
+    render(<App initialOfficialResults={official} initialDatasetMeta={meta} />);
+    await user.click(screen.getByRole('button', { name: /导入自跑 results\.json/ }));
+    const input = screen.getByTestId('results-file-input');
+    const upload = (data: BlobPart) => user.upload(input, new File([data], 'results.json', { type: 'application/json' }));
+    await upload(new Uint8Array(MAX_IMPORT_BYTES + 1));
+    expect(await screen.findByRole('alert')).toHaveTextContent('文件超过 16 MB');
+    await upload('{');
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法解析 JSON');
+    await upload(JSON.stringify({ schema_version: 4, results: [] }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('results 为空数组');
+    expect(screen.queryByTestId('import-audit-report')).toBeNull();
+    await upload(sampleRaw);
+    expect(await screen.findByTestId('import-audit-report')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('previews v4 environment mismatches without ranking and shows unknown contests as read-only', async () => {
+    const user = userEvent.setup();
+    const { official, meta, sampleRaw } = loadFixtures();
+    const [run, other] = JSON.parse(sampleRaw).results;
+    const results = [
+      { ...run, environment_fingerprint: makeVmFingerprint(run.protocol_sha256) },
+      { ...other, contest_id: 'missing-contest' },
+    ];
+    render(<App initialOfficialResults={official} initialDatasetMeta={meta} />);
+    await user.click(screen.getByRole('button', { name: /评测口径、协议摘要与数据基线/ }));
+    expect(screen.getByText('docker / linux-x86_64-oci-legacy / container_1to1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /导入自跑 results\.json/ }));
+    const file = new File([JSON.stringify({ schema_version: 4, results })], 'results.json', { type: 'application/json' });
+    await user.upload(screen.getByTestId('results-file-input'), file);
+    const report = await screen.findByTestId('import-audit-report');
+    expect(report).toHaveTextContent('执行环境指纹不一致');
+    await user.click(screen.getByRole('button', { name: '返回榜单查看对比' }));
+    expect(screen.getByText(/未知场次 missing-contest/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /切换至 missing-contest/ })).toBeNull();
+    const panel = screen.getByTestId('mismatch-isolation-panel');
+    expect(panel).toHaveTextContent('执行环境指纹不一致');
+    const rowId = 'standings-row-local-codex-tuned';
+    expect(screen.queryByTestId(rowId)).toBeNull();
+    const preview = within(panel).getByRole('checkbox');
+    await user.click(preview);
+    const row = screen.getByTestId(rowId);
+    expect(within(row).getAllByRole('cell')[0]).toHaveTextContent('—');
+    expect(within(row).getByRole('checkbox')).toBeDisabled();
+    await user.click(preview);
+    expect(screen.queryByTestId(rowId)).toBeNull();
   });
 
   it('imports local results.json with consistent + mismatched runs, reports duplicate run_id conflicts, and launches Ghost Racing', async () => {

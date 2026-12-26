@@ -648,7 +648,7 @@ export function StandingsView({
                     Σ
                   </td>
                   <td className="xcpc-sticky-team px-3 text-left text-[12px] font-semibold text-foreground">
-                    全场通过 / 提交统计（含变体共 {output.summaryStats.total_configs} 组配置）
+                    全场通过 / 提交统计（含变体共 {output.summaryStats.ranked_configs} 组配置）
                   </td>
                   <td className="px-1 text-center font-mono text-[12px] font-semibold tabular-nums text-ink-secondary">
                     {formatNumber(output.summaryStats.avg_primary)}
@@ -684,7 +684,7 @@ export function StandingsView({
                   {output.mismatchedContestImports.length} 个导入运行因协议、数据版本或执行环境不一致已隔离
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  仅当场次 ID、data_version、contest_revision、protocol_sha256 与执行环境指纹 完全一致时才并入正式排名。
+                  仅当场次 ID、data_version、contest_revision、protocol_sha256 与执行环境指纹完全一致时才并入正式排名。
                 </p>
               </div>
             </div>
@@ -753,10 +753,14 @@ export function StandingsView({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] border border-border-subtle bg-surface-subtle px-3 py-2 text-[12px] text-muted-foreground">
           <span>另有 {output.otherContestImports.length} 个已导入运行属于其他场次。</span>
           <div className="flex flex-wrap gap-1.5">
-            {[...new Set(output.otherContestImports.map(item => item.result.contest_id))].map(cid => (
+            {[...new Map(output.otherContestImports.map(({ consistency }) => [
+              consistency.contest_id, consistency.baseline,
+            ]))].map(([cid, target]) => target ? (
               <Button key={cid} variant="secondary" size="sm" onClick={() => onSwitchContest(cid)}>
                 切换至 {cid}
               </Button>
+            ) : (
+              <span key={cid} className="break-all">未知场次 {cid}（无官方基线）</span>
             ))}
           </div>
         </div>
@@ -805,6 +809,16 @@ export function StandingsView({
                     <dd className="text-foreground">
                       {baseline.protocol_id} v{baseline.protocol_version}
                     </dd>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <dt className="text-muted-foreground">environment</dt>
+                    <dd className="break-all text-right text-foreground">
+                      {baseline.environment.backend} / {baseline.environment.abi_profile} / {baseline.environment.topology}
+                    </dd>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <dt className="text-muted-foreground">kernel_sha</dt>
+                    <dd className="break-all text-right text-foreground">{baseline.environment.kernel_sha ?? '—'}</dd>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <dt className="text-muted-foreground">protocol_sha256</dt>

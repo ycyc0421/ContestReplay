@@ -8,7 +8,9 @@ import {
   MAX_IMPORT_BYTES,
   parseResultsBundle,
   parseResultsBundleText,
+  telemetryProjectionV1Schema,
 } from './results-schema';
+import { makeVmFingerprint } from '../test/vm-fingerprint';
 
 const DIGEST_A = 'a'.repeat(64);
 const DIGEST_B = 'b'.repeat(64);
@@ -31,20 +33,7 @@ const v4Run = {
   model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'] },
   score: 2,
   max_score: 5,
-  environment_fingerprint: {
-    schema_version: 1,
-    backend: 'vexelos-vm',
-    backend_version: '0.1.0',
-    kernel_sha: `sha256:${DIGEST_A}`,
-    image_or_rootfs_sha: `sha256:${DIGEST_B}`,
-    abi_profile: 'vexelos-x86_64-musl-abi-v1',
-    topology: 'vm_1to1',
-    harness_version: '0.170.0',
-    toolchain_version: 'musl-1.2.5',
-    resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
-    protocol_fingerprint: DIGEST_B,
-    fingerprint_sha256: DIGEST_C,
-  },
+  environment_fingerprint: { ...makeVmFingerprint(DIGEST_B), kernel_sha: `sha256:${DIGEST_A}` },
   submissions: [],
 };
 
@@ -279,6 +268,48 @@ describe('results-schema v1/v2/v3 parsing & normalization', () => {
     };
     const parsed = parseResultsBundle({ schema_version: 4, results: [v4Run, otherKernel] }, 'imported');
     expect(parsed).toMatchObject({ ok: true, duplicateConflicts: [{ kind: 'within_import_conflict' }] });
+  });
+
+  it('flags a changed full fingerprint even with the same normalized environment', () => {
+    const changed = {
+      ...v4Run,
+      environment_fingerprint: { ...v4Run.environment_fingerprint, fingerprint_sha256: DIGEST_B },
+    };
+    const parsed = parseResultsBundle({ schema_version: 4, results: [v4Run, changed] }, 'imported');
+    expect(parsed).toMatchObject({ ok: true, duplicateConflicts: [{ kind: 'within_import_conflict' }] });
+  });
+
+  it('rejects fake zeros and missing ok values when parsing v4 telemetry', () => {
+    const absent = { status: 'absent', value: null, unit: 'ms', trust_level: 'host_measured' };
+    const fields = telemetryProjectionV1Schema.shape;
+    const absentMetrics = (shape: object) => Object.fromEntries(Object.keys(shape).map(key => [key, absent]));
+    const telemetry = {
+      schema_version: 1,
+      identity: {
+        run_id: v4Run.run_id, backend: 'vexelos-vm', sandbox_instance_id: 'vm', session_id: 's', domain_id: 'd',
+      },
+      wall_clock: absentMetrics(fields.wall_clock.shape),
+      model: absentMetrics(fields.model.shape),
+      cpu: absentMetrics(fields.cpu.shape),
+      resources: absentMetrics(fields.resources.shape),
+      security: absentMetrics(fields.security.shape),
+      tools: absentMetrics(fields.tools.shape),
+      receipt: { ...absentMetrics(fields.receipt.shape), present: false },
+      guest_diag: absentMetrics(fields.guest_diag.shape),
+    };
+    const parseWall = (status: string, value: number | null) => {
+      const wall_clock = { ...telemetry.wall_clock, wall_ms: { ...absent, status, value } };
+      const run = { ...v4Run, execution_telemetry: { ...telemetry, wall_clock } };
+      return parseResultsBundle({ schema_version: 4, results: [run] }, 'imported');
+    };
+    expect(parseWall('absent', null).ok).toBe(true);
+    expect(parseWall('ok', 0).ok).toBe(true);
+    for (const parsed of [parseWall('absent', 0), parseWall('ok', null)]) {
+      expect(parsed).toMatchObject({
+        ok: false,
+        details: [expect.stringContaining('execution_telemetry.wall_clock.wall_ms.value')],
+      });
+    }
   });
 
   it('parses schema_version 4 with environment_fingerprint, enforces no-fake-zero metrics, and normalizes legacy v1-v3 environments', () => {

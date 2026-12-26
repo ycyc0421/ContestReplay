@@ -236,22 +236,28 @@ export function auditImportedResults(
   return inspectImportedResults(importedResults, officialResults, baselines).items;
 }
 
-/**
- * Policy A — Layer 1 Repeat Run Aggregation:
- * Group runs sharing `(source, contest_id, agent_revision, environment, consistency_bucket)` into
- * a single `EntrantConfigEntry`, sorted best-first under active scoring mode.
- */
+// Both ranking layers must keep incompatible preview runs in separate groups.
+function aggregationKey({ result, isUnranked }: ScoredRun, identity: string): string {
+  const env = resolveNormalizedEnvironment(result);
+  const environmentKey = [env.backend, env.abi_profile, env.topology, env.kernel_sha];
+  const previewKey = isUnranked ? [
+    result.data_version,
+    result.contest_revision,
+    result.protocol_id,
+    result.protocol_version,
+    result.protocol_sha256,
+    result.harness.kind,
+    result.harness.version,
+    result.environment_fingerprint?.harness_version,
+  ] : null;
+  return JSON.stringify([result.source, result.contest_id, environmentKey, previewKey, identity]);
+}
+
 function aggregateRepeatRuns(runs: readonly ScoredRun[]): EntrantConfigEntry[] {
   const buckets = new Map<string, ScoredRun[]>();
 
   for (const run of runs) {
-    const consistencyBucket =
-      run.result.source === 'imported'
-        ? (run.isUnranked ? 'imported-mismatch' : 'imported')
-        : 'official';
-    const env = resolveNormalizedEnvironment(run.result);
-    const environmentKey = [env.backend, env.abi_profile, env.topology, env.kernel_sha].join('|');
-    const configKey = `${consistencyBucket}:${run.result.contest_id}:${run.result.agent_revision}:${environmentKey}`;
+    const configKey = aggregationKey(run, run.result.agent_revision);
     const list = buckets.get(configKey);
     if (list) list.push(run);
     else buckets.set(configKey, [run]);
@@ -314,21 +320,18 @@ export function buildLeaderboard(
   const consistentImports = sameContestImports.filter(item => item.consistency.status === 'consistent');
   const mismatchedContestImports = sameContestImports.filter(item => item.consistency.status === 'mismatch');
 
-  // Derive ordered problem IDs from dataset-meta + all contest submissions (stable even while searching)
-  const problemSet = new Set<string>(query.knownProblemIds ?? []);
-  for (const run of contestOfficial) {
-    for (const sub of run.submissions) problemSet.add(sub.problem_id);
-  }
-  for (const item of sameContestImports) {
-    for (const sub of item.result.submissions) problemSet.add(sub.problem_id);
-  }
-  const problemIds = [...problemSet].sort(compareProblemIds);
-
   const allPoolForFacets = [
     ...contestOfficial,
     ...consistentImports.map(item => item.result),
     ...(query.includeInconsistentImports ? mismatchedContestImports.map(item => item.result) : []),
   ];
+
+  // Keep columns stable across filters, excluding isolated imports until preview is enabled.
+  const problemSet = new Set<string>(query.knownProblemIds ?? []);
+  for (const run of allPoolForFacets) {
+    for (const sub of run.submissions) problemSet.add(sub.problem_id);
+  }
+  const problemIds = [...problemSet].sort(compareProblemIds);
 
   const availableVendors = [...new Set(allPoolForFacets.map(r => r.model.vendor).filter((v): v is string => Boolean(v)))].sort();
   const availableHarnesses = [...new Set(allPoolForFacets.map(r => r.harness.kind))].sort();
@@ -399,11 +402,7 @@ export function buildLeaderboard(
   if (query.viewMode === 'grouped') {
     const groups = new Map<string, { label: string; entries: EntrantConfigEntry[] }>();
     for (const entry of configEntries) {
-      const bucketPrefix =
-        entry.result.source === 'imported'
-          ? (entry.isUnranked ? 'imported-mismatch' : 'imported')
-          : 'official';
-      const groupKey = `${bucketPrefix}:${entry.result.modelFamily.key}`;
+      const groupKey = aggregationKey(entry.bestRun, entry.result.modelFamily.key);
       const existing = groups.get(groupKey);
       if (existing) {
         existing.entries.push(entry);
@@ -496,13 +495,13 @@ export function buildLeaderboard(
     }
   }
 
-  // Compute per-problem AC / total attempts statistics across all filtered configs
+  // Compute per-problem AC / total attempts statistics across ranked configs
   const rankedConfigs = configEntries.filter(e => !e.isUnranked && !e.scoring.scoring_unavailable);
   const problemStats: Record<string, ProblemColumnStats> = {};
   for (const pid of problemIds) {
     let acConfigs = 0;
     let totalSubmissions = 0;
-    for (const cfg of configEntries) {
+    for (const cfg of rankedConfigs) {
       const pb = cfg.scoring.per_problem[pid];
       if (!pb) continue;
       totalSubmissions += pb.total_attempts;
@@ -515,7 +514,7 @@ export function buildLeaderboard(
     problemStats[pid] = {
       problem_id: pid,
       ac_configs: acConfigs,
-      total_configs: configEntries.length,
+      total_configs: rankedConfigs.length,
       total_submissions: totalSubmissions,
     };
   }
