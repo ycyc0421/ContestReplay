@@ -19,6 +19,19 @@ export interface VexelBootDriver {
   (boot: { args: string[]; directory: string; socketPath: string; signal: AbortSignal }): ChildProcess;
 }
 
+const activeVms = new Set<{ emergency: () => void; onFailure: () => void }>();
+
+function stopActiveVms() {
+  for (const vm of activeVms) vm.onFailure();
+}
+
+function killActiveVms() {
+  for (const vm of activeVms) {
+    try { vm.emergency(); }
+    catch { /* A failed synchronous cleanup must not strand the other VMs. */ }
+  }
+}
+
 // Arm the Linux parent-death signal before exec. Check PPID after arming to
 // cover the race where the runner died between fork and prctl.
 const bootQemu: VexelBootDriver = ({ args, directory }) => spawn('setpriv', [
@@ -95,8 +108,12 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
       child.kill('SIGKILL');
       rmSync(directory, { recursive: true, force: true });
     };
-    process.once('exit', emergency);
-    process.once('beforeExit', onFailure);
+    const hooks = { emergency, onFailure };
+    activeVms.add(hooks);
+    if (activeVms.size === 1) {
+      process.on('exit', killActiveVms);
+      process.on('beforeExit', stopActiveVms);
+    }
     const exited = new Promise<void>(resolve => {
       child.once('close', () => {
         resolve();
@@ -120,8 +137,11 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
           await rm(directory, { recursive: true, force: true });
         } finally {
           clearTimeout(timer);
-          process.off('exit', emergency);
-          process.off('beforeExit', onFailure);
+          activeVms.delete(hooks);
+          if (!activeVms.size) {
+            process.off('exit', killActiveVms);
+            process.off('beforeExit', stopActiveVms);
+          }
         }
       },
     };
@@ -176,12 +196,19 @@ class Vm {
 
 type PoolInput = Extract<z.input<typeof vexelConfigSchema>, { managed: unknown }>;
 
+function parseManagedConfig(input: PoolInput) {
+  const config = vexelConfigSchema.parse(input);
+  if (!('managed' in config)) throw new Error('Managed boot required');
+  return config;
+}
+
 /** One shared boot per locked configuration, or one independent boot per dedicated run. */
 export class VexelVmPool implements ExecutorV1 {
   private static readonly pools = new Map<string, VexelVmPool>();
-  static forConfig(config: ManagedVexelConfig) {
-    const key = canonical(config);
-    const pool = this.pools.get(key) ?? new VexelVmPool(config);
+  static forConfig(config: PoolInput) {
+    const parsed = parseManagedConfig(config);
+    const key = canonical(parsed);
+    const pool = this.pools.get(key) ?? new VexelVmPool(parsed);
     this.pools.set(key, pool);
     return pool;
   }
@@ -198,9 +225,7 @@ export class VexelVmPool implements ExecutorV1 {
   private cleanupFailure?: SandboxCleanupError;
 
   constructor(input: PoolInput, private readonly driver: VexelBootDriver = bootQemu) {
-    const config = vexelConfigSchema.parse(input);
-    if (!('managed' in config)) throw new Error('Managed boot required');
-    this.config = config;
+    this.config = parseManagedConfig(input);
   }
 
   private retire = (vm: Vm) => {
@@ -343,14 +368,16 @@ export class VexelVmPool implements ExecutorV1 {
 
   private async destroyOnce(handle: ExecutionHandle) {
     const vm = this.owner(handle);
+    // Retry a failed teardown without releasing the same slot twice.
+    if (vm.stopping) await vm.stopping;
     try {
       await vm.executor.destroy(handle);
     } catch (error) {
       if (!(error instanceof SandboxCleanupError)) throw error;
       this.retire(vm);
     }
-    this.runs.delete(handle.run_id);
     await this.release(vm);
+    this.runs.delete(handle.run_id);
     return this.confirmDestroyed(handle);
   }
 

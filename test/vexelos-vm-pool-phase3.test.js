@@ -412,3 +412,54 @@ test('failed stop after ambiguous staging preserves SandboxCleanupError and unce
   await assert.rejects(pool.prepare({ ...spec, run_id: 'next' }, t.signal), SandboxCleanupError);
   await assert.rejects(pool.close(), SandboxCleanupError);
 });
+
+test('forConfig normalizes omitted defaults and evicts the same key on close', async t => {
+  const { config } = await fixture(t);
+  const first = VexelVmPool.forConfig(config);
+  assert.equal(VexelVmPool.forConfig(first.config), first);
+  await first.close();
+  const next = VexelVmPool.forConfig(config);
+  assert.notEqual(next, first);
+  assert.equal(VexelVmPool.forConfig(first.config), next);
+  await next.close();
+});
+
+test('destroy retries preserve failed stop confirmation and release the slot only once', { timeout: 5000 }, async t => {
+  const { config, driver, peer } = await fixture(t);
+  const pool = new VexelVmPool(config, driver);
+  const pending = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const { handle } = await pending;
+  const [vm] = pool.machines;
+  const stop = vm.stop.bind(vm);
+  const cause = new Error('stop failed');
+  t.mock.method(vm, 'stop', async () => {
+    await stop();
+    throw cause;
+  });
+  const first = pool.destroy(handle);
+  await guest.read(M.SESSION_DESTROY, 1n);
+  guest.send(M.DESTROY_CONFIRMED, 1n, ok);
+  const failed = error => error instanceof SandboxCleanupError && error.cause === cause;
+  await assert.rejects(first, failed);
+  await assert.rejects(pool.destroy({ ...handle }), failed);
+  assert.equal(vm.users, 0);
+  await assert.rejects(pool.close(), failed);
+});
+
+test('eight dedicated VMs across pools share one pair of process listeners', { timeout: 10000 }, async t => {
+  const counts = () => ['exit', 'beforeExit'].map(event => process.listenerCount(event));
+  const baseline = counts();
+  const pools = [await fixture(t), await fixture(t)];
+  await Promise.all(pools.flatMap(({ pool, peer }) => Array.from({ length: 4 }, async (_, index) => {
+    const pending = pool.prepare({ ...spec, run_id: String(index) }, t.signal);
+    await allocate(await peer(index));
+    await pending;
+  })));
+  assert.deepEqual(counts(), baseline.map(n => n + 1));
+  await pools[0].pool.close();
+  assert.deepEqual(counts(), baseline.map(n => n + 1));
+  await pools[1].pool.close();
+  assert.deepEqual(counts(), baseline);
+});
