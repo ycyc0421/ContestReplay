@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import { Check, Copy } from 'lucide-react';
-import type { ScoringMode } from '@web/lib/results-schema';
+import { resolveNormalizedEnvironment, type ScoringMode } from '@web/lib/results-schema';
 import type { EntrantConfigEntry, ScoredRun } from '@web/lib/leaderboard';
 import { cn, formatDuration, formatNumber, formatTokens, shortId } from '@web/lib/utils';
 import { VendorIcon } from './vendor-icon';
@@ -38,6 +38,7 @@ export function EntrantRunsPopover({
 }: EntrantRunsPopoverProps) {
   const [copied, setCopied] = useState(false);
   const res = activeRun.result;
+  const environment = resolveNormalizedEnvironment(res);
   const t = res.telemetry;
   const totalTok = t ? (t.total_input_tokens ?? 0) + (t.total_output_tokens ?? 0) : 0;
 
@@ -164,7 +165,7 @@ export function EntrantRunsPopover({
               </div>
             ) : (
               <div className="rounded-[2px] border border-border-subtle bg-surface-subtle px-2.5 py-1.5 text-[11px] text-muted-foreground">
-                该结果文件未附带遥测耗时字段（v1 / v2 导出格式）。
+                该运行未记录遥测耗时。
               </div>
             )}
 
@@ -174,6 +175,12 @@ export function EntrantRunsPopover({
                 <dt>effort / speed</dt>
                 <dd className="text-foreground">
                   {res.model.reasoning_effort ?? 'default'} · {res.model.speed_tier}
+                </dd>
+              </div>
+              <div className="flex items-start justify-between gap-2">
+                <dt>执行环境</dt>
+                <dd className="min-w-0 break-all text-right text-foreground">
+                  {environment.backend} / {environment.abi_profile} / {environment.topology}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">

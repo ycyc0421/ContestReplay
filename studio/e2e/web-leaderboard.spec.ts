@@ -1,3 +1,4 @@
+import { makeVmFingerprint } from '../../web/src/test/vm-fingerprint';
 import { test, expect } from '@playwright/test';
 import { createServer, type Server } from 'node:http';
 import { readFileSync, existsSync, statSync } from 'node:fs';
@@ -60,6 +61,32 @@ test.describe('Classic XCPCIO Precision Board (dist/web)', () => {
 
   test.afterAll(async () => {
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+  });
+
+  test('isolates a matching local run when only the execution environment changes', async ({ page }) => {
+    const [run] = JSON.parse(readFileSync(SAMPLE_IMPORT_PATH, 'utf8')).results;
+    const changed = { ...run, environment_fingerprint: makeVmFingerprint(run.protocol_sha256) };
+    await page.goto(baseUrl);
+    await page.getByRole('button', { name: /导入自跑 results\.json/ }).click();
+    await page.getByTestId('results-file-input').setInputFiles({
+      name: 'environment-only.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ schema_version: 4, results: [changed] })),
+    });
+    const report = page.getByTestId('import-audit-report');
+    await expect(report.getByText(/执行环境指纹不一致/)).toBeVisible();
+    await expect(report).not.toContainText(/评测协议摘要不一致|场次数据版本不一致|场次材料修订不一致/);
+    await page.getByRole('button', { name: '返回榜单查看对比' }).click();
+    const panel = page.getByTestId('mismatch-isolation-panel');
+    await expect(panel.getByText(/执行环境指纹不一致/)).toBeVisible();
+    const row = page.getByTestId(`standings-row-${run.agent_id}`);
+    await expect(row).toHaveCount(0);
+    const preview = panel.getByRole('checkbox');
+    await preview.check();
+    await expect(row.locator('td').first()).toHaveText('—');
+    await expect(row.getByRole('checkbox')).toBeDisabled();
+    await preview.uncheck();
+    await expect(row).toHaveCount(0);
   });
 
   test('verifies XCPC board, Policy A two-layer merging, repeat run switching, problem breakdown popover, brand icons, duplicate conflict handling, Ghost Racing, and 1440/1100 light & dark zero-overflow', async ({ page }) => {
@@ -136,20 +163,7 @@ test.describe('Classic XCPCIO Precision Board (dist/web)', () => {
         sampleJson.results[0],
         {
           ...sampleJson.results[1],
-          environment_fingerprint: {
-            schema_version: 1,
-            backend: 'vexelos-vm',
-            backend_version: '0.1.0',
-            kernel_sha: `sha256:${'a'.repeat(64)}`,
-            image_or_rootfs_sha: `sha256:${sampleJson.results[1].protocol_sha256}`,
-            abi_profile: 'vexelos-x86_64-musl-abi-v1',
-            topology: 'vm_1to1',
-            harness_version: '0.170.0',
-            toolchain_version: 'musl-1.2.5',
-            resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
-            protocol_fingerprint: sampleJson.results[1].protocol_sha256,
-            fingerprint_sha256: 'c'.repeat(64),
-          },
+          environment_fingerprint: makeVmFingerprint(sampleJson.results[1].protocol_sha256),
         },
         {
           ...officialJson.results[0],

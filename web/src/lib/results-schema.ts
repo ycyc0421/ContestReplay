@@ -500,6 +500,7 @@ export function computeResultFingerprint(result: NormalizedResult): string {
     protocol_version: result.protocol_version,
     protocol_sha256: result.protocol_sha256,
     environment: resolveNormalizedEnvironment(result),
+    environment_fingerprint_sha256: result.environment_fingerprint?.fingerprint_sha256 ?? null,
     agent_id: result.agent_id,
     agent_revision: result.agent_revision,
     harness: result.harness,
