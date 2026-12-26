@@ -54,7 +54,7 @@ const bootOptions = z.strictObject({
 });
 const managedConfig = socketConfig.omit({ socket_path: true }).extend({
   managed: z.union([
-    bootOptions.extend({ iso_path: absolutePath }),
+    bootOptions.extend({ iso_path: absolutePath, com1_start_broker: z.boolean().optional() }),
     bootOptions.extend({
       kernel_path: absolutePath,
       kernel_cmdline: z.string().max(2048).regex(/^[^\0]*$/).optional(),

@@ -236,3 +236,50 @@ test('child death faults a live shared domain even with the test UDS still conne
   await pool.destroy(handle);
   assert.equal(existsSync(boots[0].directory), false);
 });
+
+test('cancelling an immediately available slot preserves a running sibling', { timeout: 5000 }, async t => {
+  const { pool, peer, boots } = await fixture(t, { topology: 'shared_vm_multi_domain' }, { max_sessions: 2 });
+  const first = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const { handle } = await first;
+  const controller = new AbortController();
+  const aborted = pool.prepare({ ...spec, run_id: 'cancelled' }, controller.signal);
+  controller.abort();
+  await assert.rejects(aborted, { name: 'AbortError' });
+  assert.equal((await pool.collect(handle, t.signal)).fault_reason, undefined);
+  const next = pool.prepare({ ...spec, run_id: 'next' }, t.signal);
+  await allocate(guest, 2n);
+  await finish(pool, guest, (await next).handle);
+  await finish(pool, guest, handle);
+  assert.equal(boots.length, 1);
+});
+
+test('failed input staging retains confirmed cleanup for lease recovery', { timeout: 5000 }, async t => {
+  const { pool, peer } = await fixture(t);
+  let lease;
+  const pending = pool.prepare({ ...spec, on_allocated: handle => { lease = handle; } }, t.signal);
+  const guest = await peer();
+  await guest.read(M.SESSION_PREPARE, 0n);
+  guest.send(M.SESSION_PREPARE, 1n, json({ ok: true, session_domain_id: 1, wt_id: 1 }));
+  await guest.read(M.INPUT_FILE_PUT, 1n);
+  guest.send(M.INPUT_FILE_PUT_ACK, 1n, json({ ok: false, error: 'input rejected' }));
+  await guest.read(M.SESSION_DESTROY, 1n);
+  guest.send(M.DESTROY_CONFIRMED, 1n, ok);
+  await assert.rejects(pending, /input rejected/);
+  assert.equal((await pool.destroy(lease)).confirmed, true);
+  const recovered = await pool.reconcile({ mode: 'workspace', run_ids: [lease.run_id], handles: [lease] }, t.signal);
+  assert.equal(recovered.results[0].cleaned, true);
+});
+
+test('failed spawn without a PID releases staged files', { timeout: 5000 }, async t => {
+  const { config } = await fixture(t);
+  let dir;
+  const pool = new VexelVmPool(config, ({ directory }) => {
+    dir = directory;
+    return spawn(join(directory, 'missing-qemu'));
+  });
+  await assert.rejects(pool.prepare(spec, t.signal));
+  await pool.close();
+  assert.equal(existsSync(dir), false);
+});

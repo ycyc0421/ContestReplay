@@ -44,7 +44,7 @@
 ```
 
 - 每次冷启动在私有临时目录复制启动文件和 raw 根盘，逐字节计算 SHA-256。启动文件必须匹配 `kernel_sha`，根盘必须匹配 `rootfs_sha`（计划的 `image` 和指纹的 `image_or_rootfs_sha`）。校验失败时禁止启动。QEMU 使用临时副本、q35、4 vCPU、512 MiB、禁用网络，COM2 接独立 UDS。
-- 直启模式要求 QEMU 可加载的内核。`direct_boot_broker` 在 `kernel_cmdline` 后追加 `init=/bin/vexel_brokerd.elf`，实际参数由 M3 guest 支持决定。也可将这三个内核字段替换为 `iso_path`，此时 `kernel_sha` 锁定整个 ISO，使用 `/usr/share/OVMF/OVMF_CODE_4M.fd`。托管镜像需能自行启动 broker。依赖 COM1 手动启动的 M1/M2 仍可接外部 UDS。
+- 直启模式要求 QEMU 可加载的内核。`direct_boot_broker` 在 `kernel_cmdline` 后追加 `init=/bin/vexel_brokerd.elf`，实际参数由 M3 guest 支持决定。也可将这三个内核字段替换为 `iso_path`，此时 `kernel_sha` 锁定整个 ISO，使用 `/usr/share/OVMF/OVMF_CODE_4M.fd`。默认驱动等到 COM1 输出 `[vexel_brokerd] READY` 再连接 COM2，避免把固件输出当作协议帧。旧版 ISO 可指定 `com1_start_broker: true`，驱动会在 `vexel> ` 提示符后发送固定启动命令。
 - `vm_1to1` 为每个 run 独立启动并在销毁时等待进程退出。共享模式按完整配置复用单台健康 VM，容量取 `max_sessions` 与 `max_concurrent_sessions` 的较小值，满载时可取消等待。空闲超时或 `await pool.close()` 触发停机。进程退出、传输故障或域清理失败会作废同机受影响的域，整机回收后等待中或下一次请求自动冷启动。回收发 SIGTERM，宽限期后发 SIGKILL，等待退出后删除 UDS 和临时盘。Linux 父进程死亡信号兜底处理 runner 被强杀的情形，此时临时文件可能残留。重启后无法确认旧租约时仍停止派发。
 - 测试可向 `new VexelVmPool(config, driver)` 传入同步启动函数。它接收 `args`、`directory`、`socketPath`、`signal`，返回直接受管的 Node ChildProcess。
 

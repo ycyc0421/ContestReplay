@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter, once, on } from 'node:events';
 import { createReadStream, createWriteStream, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { Socket } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { z } from 'zod';
@@ -22,7 +24,37 @@ export interface VexelBootDriver {
 const bootQemu: VexelBootDriver = ({ args, directory }) => spawn('setpriv', [
   '--pdeathsig', 'KILL', 'sh', '-c', '[ "$PPID" = "$1" ] || exit 1; shift; exec "$@"',
   'cr-qemu', String(process.pid), 'qemu-system-x86_64', ...args,
-], { cwd: directory, stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } });
+], { cwd: directory, stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' } });
+
+// OVMF also writes terminal sequences to COM2. Do not open the VXCR stream
+// until the broker owns the UART. Only legacy ISO boots need shell input.
+async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(config.connect_timeout_ms ?? 15000)]);
+  const output = child.stdout!;
+  const input = child.stdin!;
+  input.on('error', () => input.destroy());
+  let prompt = 'iso_path' in config.managed && config.managed.com1_start_broker;
+  let tail = '';
+  for await (const [bytes] of on(output, 'data', { signal, close: ['end', 'close'] })) {
+    tail += bytes.toString('latin1');
+    if (tail.includes('[vexel_brokerd] READY')) {
+      output.resume();
+      if (output instanceof Socket) output.unref();
+      if (input instanceof Socket) input.unref();
+      return;
+    }
+    if (prompt && tail.includes('vexel> ')) {
+      prompt = false;
+      // Stay below the legacy COM1 UART FIFO size even under TCG.
+      for (const chunk of 'exec /bin/vexel_brokerd.elf\n'.match(/.{1,8}/gs)!) {
+        input.write(chunk);
+        await delay(15, undefined, { signal });
+      }
+    }
+    tail = tail.slice(-32);
+  }
+  throw new Error('QEMU exited before broker startup');
+}
 
 async function stage(source: string, destination: string, expected: string, signal: AbortSignal) {
   // Hash the bytes actually staged in our private directory, never reopen the source for boot.
@@ -41,7 +73,7 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
   try {
     const args = ['-machine', 'q35,accel=' + managed.accel, '-m', '512M', '-smp', '4',
       '-display', 'none', '-monitor', 'none', '-no-reboot', '-nic', 'none',
-      '-serial', 'null', '-chardev', 'socket,id=mux,path=' + socketPath + ',server=on,wait=off',
+      '-serial', 'stdio', '-chardev', 'socket,id=mux,path=' + socketPath + ',server=on,wait=off',
       '-device', 'isa-serial,chardev=mux,iobase=0x2f8,irq=3',
       '-drive', 'id=root,file=root.img,format=raw,if=none', '-device', 'ide-hd,drive=root,bus=ide.0'];
     if ('iso_path' in managed) {
@@ -68,13 +100,18 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         resolve();
         onFailure();
       });
+      child.on('error', () => {
+        // A failed spawn has no process to reap. Kill errors on a live
+        // child, however, are never proof that the VM exited.
+        if (child.pid === undefined) resolve();
+        onFailure();
+      });
     });
-    child.once('error', onFailure);
     return {
       socketPath, child,
       async stop() {
         child.ref();
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+        if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
         const timer = setTimeout(() => child.kill('SIGKILL'), managed.shutdown_grace_ms ?? 2000);
         try {
           await exited;
@@ -114,6 +151,7 @@ class Vm {
     this.ready = this.processReady.then(async ({ socketPath, child }) => {
       this.child = child;
       this.shutdown.signal.throwIfAborted();
+      if (driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
       this.executor = new VexelOsExecutor({ ...external, socket_path: socketPath }, {
         teardownVm: () => this.stop(),
         onFatal: () => retire(this),
@@ -199,19 +237,22 @@ export class VexelVmPool implements ExecutorV1 {
       signal.addEventListener('abort', aborted, { once: true });
       try {
         await vm.ready;
-        vm.child.ref();
-        signal.throwIfAborted();
-        if (vm.stopping) throw new Error('VM exited');
-        this.changes.emit('change');
-        return vm;
       } catch (error) {
         this.retire(vm);
-        await vm.stop();
+        await this.release(vm);
         signal.throwIfAborted();
         throw error;
       } finally {
         signal.removeEventListener('abort', aborted);
       }
+      if (signal.aborted || vm.stopping) {
+        await this.release(vm);
+        signal.throwIfAborted();
+        throw new Error('VM exited');
+      }
+      vm.child.ref();
+      this.changes.emit('change');
+      return vm;
     }
   }
 
@@ -240,13 +281,23 @@ export class VexelVmPool implements ExecutorV1 {
     this.pending.add(spec.run_id);
     try {
       const vm = await this.acquire(signal);
+      let allocated: ExecutionHandle | undefined;
       try {
-        const prepared = await vm.executor.prepare(spec, signal);
+        const prepared = await vm.executor.prepare({
+          ...spec,
+          on_allocated(handle) {
+            allocated = handle;
+            spec.on_allocated?.(handle);
+          },
+        }, signal);
         this.runs.set(spec.run_id, vm);
         return prepared;
       } catch (error) {
         if (error instanceof SandboxCleanupError) this.retire(vm);
         await this.release(vm);
+        // Inner prepare destroys a partially staged domain before rejecting.
+        // Ambiguous allocations are covered by the full VM stop above.
+        if (allocated) this.confirmDestroyed(allocated);
         if (error instanceof SandboxCleanupError) throw error.cause;
         throw error;
       }
@@ -290,6 +341,11 @@ export class VexelVmPool implements ExecutorV1 {
       await this.release(vm);
     }
     await vm.stopping;
+    return this.confirmDestroyed(handle);
+  }
+
+  private confirmDestroyed(handle: ExecutionHandle) {
+    const key = canonical(handle);
     const destroyed_at = new Date().toISOString();
     this.destroyed.set(key, destroyed_at);
     if (this.destroyed.size > 1024) this.destroyed.delete(this.destroyed.keys().next().value!);
