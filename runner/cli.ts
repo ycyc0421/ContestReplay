@@ -191,12 +191,20 @@ async function readAutomationJson(filePath: string): Promise<unknown> {
 }
 async function parseExecutionOption(raw: string | undefined, executor: string | undefined): Promise<unknown> {
   if (!raw && !executor) return undefined;
-  if (raw) {
-    const value = raw.trim().startsWith('{') ? JSON.parse(raw) : await readJson(resolve(raw));
-    return executionSpecSchema.parse(value);
+  if (executor !== undefined && executor !== 'docker' && executor !== 'vexelos') throw new CliError('--executor must be docker or vexelos', 3, 'validation_error');
+  try {
+    if (raw) {
+      const value = raw.trim().startsWith('{') ? JSON.parse(raw) : await readJson(resolve(raw));
+      const parsed = executionSpecSchema.parse(value);
+      if (executor && ((executor === 'docker') !== (parsed.backend === 'docker'))) throw new CliError('--execution and --executor disagree', 3, 'validation_error');
+      return parsed;
+    }
+    if (executor === 'docker') return executionSpecSchema.parse({ backend: 'docker' });
+    throw new CliError('--executor vexelos requires --execution with a validated VexelOS configuration', 3, 'validation_error');
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    throw new CliError('Invalid execution configuration', 3, 'validation_error');
   }
-  if (executor === 'docker') return executionSpecSchema.parse({ backend: 'docker' });
-  throw new CliError('--executor vexelos requires --execution with a validated VexelOS configuration', 3, 'validation_error');
 }
 function position(list: string[], optional = false) {
   if (list.length > 1 || (!optional && list.length !== 1)) throw new CliError(usage, 3, 'validation_error');
@@ -376,8 +384,11 @@ async function main(args: string[]) {
       return 0;
     }
     if (group === 'batch' && command === 'plan') {
-      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { out: str, json: bool } });
-      const plan = await planFromFile(position(positionals)!);
+      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { out: str, json: bool, execution: str, executor: str } });
+      const ref = position(positionals)!;
+      const execution = await parseExecutionOption(values.execution, values.executor);
+      const rawSpec = await readJson(ref);
+      const plan = await makePlan(execution ? { ...(rawSpec as Record<string, unknown>), execution } : rawSpec, dirname(resolve(ref)));
       if (values.out) await writeFile(values.out, JSON.stringify(plan, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       if (!values.out || values.json) print(plan);
       else console.log(`${plan.jobs.length} job(s) → ${values.out}`);
@@ -388,10 +399,17 @@ async function main(args: string[]) {
       const ref = position(positionals)!;
       const root = workdir(values.workspace);
       let batchId: string;
+      if (command === 'resume' && (values.execution || values.executor)) throw new CliError('cr batch resume does not accept execution overrides; regenerate the plan', 3, 'validation_error');
       if (command === 'run') {
         const rawPlan = planSchema.parse(await readJson(ref));
         const execution = await parseExecutionOption(values.execution, values.executor);
-        const plan = execution ? planSchema.parse({ ...rawPlan, jobs: rawPlan.jobs.map(job => ({ ...job, execution })) }) : rawPlan;
+        if (execution) {
+          const wanted = JSON.stringify(execution);
+          if (rawPlan.jobs.some(job => JSON.stringify(job.execution ?? { backend: 'docker' }) !== wanted)) {
+            throw new CliError('Execution differs from the locked plan; run cr batch plan --execution again', 3, 'validation_error');
+          }
+        }
+        const plan = rawPlan;
         batchId = (await enqueue(root, plan)).id;
       } else batchId = ref;
       console.error(`batch_id=${batchId}`);

@@ -12,6 +12,12 @@ const executionConfigSchema = z.union([
   }),
 ]);
 export { executionConfigSchema };
+export type TelemetryMetric = { status: 'ok' | 'absent' | 'unknown' | 'unavailable_crash'; value: number | string | boolean | null; unit: string; trust_level: string };
+export type TelemetryProjectionV1 = {
+  schema_version: 1; identity: { backend: string };
+  wall_clock: Record<string, TelemetryMetric>; model: Record<string, TelemetryMetric>; cpu: Record<string, TelemetryMetric>;
+  resources: Record<string, TelemetryMetric>; security: Record<string, TelemetryMetric>; receipt: Record<string, TelemetryMetric>; tools?: Record<string, TelemetryMetric>; guest_diag?: Record<string, TelemetryMetric>;
+};
 
 const nonNegInt = z.number().int().nonnegative();
 const nonNegNum = z.number().nonnegative();
@@ -205,6 +211,7 @@ export const studioJobSchema = z.strictObject({
   speed_tier: speedTierResponseSchema.optional(),
   repeat_index: z.number().int().min(1).max(20).optional(),
   repeat_total: z.number().int().min(1).max(20).optional(),
+  execution: executionConfigSchema.optional(),
   live_summary: liveSummarySchema.optional(),
   final_summary: finalSummarySchema.optional(),
 });

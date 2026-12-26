@@ -235,7 +235,12 @@ export function summarize(batch: Batch) {
     ...(batch.chunk_group_id !== undefined ? { chunk_group_id: batch.chunk_group_id } : {}),
     ...(batch.chunk_index !== undefined ? { chunk_index: batch.chunk_index } : {}),
     ...(batch.chunk_total !== undefined ? { chunk_total: batch.chunk_total } : {}),
-    ...(batch.plan.jobs[0]?.execution ? { execution: batch.plan.jobs[0].execution } : {}),
+    ...(() => {
+      const executions = batch.plan.jobs.map(job => canonical(job.execution ?? { backend: 'docker' }));
+      return executions.length > 0 && new Set(executions).size === 1
+        ? { execution: batch.plan.jobs[0]?.execution ?? { backend: 'docker' } }
+        : {};
+    })(),
     jobs,
   };
 }

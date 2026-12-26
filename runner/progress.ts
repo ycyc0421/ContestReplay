@@ -81,6 +81,8 @@ export const runProgressSchema = z.strictObject({
   problems: z.array(runProgressProblemSchema),
   recent_activity: z.array(runProgressActivitySchema),
   telemetry: runProgressTelemetrySchema,
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
 });
 export type RunProgress = z.infer<typeof runProgressSchema>;
 

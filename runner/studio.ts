@@ -380,6 +380,7 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
     plan.jobs.map(({
       agent_id, agent_name, agent_revision, contest_id, contest_title, contest_revision,
       data_version, protocol_preset, protocol_sha256, speed_tier, repeat_index, repeat_total,
+      execution,
     }) => ({
       agent_id,
       ...(agent_name ? { agent_name } : {}),
@@ -393,6 +394,7 @@ export async function startStudio(root: string, port = 0, opts: StartStudioOptio
       ...(speed_tier ? { speed_tier } : {}),
       ...(repeat_index !== undefined ? { repeat_index } : {}),
       ...(repeat_total !== undefined ? { repeat_total } : {}),
+      ...(execution ? { execution } : {}),
     }));
 
   const storePlanEntry = (entry: StoredPlanEntry): string => {
