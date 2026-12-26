@@ -11,6 +11,7 @@
     "backend": "vexelos-vm",
     "socket_path": "/run/contestreplay/cr_mux.sock",
     "topology": "vm_1to1",
+    "session_memory": "128m",
     "kernel_sha": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "rootfs_sha": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "backend_version": "M1",
@@ -28,7 +29,8 @@
 - VM 由外部提供。宿主通过本地 UDS 与 vexel-brokerd 握手，核对 ABI、boot ID 和能力。M1 HELLO 缺少内核及 rootfs 证明，部署方负责校验计划里的镜像摘要和程序版本，并为专用 VM 分配独占端点。
 - 默认 `vm_1to1` 使用并发 1。实验参数 `shared_vm_multi_domain` 在同一队列内按端点共用 VXCR 连接，按 domain ID 分派 FD 3、输出和回执。传输故障会影响同一连接上的所有域。DESTROY_CONFIRMED 确认域回收和剩余页数，整机生命周期由 VM 提供方负责。
 - Agent 配置提供模型、参数和凭据来源。VM 内运行 `bin_path` 指定的原生 Broker FD v1 程序，以 `session.init` 开始。模型和 OJ 请求由宿主转发。当前宿主模型适配器要求服务支持 `/chat/completions`。测试注入模拟推理。
-- 宿主上传 `problems.pdf` 与 `attachments/` 中的文件。M1 单文件上限为 524292 字节减去 38 字节头和相对路径的 UTF-8 字节数。内存额度按 4096 字节页换算。外部 VM 负责落实 vCPU、进程和工作区资源限制。
+- `session_memory` 默认 `128m`，可填写字节数或使用二进制单位 `k`、`m`，范围为 64 KiB 至 128 MiB，须按 4096 字节整页对齐。宿主将同一额度写入运行记录与环境指纹，按页发送给 broker。若 HELLO_ACK 声明更低的 `max_session_quota_pages`，超限任务在分配域前失败。旧版 VexelOS 计划需重新生成以锁定配额。
+- 宿主上传 `problems.pdf` 与 `attachments/` 中的文件，合计最多 16 个。含目录前缀的相对路径最多 90 个 UTF-8 字节。M1 单文件上限为 524292 字节减去 38 字节头和相对路径的 UTF-8 字节数。外部 VM 负责落实 vCPU、进程和工作区资源限制。
 - `broker-fd-v1` 使用宿主单调时钟与本地或 OJ 判定。72 字节回执包含在 196 字节快照内，wall TSC 只投影到 `guest_elapsed_tsc_cycles`。公开结果沿用 v4 的环境指纹和分榜规则。
 
 ## 恢复

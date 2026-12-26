@@ -21,7 +21,7 @@ const image = 'sha256:' + 'a'.repeat(64);
 const spec = {
   run_id: 'run-a', harness: 'broker-fd', harness_version: '1', image_or_rootfs: image,
   pdf_path: 'examples/demo/problems.pdf', protocol_fingerprint: 'c'.repeat(64),
-  resource_limits: { memory: '256m', cpus: '1', pids: 64, workspace: '32m' },
+  resource_limits: { memory: '128m', cpus: '1', pids: 64, workspace: '32m' },
 };
 const destroyed = { confirmed: true, domain_destroyed: true, sandbox_destroyed: false, used_pages_after: 0 };
 
@@ -54,10 +54,10 @@ async function setup(t, overrides = {}, options = {}) {
   return { out, config, connect, executor: new VexelOsExecutor(config, options) };
 }
 
-async function prepare(guest, id = 1n) {
+async function prepare(guest, id = 1n, { pages = 32768, env } = {}) {
   const req = JSON.parse(await guest.read(M.SESSION_PREPARE, 0n));
-  assert.deepEqual(req.env, ['CR_BROKER_FD=3']);
-  assert.equal(req.session_quota_pages, 65536);
+  assert.deepEqual(req.env, env);
+  assert.equal(req.session_quota_pages, pages);
   guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1 }));
   const file = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, id));
   assert.deepEqual(file.data, await readFile(spec.pdf_path));
@@ -72,6 +72,87 @@ async function destroy(guest, id = 1n) {
   guest.send(M.DESTROY_CONFIRMED, id, json(destroyed));
 }
 const bind_broker = stream => stream.resume();
+
+test('M1 rejects invalid session quotas, file counts and UTF-8 paths before connecting', async t => {
+  const { executor, config } = await setup(t);
+  const connect = t.mock.method(executor, 'connect', () => assert.fail('unexpected HELLO'));
+  for (const size of ['60k', '128m0', '65537', '134221824', '256m', '4g']) {
+    assert.throws(() => new VexelOsExecutor({ ...config, session_memory: size }), /session_memory/);
+    for (const resource_limits of [
+      { ...spec.resource_limits, memory: size },
+      { ...spec.resource_limits, session_memory: size },
+    ]) {
+      await assert.rejects(executor.prepare({ ...spec, resource_limits }, t.signal), /session_memory/);
+    }
+  }
+  const attachments = Array.from({ length: 16 }, (_, i) => ({ name: String(i), bytes: Buffer.alloc(1) }));
+  await assert.rejects(executor.prepare({ ...spec, attachments }, t.signal), /16 input files/);
+  const name = '题'.repeat(26) + 'a';
+  assert.equal(Buffer.byteLength('attachments/' + name), 91);
+  await assert.rejects(executor.prepare({ ...spec, attachments: [{ name, bytes: Buffer.alloc(1) }] }, t.signal),
+    /INPUT_FILE_PUT relative path/);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test('M1 accepts 16 pages, 16 inputs and a 90-byte relative path', async t => {
+  const { executor, connect } = await setup(t, { session_memory: '64k' });
+  const attachments = Array.from({ length: 15 }, (_, i) => ({
+    name: i === 0 ? '题'.repeat(26) : String(i), bytes: Buffer.from([i]),
+  }));
+  const peer = connect();
+  const pending = executor.prepare({
+    ...spec, attachments, resource_limits: { ...spec.resource_limits, session_memory: '64k' },
+  }, t.signal);
+  const guest = await peer;
+  await prepare(guest, 1n, { pages: 16 });
+  for (const file of attachments) {
+    const input = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, 1n));
+    assert.equal(input.relPath, 'attachments/' + file.name);
+    guest.send(M.INPUT_FILE_PUT_ACK, 1n, json({ ok: true, bytes: file.bytes.length }));
+  }
+  const { handle, fingerprint } = await pending;
+  assert.equal(fingerprint.resource_limits.session_memory, '64k');
+  await Promise.all([executor.destroy(handle), destroy(guest)]);
+});
+
+test('HELLO_ACK can lower the session quota ceiling before allocation', { timeout: 3000 }, async t => {
+  const { executor, connect } = await setup(t);
+  const peer = connect({ deferHello: true });
+  const pending = executor.prepare(spec, t.signal);
+  const guest = await peer;
+  const helloBytes = guest.stream.bytesRead;
+  const ended = once(guest.stream, 'end');
+  guest.send(M.HELLO_ACK, 0n, Buffer.from(helloAck.toString().replace('{', '{"max_session_quota_pages":8192,')));
+  await assert.rejects(pending, /max_session_quota_pages/);
+  guest.stream.resume();
+  await ended;
+  assert.equal(guest.stream.bytesRead, helloBytes, 'unexpected SESSION_PREPARE');
+});
+
+test('VM execution locks custom memory over the Codex preset and keeps only harness env', async t => {
+  const { config, out, connect } = await setup(t, { session_memory: '32m' });
+  const { inputs, execution, plan } = await planned(config);
+  const job = plan.jobs[0];
+  await assert.rejects(verifyJob(plan, { ...job, execution: { ...execution, session_memory: '64m' } }));
+  const peer = connect();
+  const running = runBench({
+    ...inputs, profile: { ...inputs.profile, harness: 'codex' }, env: { LANG: 'C', LC_ALL: 'POSIX' },
+  }, { out, image, execution, signal: t.signal, brokerInfer: async () => assert.fail() });
+  const guest = await peer;
+  await prepare(guest, 1n, { pages: 8192, env: ['LANG=C', 'LC_ALL=POSIX'] });
+  await start(guest);
+  await guest.ipc(1n, { v: 1, kind: 'req', seq: 1, req_id: '1', op: 'session.init',
+    params: { agent_name: 'test', agent_version: '1' } });
+  assert.equal((await guest.response(1n)).ok, true);
+  guest.receipt(1n);
+  await destroy(guest);
+  const result = await running;
+  assert.equal(result.status, 'completed', result.reason);
+  const meta = JSON.parse(await readFile(join(result.directory, 'run.json')));
+  assert.equal(meta.sandbox.resources.memory, '32m');
+  assert.equal(meta.sandbox.resources.session_memory, '32m');
+  assert.deepEqual(meta.environment_fingerprint.resource_limits, meta.sandbox.resources);
+});
 
 test('UDS lifecycle, isolated streams, receipt, idempotent cancellation and cleanup', async t => {
   const { executor, connect } = await setup(t);
@@ -183,6 +264,11 @@ test('locked plan through runBench and FD 3 scores identically to Docker and ran
   assert.equal(await read('agent.stderr.log'), 'diagnostic');
   const vm = await exportRun(out, run_id);
   assert.equal(vm.environment_fingerprint.backend, 'vexelos-vm');
+  assert.equal(execution.session_memory, '128m');
+  const limits = vm.environment_fingerprint.resource_limits;
+  assert.equal(limits.memory, '128m');
+  assert.equal(limits.session_memory, '128m');
+  assert.deepEqual(JSON.parse(await read('run.json')).sandbox.resources, limits);
   assert.equal(vm.execution_telemetry.receipt.present, true);
   assert.equal(vm.score, 3);
   const executor = new DockerExecutor({

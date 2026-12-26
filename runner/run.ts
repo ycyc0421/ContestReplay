@@ -189,7 +189,10 @@ export async function runBench(inputs: Inputs, opts: {
   const preset = protocolForPreset(presetName);
   const effectiveProtocolDigest = protocolDigestForPreset(presetName);
   const scoringMode = resolveScoringMode(inputs.contest.rules);
-  const sandboxResources = inputs.profile.harness === 'codex' ? preset.sandbox : resources;
+  const defaults = inputs.profile.harness === 'codex' ? preset.sandbox : resources;
+  const sandboxResources = vm
+    ? { ...defaults, memory: vm.session_memory, session_memory: vm.session_memory }
+    : defaults;
   const runWallStartPerf = supervisor.now();
   await mkdir(resolve(opts.out), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
@@ -401,7 +404,7 @@ export async function runBench(inputs: Inputs, opts: {
       const prepared = await executor.prepare({
         run_id: runId, harness: 'broker-fd', harness_version: vm.harness_version,
         image_or_rootfs: opts.image, topology: vm.topology, toolchain_version: vm.toolchain_version,
-        pdf_path: pdfPath, attachments: inputs.attachments, protocol_fingerprint: effectiveProtocolDigest,
+        pdf_path: pdfPath, attachments: inputs.attachments, env: inputs.env, protocol_fingerprint: effectiveProtocolDigest,
         resource_limits: sandboxResources, on_allocated: allocated => transitionLifecycle('preparing', allocated),
       }, opts.signal);
       handle = prepared.handle;

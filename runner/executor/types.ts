@@ -162,6 +162,7 @@ export interface ExecutorPrepareSpec {
   /** Record the allocation before staging inputs, including partial prepares. */
   readonly on_allocated?: (handle: ExecutionHandle) => void;
   readonly attachments?: readonly { name: string; bytes: Uint8Array }[];
+  readonly env?: HarnessEnv;
   readonly run_id: string;
   readonly harness: 'builtin-responses' | 'codex' | 'broker-fd';
   readonly harness_version: string;

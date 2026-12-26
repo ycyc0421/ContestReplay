@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { harnessEnvSchema } from '../harnesses.js';
 import { canonical } from '../serialization.js';
 import { z } from 'zod';
 import { ExecutionEvents } from './execution-events.js';
@@ -8,8 +9,22 @@ import {
   type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec, type StartedExecution,
 } from './types.js';
 import { buildCrashTelemetryProjection, type TelemetryProjectionV1 } from './telemetry.js';
-import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, VxCrProtocolError } from './vexelos-codec.js';
+import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, validateInputPath, VxCrProtocolError } from './vexelos-codec.js';
 import { connectVxCrUnixSocket, VxCrRequestError, type VxCrTransport } from './vexelos-transport.js';
+
+function pages(size: string) {
+  const parts = /^([1-9]\d*)([kmgt]?)$/i.exec(size);
+  if (!parts) return NaN;
+  const units: Record<string, number> = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
+  const bytes = Number(parts[1]) * units[parts[2]!.toLowerCase()]!;
+  return bytes / 4096;
+}
+
+const memoryPages = z.string().transform(pages).pipe(z.uint32().positive());
+const sessionMemory = z.string().refine(size => {
+  const count = pages(size);
+  return Number.isInteger(count) && count >= 16 && count <= 32_768;
+}, 'VexelOS session_memory must be 16..32768 whole 4096-byte pages');
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const timeout = z.int().min(1).max(300_000).optional();
@@ -23,6 +38,7 @@ export const vexelConfigSchema = z.strictObject({
   toolchain_version: z.string().min(1).max(128).optional(),
   topology: z.enum(['vm_1to1', 'shared_vm_multi_domain']).default('vm_1to1'),
   bin_path: z.string().regex(/^\/[\w./-]+$/).max(95),
+  session_memory: sessionMemory.default('128m'),
   connect_timeout_ms: timeout,
   rpc_timeout_ms: timeout,
   ack_timeout_ms: timeout,
@@ -48,14 +64,6 @@ interface Session {
   guestAborted?: boolean;
   fault?: Error;
   faultReason?: string;
-}
-
-function pages(size: string) {
-  const parts = /^([1-9]\d*)([kmgt]?)$/i.exec(size);
-  if (!parts) throw new Error('Invalid VexelOS memory limit');
-  const units: Record<string, number> = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
-  const bytes = Number(parts[1]) * units[parts[2]!.toLowerCase()]!;
-  return z.uint32().positive().parse(bytes / 4096);
 }
 
 export class VexelOsExecutor implements ExecutorV1 {
@@ -182,20 +190,27 @@ export class VexelOsExecutor implements ExecutorV1 {
     }
     this.preparing.add(spec.run_id);
     try {
+      const limits = spec.resource_limits;
+      const session_memory = sessionMemory.parse(limits.session_memory ?? limits.memory);
+      const session_quota_pages = pages(session_memory);
+      const tool_quota_pages = limits.tool_subdomain_memory ? memoryPages.parse(limits.tool_subdomain_memory) : undefined;
+      if (session_quota_pages > pages(config.session_memory) || session_quota_pages > memoryPages.parse(limits.memory) ||
+          (tool_quota_pages ?? 0) > session_quota_pages) {
+        throw new Error('VexelOS quota exceeds parent');
+      }
+      const env = Object.entries(harnessEnvSchema.parse(spec.env ?? {}))
+        .flatMap(([key, value]) => value ? [key + '=' + value] : []);
+      const attachments = spec.attachments ?? [];
+      if (1 + attachments.length > 16) throw new Error('VXCR M1 allows at most 16 input files including problems.pdf');
       const files = [
         { name: 'problems.pdf', bytes: await readFile(spec.pdf_path, { signal }) },
-        ...(spec.attachments ?? []).map(file => ({ ...file, name: 'attachments/' + file.name })),
+        ...attachments.map(file => ({ ...file, name: 'attachments/' + file.name })),
       ];
       for (const file of files) {
+        validateInputPath(file.name);
         if (38 + Buffer.byteLength(file.name) + file.bytes.length > VXCR_MAX_REASSEMBLED_BYTES) {
           throw new Error('VXCR M1 input exceeds logical message size');
         }
-      }
-      const limits = spec.resource_limits;
-      const session_quota_pages = pages(limits.session_memory ?? limits.memory);
-      const tool_quota_pages = limits.tool_subdomain_memory ? pages(limits.tool_subdomain_memory) : undefined;
-      if (session_quota_pages > pages(limits.memory) || (tool_quota_pages ?? 0) > session_quota_pages) {
-        throw new Error('VexelOS quota exceeds parent');
       }
       signal.throwIfAborted();
       if (!this.connecting) {
@@ -214,14 +229,18 @@ export class VexelOsExecutor implements ExecutorV1 {
       if (!transport.usable || connection.teardown || this.sessions.size + this.preparing.size > hello.max_concurrent_sessions) {
         throw new Error('VexelOS unavailable');
       }
+      if (hello.max_session_quota_pages !== undefined && session_quota_pages > hello.max_session_quota_pages) {
+        throw new Error('VexelOS session_memory exceeds HELLO_ACK max_session_quota_pages');
+      }
       const fingerprint = computeEnvironmentFingerprint({
         backend: config.backend, backend_version: config.backend_version, abi_profile: hello.abi_profile,
         kernel_sha: config.kernel_sha, image_or_rootfs_sha: config.rootfs_sha, topology,
         harness_version: config.harness_version, toolchain_version: config.toolchain_version ?? null,
-        resource_limits: limits, protocol_fingerprint: spec.protocol_fingerprint,
+        resource_limits: { ...limits, session_memory }, protocol_fingerprint: spec.protocol_fingerprint,
       });
       const allocation = await transport.prepareSession({
-        run_id: spec.run_id, bin_path: config.bin_path, argv: [config.bin_path], env: ['CR_BROKER_FD=3'],
+        run_id: spec.run_id, bin_path: config.bin_path, argv: [config.bin_path],
+        ...(env.length ? { env } : {}),
         session_quota_pages, tool_quota_pages, cpu_weight: limits.cpu_weight,
       }).catch(error => {
         if (error instanceof VxCrRequestError) throw error;

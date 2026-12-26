@@ -34,6 +34,7 @@ const helloReply = z.object({
   v: z.literal(1), boot_id: z.string(), boot_id_u64: domain,
   abi_profile: z.literal('vexelos-x86_64-musl-abi-v1'),
   clock_khz: z.int().positive(), clock_calibrated: z.boolean(),
+  max_session_quota_pages: z.uint32().positive().optional(),
   max_concurrent_sessions: z.int().positive(), capabilities: z.array(z.string()),
 });
 const ok = z.literal(true);
