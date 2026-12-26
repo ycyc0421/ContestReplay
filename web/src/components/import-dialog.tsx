@@ -112,7 +112,7 @@ export function ImportDialog({
                 导入自跑 results.json 对比
               </DialogPrimitive.Title>
               <DialogPrimitive.Description id="import-dialog-desc" className="mt-1 text-[12px] leading-5 text-muted-foreground">
-                使用 <code className="font-mono">cr results export</code> 导出的结果文件（支持 schema v1 / v2 / v3），在浏览器本机完成校验与同口径对比。
+                使用 <code className="font-mono">cr results export</code> 导出的结果文件（支持 schema v1 / v2 / v3 / v4），在浏览器本机完成校验与同口径对比。
               </DialogPrimitive.Description>
             </div>
             <DialogPrimitive.Close
@@ -151,7 +151,7 @@ export function ImportDialog({
                 拖放本地 <code className="font-mono">results.json</code> 到此处，或点击下方选择文件
               </p>
               <p className="mt-1 text-[11.5px] text-muted-foreground">
-                单文件上限 16 MB · 自动核对 protocol_sha256、data_version、contest_revision 与重复 run_id
+                单文件上限 16 MB · 自动核对 protocol_sha256、data_version、contest_revision、执行环境指纹与重复 run_id
               </p>
 
               <input
@@ -305,7 +305,7 @@ export function ImportDialog({
                             {consistency.reasons.map(reason => (
                               <div
                                 key={reason.code}
-                                className="rounded-[2px] border border-warning/30 bg-warning/10 px-2 py-1 font-mono text-[10.5px] text-warning"
+                                className="break-all rounded-[2px] border border-warning/30 bg-warning/10 px-2 py-1 font-mono text-[10.5px] text-warning"
                               >
                                 <span className="font-medium">{reason.label}</span>
                                 {reason.expected && reason.actual ? (

@@ -681,10 +681,10 @@ export function StandingsView({
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
               <div>
                 <h2 className="text-[12.5px] font-semibold text-foreground">
-                  {output.mismatchedContestImports.length} 个导入运行因协议或数据版本不一致已隔离
+                  {output.mismatchedContestImports.length} 个导入运行因协议、数据版本或执行环境不一致已隔离
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted-foreground">
-                  仅当场次 ID、data_version、contest_revision 与 protocol_sha256 完全一致时才并入正式排名。
+                  仅当场次 ID、data_version、contest_revision、protocol_sha256 与执行环境指纹 完全一致时才并入正式排名。
                 </p>
               </div>
             </div>
@@ -727,7 +727,7 @@ export function StandingsView({
                     {consistency.reasons.map(reason => (
                       <span
                         key={reason.code}
-                        className="inline-flex items-center gap-1 rounded-[2px] border border-warning/35 bg-warning/10 px-1.5 py-0.5 font-mono text-[10.5px] text-warning"
+                        className="inline-flex max-w-full flex-wrap items-center gap-1 break-all rounded-[2px] border border-warning/35 bg-warning/10 px-1.5 py-0.5 font-mono text-[10.5px] text-warning"
                       >
                         <span>{reason.label}</span>
                         {reason.expected && reason.actual && (
@@ -842,7 +842,7 @@ export function StandingsView({
               <div className="space-y-1.5 rounded-[3px] border border-border-subtle bg-surface p-2.5 leading-5 text-ink-secondary">
                 <div className="text-[11.5px] font-semibold text-foreground">两层聚合与披露规则（方案 A）</div>
                 <p>
-                  <strong>第一层（重复运行聚合）</strong>：同一 <code className="font-mono text-[11px]">agent_revision</code> 的多次运行聚合为一条配置并默认展示最佳局（Best Run），点击 <code className="font-mono text-[11px]">×N</code> 可检视与切换任意单局及遥测耗时。
+                  <strong>第一层（重复运行聚合）</strong>：同一 <code className="font-mono text-[11px]">agent_revision</code>  且执行环境一致的多次运行聚合为一条配置并默认展示最佳局（Best Run），点击 <code className="font-mono text-[11px]">×N</code> 可检视与切换任意单局及遥测耗时。
                 </p>
                 <p>
                   <strong>第二层（校排 / 队排切换）</strong>：默认「按模型合并（校排）」每模型占 1 个正式名次，点击 <code className="font-mono text-[11px]">▸ N</code> 在表内原位展开同模型其余配置（标为 <code className="font-mono text-[11px]">*</code>）；亦可一键切换「全部配置（队排）」或限定 Standard / Fast 赛道。

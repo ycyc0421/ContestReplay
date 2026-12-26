@@ -131,9 +131,26 @@ test.describe('Classic XCPCIO Precision Board (dist/web)', () => {
     const sampleJson = JSON.parse(readFileSync(SAMPLE_IMPORT_PATH, 'utf8'));
     const officialJson = JSON.parse(readFileSync(OFFICIAL_RESULTS_PATH, 'utf8'));
     const conflictPayload = {
-      schema_version: 3,
+      schema_version: 4,
       results: [
-        ...sampleJson.results,
+        sampleJson.results[0],
+        {
+          ...sampleJson.results[1],
+          environment_fingerprint: {
+            schema_version: 1,
+            backend: 'vexelos-vm',
+            backend_version: '0.1.0',
+            kernel_sha: `sha256:${'a'.repeat(64)}`,
+            image_or_rootfs_sha: `sha256:${sampleJson.results[1].protocol_sha256}`,
+            abi_profile: 'vexelos-x86_64-musl-abi-v1',
+            topology: 'vm_1to1',
+            harness_version: '0.170.0',
+            toolchain_version: 'musl-1.2.5',
+            resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
+            protocol_fingerprint: sampleJson.results[1].protocol_sha256,
+            fingerprint_sha256: 'c'.repeat(64),
+          },
+        },
         {
           ...officialJson.results[0],
           agent_name: '冲突重号测试 Run',
@@ -154,6 +171,8 @@ test.describe('Classic XCPCIO Precision Board (dist/web)', () => {
 
     const audit = page.getByTestId('import-audit-report');
     await expect(audit).toBeVisible();
+    await expect(audit.getByText(/执行环境指纹不一致/)).toBeVisible();
+    await expect(audit.getByText(/vexelos-vm\/vexelos-x86_64-musl-abi-v1/)).toBeVisible();
     await expect(audit.getByText('我的本机调优 Codex · High')).toBeVisible();
     await expect(audit.getByText('协议与数据版本一致')).toBeVisible();
     await expect(audit.getByText('旧协议自跑 Run (v1)')).toBeVisible();
@@ -168,6 +187,8 @@ test.describe('Classic XCPCIO Precision Board (dist/web)', () => {
 
     const mismatchPanel = page.getByTestId('mismatch-isolation-panel');
     await expect(mismatchPanel).toBeVisible();
+    await expect(mismatchPanel.getByText(/执行环境指纹不一致/)).toBeVisible();
+    await expect(mismatchPanel.getByText(/vexelos-vm\/vexelos-x86_64-musl-abi-v1/)).toBeVisible();
     await expect(mismatchPanel.getByText('评测协议摘要不一致')).toBeVisible();
     await expect(mismatchPanel.getByText('场次数据版本不一致')).toBeVisible();
 

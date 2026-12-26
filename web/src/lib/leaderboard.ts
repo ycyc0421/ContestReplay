@@ -1,5 +1,6 @@
 import {
   computeResultFingerprint,
+  resolveNormalizedEnvironment,
   type DuplicateRunConflict,
   type NormalizedResult,
   type ScoringMode,
@@ -51,7 +52,7 @@ export interface ScoredRun {
 
 /**
  * Policy A — Layer 1 (Always-on Repeat Run Aggregation):
- * Runs sharing (source, contest_id, agent_revision, consistency_bucket) are aggregated
+ * Runs sharing (source, contest_id, agent_revision, environment, consistency_bucket) are aggregated
  * into ONE entrant config entry, sorted best-first under the active scoring mode.
  * Representative run defaults to Best Run (`runs[0]`).
  */
@@ -237,7 +238,7 @@ export function auditImportedResults(
 
 /**
  * Policy A — Layer 1 Repeat Run Aggregation:
- * Group runs sharing `(source, contest_id, agent_revision, consistency_bucket)` into
+ * Group runs sharing `(source, contest_id, agent_revision, environment, consistency_bucket)` into
  * a single `EntrantConfigEntry`, sorted best-first under active scoring mode.
  */
 function aggregateRepeatRuns(runs: readonly ScoredRun[]): EntrantConfigEntry[] {
@@ -248,7 +249,9 @@ function aggregateRepeatRuns(runs: readonly ScoredRun[]): EntrantConfigEntry[] {
       run.result.source === 'imported'
         ? (run.isUnranked ? 'imported-mismatch' : 'imported')
         : 'official';
-    const configKey = `${consistencyBucket}:${run.result.contest_id}:${run.result.agent_revision}`;
+    const env = resolveNormalizedEnvironment(run.result);
+    const environmentKey = [env.backend, env.abi_profile, env.topology, env.kernel_sha].join('|');
+    const configKey = `${consistencyBucket}:${run.result.contest_id}:${run.result.agent_revision}:${environmentKey}`;
     const list = buckets.get(configKey);
     if (list) list.push(run);
     else buckets.set(configKey, [run]);

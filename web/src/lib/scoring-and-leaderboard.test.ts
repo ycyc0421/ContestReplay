@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { NormalizedResult } from './results-schema';
+import type { EnvironmentFingerprintV1, NormalizedResult } from './results-schema';
 import {
   extractContestBaselines,
   scoreResult,
@@ -73,6 +73,7 @@ describe('multi-scoring engine (ICPC / IOI / Codeforces) & per-problem breakdown
     });
 
     const scored = scoreResult(run, 'icpc');
+    expect(scored.scoring_unavailable).toBeUndefined();
     expect(scored.solved).toBe(2);
     expect(scored.primary).toBe(2);
     expect(scored.penalty_minutes).toBe(75);
@@ -326,6 +327,8 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
 
     // 2 model families: gpt-5.3-codex (2 configs, top config has 2 repeat runs) + claude-sonnet-4-5
     expect(schoolRank.rows).toHaveLength(2);
+    expect(schoolRank.rows[0]?.groupLabel).toBe('gpt-5.3-codex');
+    expect(schoolRank.rows[0]?.result.agent_id).toBe('gpt-high-fast');
     expect(schoolRank.totalFilteredConfigs).toBe(3);
     expect(schoolRank.totalFilteredRuns).toBe(4);
     expect(schoolRank.rows[0]?.result.run_id).toBe('20000000-0000-4000-8000-000000000001'); // Best Run!
@@ -376,6 +379,75 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
     expect(standardOnly.rows.some(r => r.result.agent_id === 'legacy-mismatched')).toBe(false);
   });
 
+  const vmFingerprint: EnvironmentFingerprintV1 = {
+    schema_version: 1,
+    backend: 'vexelos-vm',
+    backend_version: '0.1.0',
+    kernel_sha: `sha256:${DIGEST_1}`,
+    image_or_rootfs_sha: `sha256:${DIGEST_2}`,
+    abi_profile: 'vexelos-x86_64-musl-abi-v1',
+    topology: 'vm_1to1',
+    harness_version: '0.170.0',
+    toolchain_version: 'musl-1.2.5',
+    resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
+    protocol_fingerprint: DIGEST_2,
+    fingerprint_sha256: REV_IMPORT_SELF,
+  };
+
+  it('detects v4 topology conflicts within imports and against official runs', () => {
+    const original = makeRun({
+      ...consistentImport,
+      schema_version: 4,
+      environment_fingerprint: vmFingerprint,
+    });
+    const changed = makeRun({
+      ...original,
+      environment_fingerprint: { ...vmFingerprint, topology: 'shared_vm_multi_domain' },
+    });
+    const official = makeRun({ ...original, source: 'official' });
+    expect(inspectImportedResults([original, changed], [], baselines).conflicts)
+      .toMatchObject([{ kind: 'within_import_conflict' }]);
+    expect(inspectImportedResults([changed], [official], extractContestBaselines([official])).conflicts)
+      .toMatchObject([{ kind: 'collides_with_official_conflict' }]);
+  });
+
+  it('isolates v4 environment mismatches and aggregates only matching repeats in preview', () => {
+    const imports = [
+      vmFingerprint,
+      vmFingerprint,
+      { ...vmFingerprint, kernel_sha: `sha256:${DIGEST_DIFF}` },
+      { ...vmFingerprint, abi_profile: 'other-abi' },
+      { ...vmFingerprint, topology: 'shared_vm_multi_domain' as const },
+    ].map((fingerprint, index) => makeRun({
+      ...consistentImport,
+      schema_version: 4,
+      run_id: `40000000-0000-4000-8000-00000000000${index}`,
+      environment_fingerprint: fingerprint,
+    }));
+    const query = {
+      contestId: 'icpc-2025',
+      viewMode: 'flat',
+      speedTrack: 'all',
+      scoringMode: 'auto',
+      vendor: 'all',
+      harness: 'all',
+      search: '',
+      includeInconsistentImports: false,
+    } as const;
+    const isolated = buildLeaderboard(officialRuns, imports, baselines, query);
+    expect(isolated.mismatchedContestImports).toHaveLength(imports.length);
+    for (const item of isolated.mismatchedContestImports) {
+      expect(item.consistency.reasons.map(reason => reason.code)).toEqual(['environment_mismatch']);
+    }
+    expect(isolated.rows.every(row => row.result.source === 'official')).toBe(true);
+
+    const preview = buildLeaderboard(officialRuns, imports, baselines, { ...query, includeInconsistentImports: true });
+    const entries = preview.rows.filter(row => row.result.source === 'imported');
+    expect(entries.map(row => row.runs.length).sort()).toEqual([1, 1, 1, 2]);
+    expect(entries.every(row => row.isUnranked && row.rank === null)).toBe(true);
+    expect(preview.rows.at(-1)?.isUnranked).toBe(true);
+  });
+
   it('explicitly distinguishes identical vs conflicting duplicate run_ids (within import and colliding with official)', () => {
     const collidingIdentical: NormalizedResult = { ...officialRuns[1]!, source: 'imported' };
     const collidingConflict: NormalizedResult = {
@@ -423,5 +495,8 @@ describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), Fi
     const finalSample = timeline!.samples[timeline!.samples.length - 1]!;
     expect(finalSample.standings[0]?.agent_id).toBe('my-self-run');
     expect(finalSample.standings[0]?.rank).toBe(1);
+    expect(timeline!.milestones).toHaveLength(6);
+    expect(finalSample.standings[1]?.agent_id).toBe('gpt-high-std');
+    expect(finalSample.standings[1]?.rank).toBe(2);
   });
 });
