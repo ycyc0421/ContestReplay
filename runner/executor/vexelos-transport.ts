@@ -47,7 +47,7 @@ const destroyReply = z.discriminatedUnion('confirmed', [
   destroyed,
   z.object({
     confirmed: z.literal(false), domain_destroyed: z.boolean(), sandbox_destroyed: z.literal(false),
-    used_pages_after: z.uint32().optional(), error: z.string(),
+    used_pages_after: z.uint32().optional(), error: z.string().optional(),
   }),
 ]);
 const exitFields = z.object({
@@ -87,6 +87,7 @@ export interface VxCrSessionBridge {
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly receiptSnapshot?: ReceiptSnapshotV1;
+  readonly hostCancelled: boolean;
   readonly completion: Promise<Completion>;
 }
 
@@ -202,10 +203,13 @@ class SessionBridge implements VxCrSessionBridge {
     }
   }
 
-  finish(result: Completion) {
+  hostCancelled = false;
+
+  finish(result: Completion, hostCancelled = false) {
     if (this.state === 'finished' && 'exit_code' in result) throw new VxCrProtocolError('Duplicate SESSION_EXITED');
     if (this.state !== 'open') return;
     this.state = 'finished';
+    this.hostCancelled = hostCancelled;
     this.brokerStream.end();
     this.brokerStream.push(null);
     this.resolve(result);
@@ -271,6 +275,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   get faulted() { return !!this.failure && !this.closed; }
+  get usable() { return this.ready && !this.failure && !this.stream.destroyed; }
   get bootId() { return this.decoder.getLockedBootId(); }
 
   close() {
@@ -365,7 +370,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   private async send(type: VxCrMsgType, id: bigint, payload: Buffer) {
     try {
       const chunked = payload.length > VXCR_MAX_FRAME_PAYLOAD_BYTES;
-      for (let offset = 0; offset < payload.length; offset += VXCR_MAX_FRAME_PAYLOAD_BYTES) {
+      for (let offset = 0; offset === 0 || offset < payload.length; offset += VXCR_MAX_FRAME_PAYLOAD_BYTES) {
         if (this.failure) throw this.failure;
         const end = Math.min(offset + VXCR_MAX_FRAME_PAYLOAD_BYTES, payload.length);
         const flags = chunked ? VXCR_FLAG_STREAM_CHUNK | VXCR_FLAG_ACK_REQ |
@@ -462,15 +467,24 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     return this.rpc(id, M.SESSION_START, M.SESSION_STARTED, started);
   }
 
-  async cancelSession(id: bigint) {
-    const result = await this.rpc(id, M.SESSION_CANCEL, M.SESSION_CANCEL_ACK, cancelled);
-    this.bridges.get(id)?.finish(result);
-    return result;
+  async cancelSession(id: bigint, graceMs?: number) {
+    // A wedged FD 3 transfer can block both cancel and force destroy before
+    // their RPC clocks start. The supervisor's grace period covers that wait.
+    const deadline = graceMs === undefined ? undefined : setTimeout(
+      () => this.fail(new VxCrProtocolError('VXCR cancellation timeout')), graceMs,
+    );
+    try {
+      const result = await this.rpc(id, M.SESSION_CANCEL, M.SESSION_CANCEL_ACK, cancelled);
+      this.bridges.get(id)?.finish(result, result.aborted);
+      return result;
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   async destroySession(id: bigint) {
     const result = await this.rpc(id, M.SESSION_DESTROY, M.DESTROY_CONFIRMED, destroyReply);
-    if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + result.error);
+    if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + (result.error ?? 'unconfirmed'));
     this.bridges.get(id)?.finish(result);
     this.bridges.delete(id);
     return result;

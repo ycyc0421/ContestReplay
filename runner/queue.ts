@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Connections } from './connections.js';
 import { SandboxCleanupError } from './docker.js';
-import { recoverExecution, selectExecutor } from './executor/supervisor.js';
+import { matchesExecution, recoverExecution, selectExecutor } from './executor/supervisor.js';
 import type { ExecutorV1 } from './executor/types.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { checkRuntime, chunkGroupIdSchema, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
@@ -379,7 +379,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       } else {
         for (const { batch, job, index } of staleJobs) {
           const spec = batch.plan.jobs[index]!.execution;
-          await recoverExecution(root, job.run_id!, spec, signal, options.executor);
+          const injected = options.executor && matchesExecution(spec, options.executor) ? options.executor : undefined;
+          await recoverExecution(root, job.run_id!, spec, signal, injected);
         }
       }
       const changedBatches = new Set<Batch>();

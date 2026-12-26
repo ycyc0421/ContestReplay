@@ -17,7 +17,8 @@ class Guest {
   sentAcks = 0;
   receivedAcks = 0;
 
-  constructor(stream) {
+  constructor(stream, bootId = boot) {
+    this.boot = bootId;
     this.stream = stream;
     this.chunks = stream[Symbol.asyncIterator]();
   }
@@ -31,7 +32,7 @@ class Guest {
     const { header, payload, frameLength } = decodeVxCrFrame(this.pending);
     this.pending = this.pending.subarray(frameLength);
     assert.equal(header.seq, this.expected++);
-    assert.equal(header.boot_id, type === M.HELLO_REQ ? 0n : boot);
+    assert.equal(header.boot_id, type === M.HELLO_REQ ? 0n : this.boot);
     assert.equal(header.msg_type, type);
     assert.equal(header.session_domain_id, id);
     assert.equal(header.flags, flags);
@@ -39,7 +40,7 @@ class Guest {
   }
 
   frame(msg_type, session_domain_id, payload, flags = 0, overrides = {}) {
-    return encodeVxCrFrame({ msg_type, session_domain_id, flags, boot_id: boot, seq: this.seq++, ...overrides }, payload);
+    return encodeVxCrFrame({ msg_type, session_domain_id, flags, boot_id: this.boot, seq: this.seq++, ...overrides }, payload);
   }
 
   send(type, id, payload, flags) {
@@ -47,7 +48,7 @@ class Guest {
   }
 
   ack() {
-    this.stream.write(encodeVxCrFrameAck({ boot_id: boot, seq: this.seq++, ack_seq: this.expected - 1n }));
+    this.stream.write(encodeVxCrFrameAck({ boot_id: this.boot, seq: this.seq++, ack_seq: this.expected - 1n }));
     this.sentAcks++;
   }
 
@@ -69,10 +70,10 @@ class Guest {
     return JSON.parse(bytes.subarray(4));
   }
 
-  snapshot(id, abort, orphans = 0) {
+  snapshot(id, abort, orphans = 0, exitCode = abort ? -1n : 0n) {
     const raw = Buffer.alloc(196);
     raw.writeBigUInt64LE(id);
-    raw.writeBigInt64LE(abort ? -1n : 0n, 16);
+    raw.writeBigInt64LE(exitCode, 16);
     raw.writeUInt32LE(abort ? 2 : 32, 24);
     raw.writeUInt32LE(1, 56);
     raw.writeUInt32LE(orphans, 60);

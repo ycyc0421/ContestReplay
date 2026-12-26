@@ -227,6 +227,7 @@ export type ExecutorCancelReason =
 
 export interface ExecutorCollectResult {
   readonly cancelled?: boolean;
+  readonly guest_aborted?: boolean;
   readonly fault_reason?: string;
   readonly handle: ExecutionHandle;
   readonly exit_code: number | null;
@@ -286,6 +287,7 @@ export interface SharedVmSessionFaultNotification {
 export interface SharedVmSessionRegistration {
   readonly handle: ExecutionHandle;
   readonly onFault: (notification: SharedVmSessionFaultNotification) => void | Promise<void>;
+  readonly onTeardown?: (confirmation: Promise<void>) => void;
 }
 
 export interface SharedVmBlastRadiusOutcome {
@@ -339,33 +341,25 @@ export class SharedVmBlastRadiusCoordinator {
     const affectedRunIds = registrations.map(r => r.handle.run_id);
     const affectedDomainIds = registrations.map(r => r.handle.session_domain_id);
 
-    await Promise.allSettled(
-      registrations.map(reg =>
-        Promise.resolve(
-          reg.onFault({
-            handle: reg.handle,
-            status: 'void',
-            reason: 'sandbox_exited',
-            backend_fault_reason: backendFaultReason,
-            telemetry_status: 'unavailable_crash',
-          }),
-        ),
-      ),
-    );
-
-    let confirmed = false;
-    try {
-      const result = await teardownVm(sandboxInstanceId);
-      confirmed = result !== false;
-    } catch (cause) {
-      throw new SandboxCleanupError(cause);
-    }
-    if (!confirmed) {
-      throw new SandboxCleanupError(
-        new Error(`Full VM teardown for ${sandboxInstanceId} was not confirmed after backend_fault (${backendFaultReason})`),
-      );
-    }
-
+    const notifications = registrations.map(async reg => reg.onFault({
+      handle: reg.handle,
+      status: 'void',
+      reason: 'sandbox_exited',
+      backend_fault_reason: backendFaultReason,
+      telemetry_status: 'unavailable_crash',
+    }));
+    const confirmation = Promise.allSettled(notifications).then(async () => {
+      try {
+        if (await teardownVm(sandboxInstanceId) === false) {
+          throw new Error(`Full VM teardown for ${sandboxInstanceId} was not confirmed after backend_fault (${backendFaultReason})`);
+        }
+      } catch (cause) {
+        throw new SandboxCleanupError(cause);
+      }
+    });
+    // All co-resident destroy calls must observe the same VM teardown result.
+    for (const reg of registrations) reg.onTeardown?.(confirmation);
+    await confirmation;
     this.sessionsByInstance.delete(sandboxInstanceId);
     return {
       sandbox_instance_id: sandboxInstanceId,

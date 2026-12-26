@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { renameSync, writeFileSync } from 'node:fs';
+import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -23,15 +23,19 @@ export function executionRevision(input: Parameters<typeof agentRevision>[0], im
   return execution?.backend === 'vexelos-vm' ? sha256(canonical({ revision, execution })) : revision;
 }
 
-export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): ExecutorV1 {
+export function matchesExecution(spec: ExecutionSpec | undefined, executor: ExecutorV1) {
   if (spec?.backend === 'vexelos-vm') {
-    if (!injected) return new VexelOsExecutor(spec);
-    if (!(injected instanceof VexelOsExecutor) || canonical(injected.config) !== canonical(spec)) {
-      throw new Error('Executor does not match locked VexelOS configuration');
-    }
+    return executor instanceof VexelOsExecutor && canonical(executor.config) === canonical(spec);
   }
-  if (injected instanceof VexelOsExecutor && spec?.backend === 'docker') throw new Error('Executor backend mismatch');
-  return injected ?? new DockerExecutor();
+  return !(executor instanceof VexelOsExecutor);
+}
+
+export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): ExecutorV1 {
+  if (spec && injected && !matchesExecution(spec, injected)) {
+    throw new Error(spec.backend === 'docker' ? 'Executor backend mismatch' :
+      'Executor does not match locked VexelOS configuration');
+  }
+  return injected ?? (spec?.backend === 'vexelos-vm' ? new VexelOsExecutor(spec) : new DockerExecutor());
 }
 
 const leaseSchema = z.strictObject({
@@ -43,8 +47,13 @@ type Lease = z.infer<typeof leaseSchema>;
 
 function persist(directory: string, lease: Lease) {
   const tmp = join(directory, randomUUID() + '.tmp');
-  writeFileSync(tmp, JSON.stringify(lease) + '\n', { mode: 0o600, flag: 'wx', flush: true });
-  renameSync(tmp, join(directory, 'execution-lease.json'));
+  try {
+    writeFileSync(tmp, JSON.stringify(lease) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+    renameSync(tmp, join(directory, 'execution-lease.json'));
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 const transitions: Record<LifecycleState, LifecycleState[]> = {
@@ -100,7 +109,7 @@ export class Supervisor {
 
   startBudget(limitMs: number, elapsed: () => number) {
     if (this.state !== 'running' || this.timer) throw new Error('Contest clock already started or outside running state');
-    this.timer = setTimeout(() => this.deadline.abort(), Math.max(0, limitMs - elapsed()));
+    this.timer = setTimeout(() => this.deadline.abort(), Math.max(0, limitMs - elapsed())).unref();
   }
 
   stopBudget() {

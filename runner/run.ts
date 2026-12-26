@@ -318,6 +318,13 @@ export async function runBench(inputs: Inputs, opts: {
   const isCodex = !vm && inputs.profile.harness === 'codex';
   let broker: HostBrokerHandle | undefined;
   let backendFailure: string | undefined;
+  const markCleanupPending = (allocated?: ExecutionHandle) => {
+    try {
+      transitionLifecycle('cleanup_pending', allocated);
+    } catch {
+      event({ type: 'cleanup_lease_write_failed' });
+    }
+  };
   let handle: ExecutionHandle | undefined;
   let startedExec: StartedExecution | undefined;
   let environmentFingerprint: EnvironmentFingerprintV1 | undefined;
@@ -439,8 +446,11 @@ export async function runBench(inputs: Inputs, opts: {
       if (reason === 'finish' || reason === 'turn_limit') {
         await waitForGraceExit(startedExec.exited, opts.signal);
       }
-      await supervisor.cancel(handle, reason);
-      await startedExec.exited;
+      const stopDeadline = AbortSignal.timeout(2_500);
+      await Promise.race([
+        Promise.all([supervisor.cancel(handle, reason), startedExec.exited]),
+        interrupt(stopDeadline),
+      ]);
       await bound.drainReadable();
       if (bound.hasProtocolError()) throw new RunFailure('sandbox_protocol_error');
       if (opts.signal.aborted) throw new RunFailure('interrupted');
@@ -653,13 +663,11 @@ export async function runBench(inputs: Inputs, opts: {
     if (error instanceof SandboxCleanupError) {
       reason = 'sandbox_cleanup_failed';
       if (vm) backendFailure = vexelFailureReason(error.cause);
-      transitionLifecycle('cleanup_pending', handle);
+      markCleanupPending(handle);
     }
     else if (opts.signal.aborted) {
       reason = 'interrupted';
-      if (handle) {
-        await supervisor.cancel(handle, 'user_cancel').catch(() => {});
-      }
+      if (handle && !vm) await supervisor.cancel(handle, 'user_cancel').catch(() => {});
     }
     else if (vm) {
       reason = error instanceof RunFailure ? error.message : vexelFailureReason(error);
@@ -699,8 +707,8 @@ export async function runBench(inputs: Inputs, opts: {
     if (vm && handle && !collected?.telemetry.receipt.present) {
       status = 'void';
       if (reason !== 'interrupted') reason = collected?.fault_reason ?? backendFailure ?? 'sandbox_exited';
-      backendFailure = collected?.fault_reason ?? reason;
-    } else if (vm && status === 'completed' && !collected?.cancelled && collected?.exit_code !== 0) {
+      backendFailure = collected?.fault_reason ?? backendFailure;
+    } else if (vm && status === 'completed' && (collected?.guest_aborted || (!collected?.cancelled && collected?.exit_code !== 0))) {
       status = 'void';
       reason = 'sandbox_exited';
     }
@@ -720,12 +728,11 @@ export async function runBench(inputs: Inputs, opts: {
           throw new SandboxCleanupError(new Error('Executor did not confirm sandbox destruction'));
         }
       } catch (error) {
-        if (vm) backendFailure ??= status === 'void' ? reason :
-          vexelFailureReason(error instanceof SandboxCleanupError ? error.cause : error);
+        if (vm) backendFailure ??= vexelFailureReason(error instanceof SandboxCleanupError ? error.cause : error);
         status = 'void';
         reason = 'sandbox_cleanup_failed';
         sandboxCleanupFailed = true;
-        transitionLifecycle('cleanup_pending', destroyHandle);
+        markCleanupPending(destroyHandle);
       }
     }
     try { await closeChannels?.(); }

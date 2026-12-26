@@ -12,8 +12,7 @@ import {
   encodeVxCrFrameAck, projectVexelReceiptSnapshotToTelemetry, telemetryProjectionV1Schema,
 } from '../dist/executor/index.js';
 
-import { boot, hex, clock_khz, json, helloAck, Guest } from './vxcr-guest.js';
-
+import { boot, hex, json, helloAck, Guest } from './vxcr-guest.js';
 
 async function setup(t, uds = false, options = {}) {
   let host, peer;
@@ -399,14 +398,15 @@ test('destroy failures preserve the bridge and receipt for retry', { timeout: 30
   const { host, guest } = await setup(t);
   const bridge = host.openSessionBridge(1n);
   for (const failure of [
+    { domain_destroyed: false, used_pages_after: 0 },
     { domain_destroyed: false, error: 'wt_discard_failed' },
     { domain_destroyed: true, error: 'inputs_unlink_failed', used_pages_after: 0 },
   ]) {
     const destroy = host.destroySession(1n);
     await guest.read(M.SESSION_DESTROY, 1n);
-    if (!failure.domain_destroyed) guest.snapshot(1n, true);
+    if (!bridge.receiptSnapshot) guest.snapshot(1n, true);
     guest.send(M.DESTROY_CONFIRMED, 1n, json({ confirmed: false, sandbox_destroyed: false, ...failure }));
-    await assert.rejects(destroy, err => err instanceof VxCrRequestError && err.message.includes(failure.error));
+    await assert.rejects(destroy, err => err instanceof VxCrRequestError && err.message.includes(failure.error ?? 'unconfirmed'));
     assert.equal(bridge.brokerStream.writableEnded, false);
     assert.equal(bridge.receiptSnapshot.receipt.domain_id, 1n);
     assert.throws(() => host.openSessionBridge(1n), /Duplicate/);
@@ -476,5 +476,39 @@ test('concurrent chunked PUTs share one TX window while reverse ACKs bypass it',
   guest.send(M.INPUT_FILE_PUT_ACK, 2n, json({ ok: true, bytes: 90000 }));
   guest.send(M.INPUT_FILE_PUT_ACK, 1n, json({ ok: true, bytes: 86000 }));
   await Promise.all([first, second]);
+  assert.equal(host.faulted, false);
+});
+
+test('zero-byte control payload still emits exactly one physical frame', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  await host.send(M.SESSION_QUERY, 1n, Buffer.alloc(0));
+  assert.equal((await guest.read(M.SESSION_QUERY, 1n)).length, 0);
+  await queryAlive(host, guest, 2n);
+});
+
+test('host cancellation deadline covers a stalled broker transfer ahead of cancel', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const bridge = host.openSessionBridge(1n);
+  bridge.brokerStream.write(encodeBrokerFrame({ text: 'x'.repeat(80000) }));
+  await guest.read(M.BROKER_IPC_MSG, 1n, 3);
+  // Withhold the first ACK. Neither cancel nor destroy can bypass this chunk.
+  const cancel = host.cancelSession(1n, 100);
+  const destroy = host.destroySession(1n);
+  await Promise.all([cancel, destroy, bridge.completion].map(pending =>
+    assert.rejects(pending, /cancellation timeout/)));
+  assert.equal(host.faulted, true);
+});
+
+test('host-side FD 3 stream error drops late output only for its own domain', async t => {
+  const { host, guest } = await setup(t);
+  const broken = host.openSessionBridge(1n);
+  const sibling = host.openSessionBridge(2n);
+  broken.brokerStream.destroy(new Error('local broker failure'));
+  await assert.rejects(broken.completion, /local broker failure/);
+  guest.send(M.STDERR_CHUNK, 1n, Buffer.from('late output'));
+  guest.receipt(1n);
+  guest.receipt(2n);
+  assert.equal((await sibling.completion).exit_code, 0);
+  assert.equal(broken.stderr.length, 0);
   assert.equal(host.faulted, false);
 });

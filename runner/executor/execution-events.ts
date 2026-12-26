@@ -14,6 +14,7 @@ export class ExecutionEvents {
   constructor(private readonly maxOutputBufferBytes = 1024 * 1024, private readonly maxOutputBufferEvents = 256) {}
 
   emit(event: ExecutorEventPayload): void {
+    if (this.closed) return;
     const isOutputChunk = event.type === 'stdout' || event.type === 'stderr';
     let payload: ExecutorEventPayload = event;
 

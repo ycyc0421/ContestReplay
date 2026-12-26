@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { dispatch, enqueue } from '../dist/queue.js';
+import { dispatch, enqueue, getBatch } from '../dist/queue.js';
 import { runBench } from '../dist/run.js';
 import { makePlan, verifyJob } from '../dist/plan.js';
 import { exportRun, rankResults, resultBundle } from '../dist/results.js';
 import {
+  SandboxCleanupError, SharedVmBlastRadiusCoordinator, encodeBrokerFrame,
   VXCR_MSG_TYPE as M, DockerExecutor, Supervisor, recoverExecution, VexelOsExecutor, decodeInputFilePutPayload, encodeVxCrFrameAck,
 } from '../dist/executor/index.js';
 import { Guest, helloAck, boot, hex, json } from './vxcr-guest.js';
@@ -24,7 +25,7 @@ const spec = {
 };
 const destroyed = { confirmed: true, domain_destroyed: true, sandbox_destroyed: false, used_pages_after: 0 };
 
-async function setup(t, overrides = {}) {
+async function setup(t, overrides = {}, options = {}) {
   const out = await mkdtemp('/tmp/cr-vx-');
   const socket_path = join(out, 'mux.sock');
   const server = createServer();
@@ -41,14 +42,16 @@ async function setup(t, overrides = {}) {
     backend: 'vexelos-vm', socket_path, kernel_sha: 'sha256:' + 'b'.repeat(64), rootfs_sha: image,
     backend_version: 'M1', harness_version: '1', bin_path: '/bin/agent', rpc_timeout_ms: 1500, ...overrides,
   };
-  async function connect() {
+  async function connect({ bootId = boot, calibrated = true, deferHello = false } = {}) {
     const [socket] = await once(server, 'connection');
-    const guest = new Guest(socket);
+    const guest = new Guest(socket, bootId);
     await guest.read(M.HELLO_REQ, 0n);
-    guest.send(M.HELLO_ACK, 0n, helloAck);
+    const reply = helloAck.toString().replace(hex, bootId.toString(16)).replace(String(boot), String(bootId))
+      .replace('"clock_calibrated":true', '"clock_calibrated":' + calibrated);
+    if (!deferHello) guest.send(M.HELLO_ACK, 0n, Buffer.from(reply));
     return guest;
   }
-  return { out, config, connect, executor: new VexelOsExecutor(config) };
+  return { out, config, connect, executor: new VexelOsExecutor(config, options) };
 }
 
 async function prepare(guest, id = 1n) {
@@ -98,7 +101,7 @@ test('UDS lifecycle, isolated streams, receipt, idempotent cancellation and clea
   assert.equal(telemetry.cpu.guest_oncpu_cycles.value, 4000);
   assert.equal(telemetry.receipt.present, true);
   await Promise.all([executor.destroy(handle), destroy(guest)]);
-  await executor.destroy(handle);
+  await executor.destroy(JSON.parse(JSON.stringify(handle)));
   const log = await events;
   assert.deepEqual(log.map(e => e.seq), log.map((_, i) => i + 1));
   assert.deepEqual(log.filter(e => e.chunk).map(e => [e.type, e.chunk.toString()]), [['stdout', 'out'], ['stderr', 'err']]);
@@ -263,12 +266,20 @@ test('SIGKILL during a queued run leaves a recoverable lease and no completed sc
   child.kill('SIGKILL');
   assert.equal((await exited)[1], 'SIGKILL');
   const next = connect();
-  const resumed = dispatch(out, batch.id, t.signal);
+  // The new dispatch injects a Docker executor. Recovery must use the stale VM's own spec.
+  const docker = await makePlan({ schema_version: 1, agents: ['agent.json'], contests: ['contest.json'] },
+    'examples/demo', async () => image);
+  const fresh = await enqueue(out, docker);
+  const resumed = dispatch(out, fresh.id, t.signal, {
+    executor: new DockerExecutor(), preflight: async () => {},
+    execute: async () => ({ status: 'completed', reason: 'finish' }),
+  });
   const recovery = await next;
   await recovery.read(M.SESSION_QUERY, 1n);
   recovery.send(M.QUERY_ACK, 1n, json({ state: 'alive', session_domain_id: 1, boot_id: hex }));
   await destroy(recovery);
-  const [job] = (await resumed).jobs;
+  assert.equal((await resumed).jobs[0].status, 'completed');
+  const [job] = (await getBatch(out, batch.id)).jobs;
   assert.equal(job.status, 'interrupted');
   await assert.rejects(exportRun(out, job.run_id));
 });
@@ -333,7 +344,277 @@ for (const mode of ['interrupt', 'deadline', 'disconnect-after-finish']) {
       assert.equal(terminal.backend_fault_reason, 'sandbox_exited');
     } else {
       assert.equal(result.reason, mode === 'interrupt' ? 'interrupted' : 'time_limit');
+      assert.equal(terminal.backend_fault_reason, undefined);
       assert.equal(lease.state, 'terminal');
     }
   });
 }
+
+const shared = { topology: 'shared_vm_multi_domain' };
+
+async function liveDomains(t, vm, count, hello) {
+  const peer = vm.connect(hello);
+  const domains = [];
+  for (let i = 1; i <= count; i++) {
+    const id = BigInt(i);
+    const pending = vm.executor.prepare({ ...spec, run_id: 'run-' + i }, t.signal);
+    const guest = await peer;
+    await prepare(guest, id);
+    const { handle } = await pending;
+    let stream;
+    const [started] = await Promise.all([
+      vm.executor.start(handle, { bind_broker: fd => { stream = fd; fd.resume(); } }, t.signal),
+      start(guest, id),
+    ]);
+    domains.push({ id, handle, stream, exited: started.exited });
+  }
+  return { guest: await peer, domains };
+}
+
+test('malformed broker data and queued output fail only the offending domain', async t => {
+  const vm = await setup(t, shared);
+  const { guest, domains: [a, b] } = await liveDomains(t, vm, 2);
+  guest.send(M.BROKER_IPC_MSG, a.id, Buffer.from([9, 0, 0, 0, 0]));
+  guest.send(M.STDOUT_CHUNK, a.id, Buffer.from('queued'));
+  await assert.rejects(a.exited, /BROKER_IPC_MSG/);
+  const received = once(b.stream, 'data');
+  const request = { v: 1, kind: 'req', seq: 1, req_id: '1', op: 'contest.finish', params: {} };
+  await guest.ipc(b.id, request);
+  assert.deepEqual((await received)[0], encodeBrokerFrame(request));
+  guest.receipt(b.id);
+  assert.equal(await b.exited, 0);
+  assert.equal((await vm.executor.collect(b.handle, t.signal)).telemetry.receipt.present, true);
+  for (const d of [a, b]) await Promise.all([vm.executor.destroy(d.handle), destroy(guest, d.id)]);
+});
+
+test('shared COM2 holds the TX window through the last ACK of each broker response', async t => {
+  const vm = await setup(t, shared);
+  const { guest, domains } = await liveDomains(t, vm, 2);
+  const frames = domains.map(({ id, stream }) => {
+    const bytes = encodeBrokerFrame({ v: 1, kind: 'res', seq: 1, req_id: '1', op: 'model.infer',
+      ok: true, result: { text: String(id).repeat(90000) } });
+    stream.write(bytes);
+    return bytes;
+  });
+  for (const [index, { id }] of domains.entries()) {
+    const head = await guest.read(M.BROKER_IPC_MSG, id, 3);
+    guest.ack();
+    const tail = await guest.read(M.BROKER_IPC_MSG, id, 7);
+    assert.deepEqual(Buffer.concat([head, tail]), frames[index]);
+    // Force a reverse ACK as a wire barrier before acknowledging the final fragment.
+    const ack_seq = guest.expected - 1n;
+    guest.send(M.STDOUT_CHUNK, id, Buffer.from('barrier'), 1);
+    assert.equal((await guest.read(M.FRAME_ACK, 0n)).readBigUInt64LE(), guest.seq - 1n);
+    guest.stream.write(encodeVxCrFrameAck({ boot_id: boot, seq: guest.seq++, ack_seq }));
+  }
+  for (const d of domains) {
+    guest.receipt(d.id);
+    assert.equal(await d.exited, 0);
+    await Promise.all([vm.executor.destroy(d.handle), destroy(guest, d.id)]);
+  }
+});
+
+for (const confirmed of [true, false]) {
+  test('fatal disconnect confines teardown to one boot, confirmed=' + confirmed, async t => {
+    const coordinator = new SharedVmBlastRadiusCoordinator();
+    const calls = [];
+    const options = { blastRadiusCoordinator: coordinator, teardownVm: async id => { calls.push(id); return confirmed; } };
+    const vm = await setup(t, shared, options);
+    const other = await setup(t, shared, options);
+    const { guest, domains } = await liveDomains(t, vm, 2);
+    const { guest: healthy, domains: [b] } = await liveDomains(t, other, 1, { bootId: boot + 1n });
+    assert.equal(coordinator.listCoResident(hex).length, 2);
+    guest.stream.destroy();
+    for (const d of domains) {
+      await assert.rejects(d.exited);
+      const result = await vm.executor.collect(d.handle, t.signal);
+      assert.equal(result.fault_reason, 'sandbox_exited');
+      assert.equal(result.telemetry.cpu.guest_oncpu_cycles.status, 'unavailable_crash');
+      assert.equal(result.telemetry.cpu.guest_oncpu_cycles.value, null);
+      if (confirmed) assert.equal((await vm.executor.destroy(d.handle)).confirmed, true);
+      else await assert.rejects(vm.executor.destroy(d.handle), SandboxCleanupError);
+    }
+    assert.deepEqual(calls, [hex]);
+    assert.deepEqual(coordinator.listCoResident(hex), []);
+    assert.deepEqual(coordinator.listCoResident(b.handle.sandbox_instance_id), [b.handle]);
+    healthy.receipt(b.id);
+    assert.equal(await b.exited, 0);
+    await Promise.all([other.executor.destroy(b.handle), destroy(healthy)]);
+    assert.deepEqual(coordinator.listCoResident(b.handle.sandbox_instance_id), []);
+  });
+}
+
+test('uncalibrated clock and aborted:false preserve a natural exit without fabricated timing', async t => {
+  const vm = await setup(t);
+  const { guest, domains: [d] } = await liveDomains(t, vm, 1, { calibrated: false });
+  const cancel = vm.executor.cancel(d.handle, 'finish');
+  await guest.read(M.SESSION_CANCEL, d.id);
+  guest.snapshot(d.id, false);
+  guest.send(M.SESSION_CANCEL_ACK, d.id, json({ ok: true, aborted: false, session_domain_id: 1, orphans_reaped: 0 }));
+  await cancel;
+  assert.equal(await d.exited, 0);
+  const result = await vm.executor.collect(d.handle, t.signal);
+  assert.equal(result.cancelled, false);
+  for (const metric of ['clock_khz', 'domain_run_ns', 'domain_ready_wait_ns']) {
+    assert.equal(result.telemetry.cpu[metric].status, 'unknown');
+    assert.equal(result.telemetry.cpu[metric].value, null);
+  }
+  await Promise.all([vm.executor.destroy(d.handle), destroy(guest)]);
+});
+
+test('cancelling the first waiter during HELLO leaves the shared handshake usable', { timeout: 5000 }, async t => {
+  const { executor, connect } = await setup(t, shared);
+  const controller = new AbortController();
+  const peer = connect({ deferHello: true });
+  const first = executor.prepare(spec, controller.signal);
+  const guest = await peer;
+  const second = executor.prepare({ ...spec, run_id: 'second' }, t.signal);
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  guest.send(M.HELLO_ACK, 0n, helloAck);
+  await prepare(guest);
+  const { handle } = await second;
+  await Promise.all([executor.destroy(handle), destroy(guest)]);
+});
+
+test('faulted active session uses fresh, short-lived HELLO and reconcile probes', { timeout: 5000 }, async t => {
+  const vm = await setup(t);
+  const { guest, domains: [d] } = await liveDomains(t, vm, 1);
+  guest.stream.destroy();
+  await assert.rejects(d.exited);
+  const [probe] = await Promise.all([vm.connect(), vm.executor.describe(t.signal)]);
+  await once(probe.stream.resume(), 'end');
+  const peer = vm.connect();
+  const result = vm.executor.reconcile({ mode: 'workspace', run_ids: [d.handle.run_id], handles: [d.handle] }, t.signal);
+  const fresh = await peer;
+  await fresh.read(M.SESSION_QUERY, d.id);
+  fresh.send(M.QUERY_ACK, d.id, json({ state: 'alive', session_domain_id: 1, boot_id: hex }));
+  await destroy(fresh);
+  assert.equal((await result).results[0].cleaned, true);
+  await once(fresh.stream.resume(), 'end');
+});
+
+for (const reply of [
+  { ...destroyed, used_pages_after: 1 },
+  { ...destroyed, confirmed: false, domain_destroyed: false, error: 'discard_failed' },
+]) {
+  test('unconfirmed cleanup halts queue admission: ' + JSON.stringify(reply), { timeout: 8000 }, async t => {
+    const { config, executor, out, connect } = await setup(t);
+    const plan = await makePlan({ schema_version: 2, execution: config,
+      cells: [{ agent: 'agent.json', contest: 'contest.json', repeats: 2 }] }, 'examples/demo');
+    const batch = await enqueue(out, plan);
+    const cleanup = t.mock.method(executor, 'destroy');
+    const peer = connect();
+    const admission = assert.rejects(dispatch(out, batch.id, t.signal, {
+      executor, preflight: async () => {},
+      execute: async (plan, job, opts) => runBench(await verifyJob(plan, job), {
+        ...opts, execution: job.execution, image, brokerInfer: async () => assert.fail(),
+      }),
+    }), /confirm cleanup/);
+    const guest = await peer;
+    await prepare(guest);
+    await start(guest);
+    guest.receipt(1n);
+    await guest.read(M.SESSION_DESTROY, 1n);
+    guest.send(M.DESTROY_CONFIRMED, 1n, json(reply));
+    await admission;
+    assert.equal(cleanup.mock.callCount(), 1);
+    await assert.rejects(cleanup.mock.calls[0].result, SandboxCleanupError);
+    const [first, next] = (await getBatch(out, batch.id)).jobs;
+    assert.equal(first.status, 'running');
+    assert.equal(first.reason, 'sandbox_cleanup_failed');
+    assert.equal(next.status, 'queued');
+    assert.equal(next.run_id, undefined);
+    const lease = JSON.parse(await readFile(join(out, first.run_id, 'execution-lease.json')));
+    assert.equal(lease.state, 'cleanup_pending');
+    assert.equal(lease.handle.session_domain_id, '1');
+  });
+}
+
+async function supervised(t, overrides = {}) {
+  const { config, out, connect, executor } = await setup(t, overrides);
+  const { inputs, execution } = await planned(config);
+  inputs.contest.rules.max_submissions = 1;
+  const controller = new AbortController();
+  let calls = 0;
+  const peer = connect();
+  const running = runBench(inputs, {
+    out, image, executor, execution, signal: controller.signal, brokerInfer: async () => {
+      calls++;
+      return { model: inputs.profile.model, text: '3', finish_reason: 'stop' };
+    },
+  });
+  const guest = await peer;
+  await prepare(guest);
+  await start(guest);
+  let seq = 0;
+  async function request(op, params) {
+    seq++;
+    await guest.ipc(1n, { v: 1, kind: 'req', req_id: String(seq), seq, op, params });
+    return guest.response(1n);
+  }
+  const init = await request('session.init', { agent_name: 'test', agent_version: '1' });
+  assert.equal(init.ok, true);
+  return { rules: init.result.rules, request, guest, running, controller, executor, calls: () => calls, out, runId: init.result.run_id };
+}
+
+test('host enforces max_submissions and max_turns over FD 3', { timeout: 10000 }, async t => {
+  const { rules, request, guest, running, calls } = await supervised(t);
+  assert.equal(rules.max_submissions, 1);
+  const submit = answer => request('judge.submit', { problem_id: '1', answer, idempotency_key: answer });
+  assert.equal((await submit('2')).result.verdict, 'wrong_answer');
+  assert.equal((await submit('3')).result.verdict, 'submission_limit');
+  const infer = () => request('model.infer', { messages: [{ role: 'user', content: 'solve' }] });
+  for (let i = 1; i <= rules.max_turns; i++) assert.equal((await infer()).result.turn, i);
+  assert.equal((await infer()).error.code, 'turn_limit');
+  assert.equal(calls(), rules.max_turns);
+  guest.receipt(1n);
+  await destroy(guest);
+  const result = await running;
+  assert.equal(result.status, 'completed');
+  assert.equal(result.reason, 'turn_limit');
+  const log = (await readFile(join(result.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(log.filter(e => e.type === 'submission_received').length, 1);
+  assert.equal(log.at(-1).score, 0);
+});
+
+test('autonomous abort after contest.finish voids the run even with exit code zero', async t => {
+  const { request, guest, running } = await supervised(t);
+  await request('contest.finish', {});
+  guest.snapshot(1n, true, 0, 0n);
+  await destroy(guest);
+  const result = await running;
+  assert.equal(result.status, 'void');
+  assert.equal(result.reason, 'sandbox_exited');
+});
+
+test('interrupted run with a stalled cancel cannot block on the default 60s RPC timeout', { timeout: 6000 }, async t => {
+  const { controller, guest, running } = await supervised(t, { rpc_timeout_ms: 60000 });
+  controller.abort();
+  await guest.read(M.SESSION_CANCEL, 1n);
+  const result = await running;
+  assert.equal(result.reason, 'sandbox_cleanup_failed');
+  const terminal = JSON.parse((await readFile(join(result.directory, 'events.jsonl'), 'utf8')).trim().split('\n').at(-1));
+  assert.equal(terminal.backend_fault_reason, 'sandbox_timeout');
+});
+
+test('failed cleanup lease rename still flushes run_ended and removes temporary leases', async t => {
+  const { guest, running, out, runId, request } = await supervised(t);
+  await request('contest.finish', {});
+  guest.send(M.STDERR_CHUNK, 1n, Buffer.from('last diagnostic'));
+  guest.receipt(1n);
+  await guest.read(M.SESSION_DESTROY, 1n);
+  const path = join(out, runId, 'execution-lease.json');
+  await rm(path);
+  await mkdir(path);
+  guest.send(M.DESTROY_CONFIRMED, 1n, json({ ...destroyed, used_pages_after: 1 }));
+  const result = await running;
+  assert.equal(result.status, 'void');
+  assert.equal(await readFile(join(result.directory, 'agent.stderr.log'), 'utf8'), 'last diagnostic');
+  assert.equal(result.reason, 'sandbox_cleanup_failed');
+  const log = (await readFile(join(result.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(log.at(-2).type, 'cleanup_lease_write_failed');
+  assert.equal(log.at(-1).type, 'run_ended');
+  assert.equal(log.at(-1).reason, result.reason);
+  assert.deepEqual((await readdir(result.directory)).filter(name => name.endsWith('.tmp')), []);
+});
