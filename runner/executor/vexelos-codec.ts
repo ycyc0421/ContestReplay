@@ -379,6 +379,50 @@ function isDataPlaneMsgType(msgType: number): boolean {
   return (msgType & 0xff00) === 0x0200;
 }
 
+const FRAME_ACK_BYTES = 8;
+
+function assertPositiveU64(value: bigint, field: string): void {
+  if (typeof value !== 'bigint' || value < 1n || value > 0xffff_ffff_ffff_ffffn) {
+    throw new VxCrProtocolError(`FRAME_ACK ${field} must be a positive u64`);
+  }
+}
+
+export function encodeVxCrFrameAckPayload(ackSeq: bigint): Buffer {
+  assertPositiveU64(ackSeq, 'ack_seq');
+  const payload = Buffer.alloc(FRAME_ACK_BYTES);
+  payload.writeBigUInt64LE(ackSeq);
+  return payload;
+}
+
+export function decodeVxCrFrameAckPayload(payload: Uint8Array): bigint {
+  if (payload.byteLength !== FRAME_ACK_BYTES) {
+    throw new VxCrProtocolError('FRAME_ACK payload_len must be 8');
+  }
+  const ackSeq = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).readBigUInt64LE();
+  assertPositiveU64(ackSeq, 'ack_seq');
+  return ackSeq;
+}
+
+export function encodeVxCrFrameAckFrame(input: { boot_id: bigint; seq: bigint; ack_seq: bigint }): Buffer {
+  return encodeVxCrFrame({
+    msg_type: VXCR_MSG_TYPE.FRAME_ACK,
+    flags: 0,
+    boot_id: input.boot_id,
+    session_domain_id: 0n,
+    seq: input.seq,
+  }, encodeVxCrFrameAckPayload(input.ack_seq));
+}
+
+function validateFrameAck(
+  header: Pick<VxCrFrameHeader, 'session_domain_id' | 'flags' | 'seq'>,
+  payload: Uint8Array,
+): void {
+  if (header.session_domain_id !== 0n) throw new VxCrProtocolError('FRAME_ACK requires session_domain_id=0');
+  if (header.flags !== 0) throw new VxCrProtocolError('FRAME_ACK requires flags=0');
+  assertPositiveU64(header.seq, 'seq');
+  decodeVxCrFrameAckPayload(payload);
+}
+
 export function encodeVxCrFrame(
   input: Omit<VxCrFrameHeader, 'magic' | 'version' | 'payload_len'> & { magic?: number; version?: number },
   payload: Uint8Array = Buffer.alloc(0),
@@ -390,6 +434,7 @@ export function encodeVxCrFrame(
   if (!VALID_MSG_TYPES.has(input.msg_type)) {
     throw new VxCrProtocolError(`Unknown VXCR msg_type: 0x${input.msg_type.toString(16)}`);
   }
+  if (input.msg_type === VXCR_MSG_TYPE.FRAME_ACK) validateFrameAck(input, payload);
   if (isDataPlaneMsgType(input.msg_type) && input.session_domain_id === 0n) {
     throw new VxCrProtocolError(`Data-plane msg_type 0x${input.msg_type.toString(16)} requires non-zero session_domain_id`);
   }
@@ -458,6 +503,9 @@ export function decodeVxCrFrame(buf: Uint8Array): VxCrFrame & { frameLength: num
     throw new VxCrProtocolError(`Data-plane msg_type 0x${msgType.toString(16)} requires non-zero session_domain_id`);
   }
   const payload = Buffer.from(view.subarray(VXCR_HEADER_BYTES, VXCR_HEADER_BYTES + payloadLen));
+  if (msgType === VXCR_MSG_TYPE.FRAME_ACK) {
+    validateFrameAck({ session_domain_id: sessionDomainId, flags, seq }, payload);
+  }
   return {
     header: {
       magic,
@@ -604,6 +652,9 @@ export class VxCrChunkReassembler {
         this.fail(`Unsupported VXCR version: ${version}`);
       }
       const payloadLen = this.pending.readUInt32LE(12);
+      if (this.pending.readUInt16LE(6) === VXCR_MSG_TYPE.FRAME_ACK && payloadLen !== FRAME_ACK_BYTES) {
+        this.fail('FRAME_ACK payload_len must be 8');
+      }
       if (payloadLen > VXCR_MAX_FRAME_PAYLOAD_BYTES) {
         this.fail(`VXCR payload_len ${payloadLen} exceeds max ${VXCR_MAX_FRAME_PAYLOAD_BYTES}`);
       }
@@ -621,7 +672,7 @@ export class VxCrChunkReassembler {
         throw err;
       }
 
-      const msg = this.ingestFrame(decoded);
+      const msg = this.ingestValidatedFrame(decoded);
       if (msg) messages.push(msg);
     }
 
@@ -632,6 +683,19 @@ export class VxCrChunkReassembler {
     if (this.poisoned) {
       throw new VxCrProtocolError('VxCrChunkReassembler is in fail-closed error state');
     }
+    if (frame.header.msg_type === VXCR_MSG_TYPE.FRAME_ACK) {
+      if (frame.header.payload_len !== frame.payload.byteLength) this.fail('FRAME_ACK payload_len mismatch');
+      try {
+        validateFrameAck(frame.header, frame.payload);
+      } catch (err) {
+        this.poisoned = true;
+        throw err;
+      }
+    }
+    return this.ingestValidatedFrame(frame);
+  }
+
+  private ingestValidatedFrame(frame: VxCrFrame): ReassembledVxCrMessage | null {
     const { header, payload } = frame;
 
     if (header.seq !== this.expectedSeq) {
@@ -655,9 +719,8 @@ export class VxCrChunkReassembler {
     const active = this.activeBySession.get(header.session_domain_id);
 
     if (!isChunk) {
-      // Allow control-plane ACK/QUERY frames while a chunked stream is active only if VM-level (domain 0)
-      // or reject interleaving on the same session_domain_id.
-      if (active) {
+      // A connection-level ACK can interrupt even a domain-zero stream.
+      if (active && header.msg_type !== VXCR_MSG_TYPE.FRAME_ACK) {
         this.fail(
           `VXCR stream interleaving forbidden on session_domain_id=${header.session_domain_id} (active msg_type=0x${active.msg_type.toString(16)}, incoming=0x${header.msg_type.toString(16)})`,
         );
@@ -736,3 +799,5 @@ export class VxCrChunkReassembler {
     return null;
   }
 }
+
+export { VxCrChunkReassembler as VxCrFrameDecoder };

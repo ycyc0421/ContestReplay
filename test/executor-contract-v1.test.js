@@ -38,6 +38,7 @@ import {
   VXCR_MAX_REASSEMBLED_BYTES,
   VXCR_MSG_TYPE,
   VxCrChunkReassembler,
+  VxCrFrameDecoder,
   VxCrProtocolError,
   buildCrashTelemetryProjection,
   buildDockerTelemetryProjection,
@@ -46,9 +47,12 @@ import {
   decodeDomainCpuStats,
   decodeExecutionReceipt,
   decodeVxCrFrame,
+  decodeVxCrFrameAckPayload,
   encodeDomainCpuStats,
   encodeExecutionReceipt,
   encodeVxCrFrame,
+  encodeVxCrFrameAckFrame,
+  encodeVxCrFrameAckPayload,
   encodeVxCrLogicalMessage,
   metricAbsent,
   metricOk,
@@ -269,6 +273,86 @@ test('locked binary codecs: 72B ExecutionReceipt, 56B DomainCpuStats, and VexelO
   assert.equal(crashProj.resources.exit_code.status, 'unavailable_crash');
   assert.equal(crashProj.resources.exit_code.value, null);
   assert.equal(crashProj.cpu.domain_blocked_ns.status, 'absent');
+});
+
+test('FRAME_ACK carries an independent positive little-endian u64 ack_seq', () => {
+  const ack_seq = 0xfedc_ba98_7654_3210n;
+  const payload = Buffer.from('1032547698badcfe', 'hex');
+  assert.deepEqual(encodeVxCrFrameAckPayload(ack_seq), payload);
+  const raw = encodeVxCrFrameAckFrame({ boot_id: 42n, seq: 1n, ack_seq });
+  const { header, frameLength } = decodeVxCrFrame(raw);
+  assert.equal(frameLength, VXCR_HEADER_BYTES + 8 + VXCR_CRC_BYTES);
+  assert.equal(header.msg_type, 0x010f);
+  assert.equal(header.boot_id, 42n);
+  assert.equal(header.seq, 1n);
+  assert.equal(header.session_domain_id, 0n);
+  assert.equal(header.flags, 0);
+  assert.equal(header.payload_len, 8);
+  assert.equal(decodeVxCrFrameAckPayload(raw.subarray(VXCR_HEADER_BYTES, -VXCR_CRC_BYTES)), ack_seq);
+  for (const value of [1n, (1n << 64n) - 1n]) {
+    assert.equal(decodeVxCrFrameAckPayload(encodeVxCrFrameAckPayload(value)), value);
+  }
+  for (const value of [0n, -1n, 1n << 64n, 1]) {
+    assert.throws(() => encodeVxCrFrameAckPayload(value), VxCrProtocolError);
+  }
+});
+
+test('FRAME_ACK rejects malformed frames with valid CRC and poisons both decoder entry points', () => {
+  const valid = encodeVxCrFrameAckFrame({ boot_id: 1n, seq: 1n, ack_seq: 1n });
+  const { header, payload } = decodeVxCrFrame(valid);
+  for (const [changes, body, error] of [
+    [{ session_domain_id: 1n }, payload, /session_domain_id/],
+    [{ seq: 0n }, payload, /FRAME_ACK seq/],
+    [{}, Buffer.alloc(7), /payload_len/],
+    [{}, Buffer.alloc(9), /payload_len/],
+    [{}, Buffer.alloc(8), /ack_seq/],
+    ...[VXCR_FLAG_ACK_REQ, VXCR_FLAG_STREAM_CHUNK, VXCR_FLAG_STREAM_EOF, 0x80000000]
+      .map(flags => [{ flags }, payload, /flags/]),
+  ]) {
+    const invalid = { ...header, ...changes, payload_len: body.length };
+    assert.throws(() => encodeVxCrFrame(invalid, body), error);
+    // Construct invalid wire input independently of the ACK encoder's checks.
+    const raw = encodeVxCrFrame({ ...invalid, msg_type: VXCR_MSG_TYPE.HELLO_REQ }, body);
+    raw.writeUInt16LE(0x010f, 6);
+    raw.writeUInt32LE(crc32Ieee(raw.subarray(0, -VXCR_CRC_BYTES)), raw.length - VXCR_CRC_BYTES);
+    assert.throws(() => decodeVxCrFrame(raw), error);
+    const decoder = new VxCrFrameDecoder();
+    assert.throws(() => decoder.pushBytes(raw), error);
+    assert.throws(() => decoder.pushBytes(valid), /fail-closed/);
+    const direct = new VxCrFrameDecoder();
+    assert.throws(() => direct.ingestFrame({ header: invalid, payload: body }), error);
+    assert.throws(() => direct.pushBytes(valid), /fail-closed/);
+  }
+});
+
+test('FRAME_ACK consumes exactly one connection seq while preserving active streams', () => {
+  const ack = seq => encodeVxCrFrameAckFrame({ boot_id: 7n, seq, ack_seq: 99n });
+  for (const session_domain_id of [0n, 42n]) {
+    const msg_type = session_domain_id === 0n ? VXCR_MSG_TYPE.INPUT_FILE_PUT : VXCR_MSG_TYPE.BROKER_IPC_MSG;
+    const stream = { boot_id: 7n, session_domain_id, msg_type };
+    const first = encodeVxCrFrame({ ...stream, flags: VXCR_FLAG_STREAM_CHUNK, seq: 1n }, Buffer.from('a'));
+    const last = encodeVxCrFrame({
+      ...stream, flags: VXCR_FLAG_STREAM_CHUNK | VXCR_FLAG_STREAM_EOF, seq: 3n,
+    }, Buffer.from('b'));
+    const decoder = new VxCrFrameDecoder();
+    assert.deepEqual(decoder.pushBytes(first), []);
+    const raw = ack(2n);
+    assert.deepEqual(decoder.pushBytes(raw.subarray(0, 41)), []);
+    assert.deepEqual(decoder.pushBytes(raw.subarray(41)), [{
+      msg_type: 0x010f, boot_id: 7n, session_domain_id: 0n, first_seq: 2n, last_seq: 2n,
+      payload: encodeVxCrFrameAckPayload(99n),
+    }]);
+    assert.equal(decoder.hasIncompleteStreams(), true);
+    assert.deepEqual(decoder.pushBytes(last), [{
+      ...stream, first_seq: 1n, last_seq: 3n, payload: Buffer.from('ab'),
+    }]);
+    assert.equal(decoder.hasIncompleteStreams(), false);
+    for (const seq of [1n, 3n]) {
+      const bad = new VxCrFrameDecoder();
+      assert.throws(() => bad.pushBytes(Buffer.concat([first, ack(seq)])), /seq mismatch/);
+      assert.throws(() => bad.pushBytes(ack(2n)), /fail-closed/);
+    }
+  }
 });
 
 test('locked 40B VxCrFrameHeader, crc32_ieee, and 64 KiB chunk reassembler (524,292 B hard cap, fail-closed)', () => {
