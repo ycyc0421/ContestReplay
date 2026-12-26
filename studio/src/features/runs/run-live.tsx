@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { cn, formatDuration, formatNumber } from '@/lib/utils';
 import type { ProgressConnection } from './use-run-progress';
+import { RunTelemetryPanel } from './run-telemetry-panel';
 
 type ProblemStatus = RunProgressContract['problems'][number]['status'];
 const problemLabels: Record<ProblemStatus, string> = {
@@ -29,6 +30,7 @@ export function RunLive({ progress, connection }: { progress: RunProgressContrac
     { label: '模型轮次', value: String(progress.model_turns), icon: Cpu },
   ];
   return <div className="space-y-5">
+    <RunTelemetryPanel telemetry={progress.execution_telemetry} />
     <Card className="overflow-hidden">
       <div className="flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2 text-xs"><span className={cn('size-1.5 bg-primary', connection === 'live' && 'animate-pulse-soft')} />

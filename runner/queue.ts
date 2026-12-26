@@ -225,6 +225,7 @@ export function summarize(batch: Batch) {
       ...(input.speed_tier ? { speed_tier: input.speed_tier } : {}),
       ...(input.repeat_index !== undefined ? { repeat_index: input.repeat_index } : {}),
       ...(input.repeat_total !== undefined ? { repeat_total: input.repeat_total } : {}),
+      ...(input.execution ? { execution: input.execution } : {}),
     };
   });
   return {
@@ -234,6 +235,7 @@ export function summarize(batch: Batch) {
     ...(batch.chunk_group_id !== undefined ? { chunk_group_id: batch.chunk_group_id } : {}),
     ...(batch.chunk_index !== undefined ? { chunk_index: batch.chunk_index } : {}),
     ...(batch.chunk_total !== undefined ? { chunk_total: batch.chunk_total } : {}),
+    ...(batch.plan.jobs[0]?.execution ? { execution: batch.plan.jobs[0].execution } : {}),
     jobs,
   };
 }

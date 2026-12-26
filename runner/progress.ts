@@ -3,6 +3,8 @@ import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { resolveContest, sha256 } from './config.js';
+import { environmentFingerprintV1Schema } from './executor/types.js';
+import { telemetryProjectionV1Schema } from './executor/telemetry.js';
 
 export const scoringModeSchema = z.enum(['icpc', 'cf', 'ioi', 'last_ac']);
 export type ScoringMode = z.infer<typeof scoringModeSchema>;
@@ -348,6 +350,8 @@ const runMetaSchema = z.object({
     contest: z.string().optional(),
     judge: z.string().optional(),
   }).optional(),
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
 });
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
@@ -1804,6 +1808,8 @@ export async function readRunProgress(
     problems,
     recent_activity: state.recentActivities,
     telemetry: state.telemetry,
+    ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
+    ...(state.meta.execution_telemetry ? { execution_telemetry: state.meta.execution_telemetry } : {}),
   });
 }
 

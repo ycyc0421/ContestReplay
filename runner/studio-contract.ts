@@ -1,4 +1,17 @@
 import { z } from 'zod';
+const environmentFingerprintV1Schema = z.record(z.string(), z.unknown());
+const telemetryProjectionV1Schema = z.record(z.string(), z.unknown());
+const executionConfigSchema = z.union([
+  z.strictObject({ backend: z.literal('docker') }),
+  z.strictObject({
+    backend: z.literal('vexelos-vm'), workspace_exec: z.boolean().optional(), socket_path: z.string().optional(),
+    kernel_sha: z.string().optional(), rootfs_sha: z.string().optional(), backend_version: z.string().optional(),
+    harness_version: z.string().optional(), toolchain_version: z.string().optional(),
+    topology: z.enum(['vm_1to1', 'shared_vm_multi_domain']).default('vm_1to1'), bin_path: z.string().optional(),
+    session_memory: z.string().optional(), managed: z.record(z.string(), z.unknown()).optional(),
+  }),
+]);
+export { executionConfigSchema };
 
 const nonNegInt = z.number().int().nonnegative();
 const nonNegNum = z.number().nonnegative();
@@ -63,6 +76,13 @@ export const capabilitiesSchema = z.strictObject({
     language_presets: z.array(languagePresetSchema).optional(),
   })).min(1),
   protocol_presets: z.array(protocolPresetInfoSchema).optional(),
+  execution: z.strictObject({
+    backends: z.array(z.enum(['docker', 'vexelos-vm'])),
+    topologies: z.array(z.enum(['container_1to1', 'vm_1to1', 'shared_vm_multi_domain'])),
+    environment_fingerprint_schema: z.record(z.string(), z.unknown()).optional(),
+    telemetry_projection_schema: z.record(z.string(), z.unknown()).optional(),
+    results_schema_version: z.literal(4).optional(),
+  }).optional(),
 });
 export const connectionProtocolSchema = z.enum(['passthrough', 'responses', 'chat-completions', 'anthropic-messages']);
 export type ConnectionProtocolContract = z.infer<typeof connectionProtocolSchema>;
@@ -196,6 +216,7 @@ export const batchSummarySchema = z.strictObject({
   chunk_group_id: chunkGroupIdContractSchema.optional(),
   chunk_index: z.number().int().min(1).max(1000).optional(),
   chunk_total: z.number().int().min(1).max(1000).optional(),
+  execution: executionConfigSchema.optional(),
   jobs: z.array(studioJobSchema),
 });
 export const batchesResponseSchema = z.strictObject({
@@ -216,6 +237,7 @@ export const planJobSummarySchema = z.strictObject({
   speed_tier: speedTierResponseSchema.optional(),
   repeat_index: z.number().int().min(1).max(20).optional(),
   repeat_total: z.number().int().min(1).max(20).optional(),
+  execution: executionConfigSchema.optional(),
 });
 export const planChunkSummarySchema = z.strictObject({
   chunk_index: z.number().int().min(1).max(1000),
@@ -556,6 +578,8 @@ export const runProgressSchema = z.strictObject({
   problems: z.array(runProgressProblemSchema),
   recent_activity: z.array(runProgressActivitySchema),
   telemetry: runProgressTelemetrySchema,
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
 });
 export const runStatusEventSchema = z.strictObject({
   run_id: z.uuid(),
@@ -815,6 +839,8 @@ export const rankedResultSchema = z.strictObject({
   max_score: nonNegInt,
   total_problems: nonNegInt.optional(),
   telemetry: rankedResultTelemetrySchema.optional(),
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
   submissions: z.array(rankedResultSubmissionSchema),
 });
 export const rankedEntrySchema = z.strictObject({

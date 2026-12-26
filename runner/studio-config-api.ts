@@ -192,6 +192,11 @@ const capabilities = capabilitiesSchema.parse({
       language_presets: languagePresetsFor(backend.kind),
     })),
   ],
+  execution: {
+    backends: ['docker', 'vexelos-vm'],
+    topologies: ['container_1to1', 'vm_1to1', 'shared_vm_multi_domain'],
+    results_schema_version: 4,
+  },
   protocol_presets: protocolPresetNames.map(id => {
     const preset = protocolPresets[id];
     return {

@@ -23,7 +23,18 @@ type Result = RankedRow['result'];
 type RaceEntry = { result: Result };
 
 const compatibilityKey = (result: Result) =>
-  JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256]);
+  JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256,
+    result.environment_fingerprint?.backend ?? 'docker',
+    result.environment_fingerprint?.abi_profile ?? 'linux-x86_64-oci-legacy',
+    result.environment_fingerprint?.topology ?? 'container_1to1',
+    result.environment_fingerprint?.kernel_sha ?? null,
+    result.environment_fingerprint?.workspace_exec === true]);
+
+function environmentLabel(result: Result): string {
+  const env = result.environment_fingerprint;
+  if (!env || env.backend === 'docker') return 'Docker';
+  return `VexelOS · ${env.topology}${env.workspace_exec === true ? ' · workspace_exec' : ''}`;
+}
 
 export function secondaryHeaderFor(mode: string): string {
   switch (mode) {
@@ -185,6 +196,7 @@ export function ResultsPage() {
                         <p className="mt-1 font-mono text-[10px] text-muted-foreground">
                           {first.contest_id} · 数据 v{first.data_version} · {first.protocol_preset ?? first.protocol_id} ({shortId(first.protocol_sha256)})
                         </p>
+                        <div className="mt-2"><Badge>{environmentLabel(first)}</Badge></div>
                       </div>
                       <Badge>{mode.toUpperCase()}</Badge>
                     </div>

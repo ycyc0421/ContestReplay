@@ -30,9 +30,10 @@ import { PushDispatcher, PushTargetError, PushTargets, pushAuthModeSchema } from
 import { toBatchSpec, toChunkedBatchSpecs, WorkspaceIndex } from './sqlite-index.js';
 import { serveWorkbenchMcp } from './mcp-server.js';
 import { DoctorPathError, redact, vexelDoctor } from './vexel-doctor.js';
+import { executionSpecSchema } from './executor/supervisor.js';
 
 const usage = `Usage:
-  cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--out <dir>] [--json]
+  cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--out <dir>] [--json]
   cr contest init <contest.json> --pdf <relative-path> --answers <relative-path> [--id <id>] [--title <title>]
   cr contest import-codeforces <contest.json> --contest <number> --pdf <path> --handle <handle> --languages <json>
   cr contest validate <contest.json>
@@ -47,7 +48,7 @@ const usage = `Usage:
   cr schema export [--target all|agent|contest|batch|results|automation] [--out <file>] [--json]
   cr coverage [--workspace <dir>] [--base <dir>] [--agent <id>] [--contest <id>] [--missing-only] [--min-repeats <n>] [--emit-spec] [--chunk-size <n>] [--out <dir-or-file>] [--json]
   cr batch plan <batch.json> [--out <plan.json>]
-  cr batch run <plan.json> [--workspace <dir>] [--json]
+  cr batch run <plan.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--workspace <dir>] [--json]
   cr batch resume <batch-id> [--workspace <dir>] [--json]
   cr batch status [batch-id] [--workspace <dir>] [--json]
   cr batch stop <batch-id> [--workspace <dir>]
@@ -188,6 +189,15 @@ async function readAutomationJson(filePath: string): Promise<unknown> {
     throw error;
   }
 }
+async function parseExecutionOption(raw: string | undefined, executor: string | undefined): Promise<unknown> {
+  if (!raw && !executor) return undefined;
+  if (raw) {
+    const value = raw.trim().startsWith('{') ? JSON.parse(raw) : await readJson(resolve(raw));
+    return executionSpecSchema.parse(value);
+  }
+  if (executor === 'docker') return executionSpecSchema.parse({ backend: 'docker' });
+  throw new CliError('--executor vexelos requires --execution with a validated VexelOS configuration', 3, 'validation_error');
+}
 function position(list: string[], optional = false) {
   if (list.length > 1 || (!optional && list.length !== 1)) throw new CliError(usage, 3, 'validation_error');
   return list[0];
@@ -222,12 +232,13 @@ async function main(args: string[]) {
     }
     if (group === 'bench' && command === 'run') {
       if (!rest.length) throw new CliError(usage, 3, 'validation_error');
-      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { agent: str, out: str, json: bool } });
+      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { agent: str, out: str, json: bool, execution: str, executor: str } });
       const file = position(positionals)!;
       if (!values.agent || values.out === '') throw new CliError(usage, 3, 'validation_error');
       const root = workdir(values.out);
       await modelKey(await loadAgent(values.agent));
-      const plan = await makePlan({ schema_version: 1, agents: [values.agent], contests: [file] }, process.cwd());
+      const execution = await parseExecutionOption(values.execution, values.executor);
+      const plan = await makePlan({ schema_version: 1, agents: [values.agent], contests: [file], ...(execution ? { execution } : {}) }, process.cwd());
       const { id: batchId } = await enqueue(root, plan);
       const pushDispatcher = new PushDispatcher(new PushTargets());
       const batch = await abortable(signal => dispatch(root, batchId, signal, { pushDispatcher, onJobStart: (id, directory) => {
@@ -373,10 +384,16 @@ async function main(args: string[]) {
       return 0;
     }
     if (group === 'batch' && (command === 'run' || command === 'resume')) {
-      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { workspace: str, json: bool } });
+      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { workspace: str, json: bool, execution: str, executor: str } });
       const ref = position(positionals)!;
       const root = workdir(values.workspace);
-      const batchId = command === 'run' ? (await enqueue(root, planSchema.parse(await readJson(ref)))).id : ref;
+      let batchId: string;
+      if (command === 'run') {
+        const rawPlan = planSchema.parse(await readJson(ref));
+        const execution = await parseExecutionOption(values.execution, values.executor);
+        const plan = execution ? planSchema.parse({ ...rawPlan, jobs: rawPlan.jobs.map(job => ({ ...job, execution })) }) : rawPlan;
+        batchId = (await enqueue(root, plan)).id;
+      } else batchId = ref;
       console.error(`batch_id=${batchId}`);
       const pushDispatcher = new PushDispatcher(new PushTargets());
       return await abortable(async signal => {
