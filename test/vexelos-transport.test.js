@@ -68,6 +68,14 @@ async function start(host, guest, id) {
   assert.equal((await starting).pid, 42);
 }
 
+test('SESSION_PREPARE validates an echoed workspace_exec policy', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const preparing = host.prepareSession({});
+  assert.deepEqual(JSON.parse(await guest.read(M.SESSION_PREPARE, 0n)), {});
+  guest.send(M.SESSION_PREPARE, 7n, json({ ok: true, session_domain_id: 7, wt_id: 1, workspace_exec: true }));
+  await assert.rejects(preparing, err => err instanceof VxCrProtocolError && /workspace_exec mismatch/.test(err.message));
+});
+
 async function broker(t, bridge, id) {
   const inputs = await loadInputs('examples/demo/contest.json', 'examples/demo/agent.json');
   const sources = [];
