@@ -1,5 +1,5 @@
 import { EventEmitter, once } from 'node:events';
-import { createConnection } from 'node:net';
+import { createConnection, Socket } from 'node:net';
 import { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -278,6 +278,12 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   get faulted() { return !!this.failure && !this.closed; }
   get usable() { return this.ready && !this.failure && !this.stream.destroyed; }
   get bootId() { return this.decoder.getLockedBootId(); }
+
+  setReferenced(active: boolean) {
+    if (!(this.stream instanceof Socket)) return;
+    if (active) this.stream.ref();
+    else this.stream.unref();
+  }
 
   close() {
     if (this.failure) return;

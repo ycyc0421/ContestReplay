@@ -35,7 +35,7 @@ export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): Exe
     throw new Error(spec.backend === 'docker' ? 'Executor backend mismatch' :
       'Executor does not match locked VexelOS configuration');
   }
-  return injected ?? (spec?.backend === 'vexelos-vm' ? new VexelOsExecutor(spec) : new DockerExecutor());
+  return injected ?? (spec?.backend === 'vexelos-vm' ? VexelOsExecutor.forConfig(spec) : new DockerExecutor());
 }
 
 const leaseSchema = z.strictObject({

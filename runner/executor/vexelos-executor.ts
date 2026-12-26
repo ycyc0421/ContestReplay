@@ -67,11 +67,26 @@ interface Session {
 }
 
 export class VexelOsExecutor implements ExecutorV1 {
+  // COM2 sequence numbers belong to the broker, even across UDS clients.
+  private static readonly owners = new Map<string, VexelOsExecutor>();
+
+  static forConfig(config: VexelConfig) {
+    const owner = this.owners.get(config.socket_path);
+    if (!owner) return new VexelOsExecutor(config);
+    if (canonical(owner.config) !== canonical(config)) {
+      throw new Error('Active VexelOS connection does not match locked configuration');
+    }
+    return owner;
+  }
+
   readonly config: VexelConfig;
   private readonly sessions = new Map<string, Session>();
   private readonly destroyed = new Map<string, string>();
   private readonly coordinator: SharedVmBlastRadiusCoordinator;
+  private readonly shutdown = new AbortController();
+  private connection?: Connection;
   private connecting?: Promise<Connection>;
+  private probes = 0;
   private readonly preparing = new Set<string>();
 
   constructor(config: z.input<typeof vexelConfigSchema>, private readonly options: VexelOsExecutorOptions = {}) {
@@ -79,15 +94,15 @@ export class VexelOsExecutor implements ExecutorV1 {
     this.config = vexelConfigSchema.parse(config);
   }
 
-  private async connect(signal?: AbortSignal): Promise<Connection> {
+  private async connect(): Promise<Connection> {
     const timeout = AbortSignal.timeout(this.config.connect_timeout_ms ?? 15_000);
-    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const signal = AbortSignal.any([this.shutdown.signal, timeout]);
     const transport = await connectVxCrUnixSocket(this.config.socket_path, {
       connectTimeoutMs: this.config.connect_timeout_ms, rpcTimeoutMs: this.config.rpc_timeout_ms,
       ackTimeoutMs: this.config.ack_timeout_ms, signal,
     });
     const abort = () => transport.close();
-    signal?.addEventListener('abort', abort, { once: true });
+    signal.addEventListener('abort', abort, { once: true });
     try {
       signal.throwIfAborted();
       const hello = await transport.hello('contestreplay');
@@ -95,19 +110,41 @@ export class VexelOsExecutor implements ExecutorV1 {
           (this.config.topology === 'shared_vm_multi_domain' && !hello.capabilities.includes('multi_session_shared_host'))) {
         throw new VxCrProtocolError('Missing VexelOS capability');
       }
+      signal.throwIfAborted();
       const connection: Connection = { transport, hello };
+      transport.once('fault', error => this.fatal(connection, error));
+      this.connection = connection;
+      // All waiters may have cancelled while the shared HELLO was outstanding.
+      this.releaseIdle();
       return connection;
     } catch (error) {
       transport.close();
       throw error;
     } finally {
-      signal?.removeEventListener('abort', abort);
+      signal.removeEventListener('abort', abort);
     }
   }
 
+  private forgetConnection(connection = this.connection) {
+    if (this.connection !== connection) return;
+    this.connection = undefined;
+    if (VexelOsExecutor.owners.get(this.config.socket_path) === this) {
+      VexelOsExecutor.owners.delete(this.config.socket_path);
+    }
+  }
+
+  close() {
+    this.shutdown.abort(new Error('VexelOS executor closed'));
+    const connection = this.connection;
+    this.forgetConnection(connection);
+    connection?.transport.close();
+  }
+
   private fatal(connection: Connection, error: Error) {
+    this.forgetConnection(connection);
     if (connection.teardown) return;
-    if (this.config.topology === 'shared_vm_multi_domain') {
+    if (this.config.topology === 'shared_vm_multi_domain' &&
+        [...this.sessions.values()].some(session => session.connection === connection)) {
       const propagation = this.coordinator.propagateFatalBackendFault(
         connection.hello.boot_id, vexelFailureReason(error), this.options.teardownVm ?? (async () => false),
       );
@@ -136,10 +173,22 @@ export class VexelOsExecutor implements ExecutorV1 {
     }
   }
 
-  private async probe(signal?: AbortSignal) {
-    const active = this.connecting && await this.waitForConnection(this.connecting, signal);
-    if (active && active.transport.usable && !active.teardown) return { connection: active, owned: false };
-    return { connection: await this.connect(signal), owned: true };
+  private async acquire(signal?: AbortSignal) {
+    this.shutdown.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    if (!this.connection && !this.connecting) {
+      const owner = VexelOsExecutor.owners.get(this.config.socket_path);
+      if (owner && owner !== this) throw new Error('VexelOS socket already in use');
+      VexelOsExecutor.owners.set(this.config.socket_path, this);
+      this.connecting = this.connect().finally(() => {
+        this.connecting = undefined;
+        if (!this.connection) this.forgetConnection();
+      });
+    }
+    const connection = this.connection ?? await this.waitForConnection(this.connecting!, signal);
+    if (!connection.transport.usable || connection.teardown) throw new Error('VexelOS unavailable');
+    connection.transport.setReferenced(true);
+    return connection;
   }
 
   private fail(session: Session, error: Error, reason = vexelFailureReason(error)) {
@@ -151,8 +200,9 @@ export class VexelOsExecutor implements ExecutorV1 {
 
   async describe(signal?: AbortSignal): Promise<ExecutorDescription> {
     signal?.throwIfAborted();
-    const { connection: { hello, transport }, owned } = await this.probe(signal);
+    this.probes++;
     try {
+      const { hello } = await this.acquire(signal);
       const shared = this.config.topology === 'shared_vm_multi_domain';
       return {
         backend: 'vexelos-vm', backend_version: this.config.backend_version, platform: 'vexelos/x86_64',
@@ -165,14 +215,17 @@ export class VexelOsExecutor implements ExecutorV1 {
         },
       };
     } finally {
-      if (owned) transport.close();
+      this.probes--;
+      this.releaseIdle();
     }
   }
 
   private releaseIdle() {
-    if (this.sessions.size || this.preparing.size) return;
-    void this.connecting?.then(c => c.transport.close(), () => {});
-    this.connecting = undefined;
+    if (!this.connection || this.preparing.size || this.probes) return;
+    for (const session of this.sessions.values()) {
+      if (session.connection === this.connection) return;
+    }
+    this.connection.transport.setReferenced(false);
   }
 
   async prepare(spec: ExecutorPrepareSpec, signal: AbortSignal) {
@@ -213,20 +266,10 @@ export class VexelOsExecutor implements ExecutorV1 {
         }
       }
       signal.throwIfAborted();
-      if (!this.connecting) {
-        const pending = this.connect().then(connection => {
-          connection.transport.once('fault', error => this.fatal(connection, error));
-          return connection;
-        });
-        this.connecting = pending;
-        void pending.catch(() => {
-          if (this.connecting === pending) this.connecting = undefined;
-        });
-      }
-      const connection = await this.waitForConnection(this.connecting, signal);
+      const connection = await this.acquire(signal);
       const { hello, transport } = connection;
       signal.throwIfAborted();
-      if (!transport.usable || connection.teardown || this.sessions.size + this.preparing.size > hello.max_concurrent_sessions) {
+      if (this.sessions.size + this.preparing.size > hello.max_concurrent_sessions) {
         throw new Error('VexelOS unavailable');
       }
       if (hello.max_session_quota_pages !== undefined && session_quota_pages > hello.max_session_quota_pages) {
@@ -267,6 +310,7 @@ export class VexelOsExecutor implements ExecutorV1 {
           handle,
           onFault: ({ backend_fault_reason }) => {
             this.fail(session, new Error(backend_fault_reason), backend_fault_reason);
+            this.forgetConnection(connection);
             transport.close();
           },
           onTeardown: confirmation => { connection.teardown = confirmation; },
@@ -384,6 +428,19 @@ export class VexelOsExecutor implements ExecutorV1 {
       exit_code: telemetry.resources.exit_code.value, oom_killed: telemetry.resources.oom_killed.value };
   }
 
+  private confirmDestroyed(session: Session) {
+    this.destroyed.set(canonical(session.handle), new Date().toISOString());
+    if (this.destroyed.size > 1024) this.destroyed.delete(this.destroyed.keys().next().value!);
+    session.events.emit({ type: 'state_changed', state: 'terminal' });
+  }
+
+  private releaseSession({ handle, events }: Session) {
+    if (handle.topology === 'shared_vm_multi_domain') this.coordinator.unregister(handle);
+    events.close();
+    this.sessions.delete(handle.run_id);
+    this.releaseIdle();
+  }
+
   async destroy(handle: ExecutionHandle) {
     const key = canonical(handle);
     const destroyed_at = this.destroyed.get(key);
@@ -400,17 +457,12 @@ export class VexelOsExecutor implements ExecutorV1 {
           }
         }
         await session.connection.teardown;
-        this.destroyed.set(key, new Date().toISOString());
-        if (this.destroyed.size > 1024) this.destroyed.delete(this.destroyed.keys().next().value!);
-        session.events.emit({ type: 'state_changed', state: 'terminal' });
+        this.confirmDestroyed(session);
       } catch (cause) {
         session.events.emit({ type: 'state_changed', state: 'cleanup_pending' });
         throw new SandboxCleanupError(cause);
       } finally {
-        if (handle.topology === 'shared_vm_multi_domain') this.coordinator.unregister(handle);
-        session.events.close();
-        this.sessions.delete(handle.run_id);
-        this.releaseIdle();
+        this.releaseSession(session);
       }
     })();
     await session.destroying;
@@ -424,14 +476,13 @@ export class VexelOsExecutor implements ExecutorV1 {
       signal.throwIfAborted();
       const handle = spec.mode === 'handle' ? spec.handle :
         spec.handles?.find(h => h.run_id === run_id) ?? this.sessions.get(run_id)?.handle;
-      let owned: VxCrTransport | undefined;
+      this.probes++;
       try {
         if (!handle || handle.backend !== this.config.backend || handle.topology !== this.config.topology) {
           throw new Error('Missing lease');
         }
-        const probe = await this.probe(signal);
-        const { hello, transport } = probe.connection;
-        if (probe.owned) owned = transport;
+        const connection = await this.acquire(signal);
+        const { hello, transport } = connection;
         if (hello.boot_id !== handle.sandbox_instance_id) throw new Error('Boot mismatch');
         if (!/^[1-9]\d*$/.test(handle.session_domain_id)) throw new Error('Invalid domain ID');
         const id = BigInt(handle.session_domain_id);
@@ -440,11 +491,22 @@ export class VexelOsExecutor implements ExecutorV1 {
             this.session(handle);
           }
         }
+        const session = this.sessions.get(run_id);
         const query = await transport.querySession(id);
         signal.throwIfAborted();
-        if (spec.mode === 'workspace' && query.state !== 'not_found') {
-          if (!owned && this.sessions.has(run_id)) await this.destroy(handle);
-          else await destroyDomain(transport, id);
+        if (spec.mode === 'workspace') {
+          if (this.sessions.get(run_id) !== session) throw new Error('Session changed during recovery');
+          if (query.state !== 'not_found' && session?.connection === connection) {
+            await this.destroy(handle);
+          } else {
+            if (query.state !== 'not_found') await destroyDomain(transport, id);
+            // A recovered domain may still occupy the old, disconnected session's slot.
+            if (session && session.connection !== connection && !session.destroying) {
+              await session.connection.teardown;
+              this.confirmDestroyed(session);
+              this.releaseSession(session);
+            }
+          }
         }
         const cleaned = spec.mode === 'workspace' || query.state === 'not_found';
         const status = !cleaned && query.state === 'alive' ? 'alive' as const : 'stopped' as const;
@@ -453,7 +515,8 @@ export class VexelOsExecutor implements ExecutorV1 {
         signal.throwIfAborted();
         results.push({ run_id, handle, status: 'uncertain' as const });
       } finally {
-        owned?.close();
+        this.probes--;
+        this.releaseIdle();
       }
     }
     return { results };

@@ -11,13 +11,17 @@ const helloAck = Buffer.from(`{"v":1,"boot_id":"${hex}","boot_id_u64":${boot},"a
 
 // Read one physical frame at a time, independently enforcing the host's stop-and-wait sequencing.
 class Guest {
-  seq = 1n;
-  expected = 1n;
+  // The broker owns both counters across UDS connections to the same COM2.
+  get seq() { return this.sequence.tx; }
+  set seq(value) { this.sequence.tx = value; }
+  get expected() { return this.sequence.rx; }
+  set expected(value) { this.sequence.rx = value; }
   pending = Buffer.alloc(0);
   sentAcks = 0;
   receivedAcks = 0;
 
-  constructor(stream, bootId = boot) {
+  constructor(stream, bootId = boot, sequence = { rx: 1n, tx: 1n }) {
+    this.sequence = sequence;
     this.boot = bootId;
     this.stream = stream;
     this.chunks = stream[Symbol.asyncIterator]();
@@ -31,7 +35,7 @@ class Guest {
     }
     const { header, payload, frameLength } = decodeVxCrFrame(this.pending);
     this.pending = this.pending.subarray(frameLength);
-    assert.equal(header.seq, this.expected++);
+    assert.equal(header.seq, this.expected++, 'non-consecutive host seq');
     assert.equal(header.boot_id, type === M.HELLO_REQ ? 0n : this.boot);
     assert.equal(header.msg_type, type);
     assert.equal(header.session_domain_id, id);

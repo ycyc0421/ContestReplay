@@ -42,16 +42,16 @@ async function setup(t, overrides = {}, options = {}) {
     backend: 'vexelos-vm', socket_path, kernel_sha: 'sha256:' + 'b'.repeat(64), rootfs_sha: image,
     backend_version: 'M1', harness_version: '1', bin_path: '/bin/agent', rpc_timeout_ms: 1500, ...overrides,
   };
-  async function connect({ bootId = boot, calibrated = true, deferHello = false } = {}) {
+  async function connect({ bootId = boot, calibrated = true, deferHello = false, sequence } = {}) {
     const [socket] = await once(server, 'connection');
-    const guest = new Guest(socket, bootId);
+    const guest = new Guest(socket, bootId, sequence);
     await guest.read(M.HELLO_REQ, 0n);
     const reply = helloAck.toString().replace(hex, bootId.toString(16)).replace(String(boot), String(bootId))
       .replace('"clock_calibrated":true', '"clock_calibrated":' + calibrated);
     if (!deferHello) guest.send(M.HELLO_ACK, 0n, Buffer.from(reply));
     return guest;
   }
-  return { out, config, connect, executor: new VexelOsExecutor(config, options) };
+  return { out, config, connect, peers, executor: new VexelOsExecutor(config, options) };
 }
 
 async function prepare(guest, id = 1n, { pages = 32768, env } = {}) {
@@ -124,6 +124,7 @@ test('HELLO_ACK can lower the session quota ceiling before allocation', { timeou
   const ended = once(guest.stream, 'end');
   guest.send(M.HELLO_ACK, 0n, Buffer.from(helloAck.toString().replace('{', '{"max_session_quota_pages":8192,')));
   await assert.rejects(pending, /max_session_quota_pages/);
+  executor.close();
   guest.stream.resume();
   await ended;
   assert.equal(guest.stream.bytesRead, helloBytes, 'unexpected SESSION_PREPARE');
@@ -154,12 +155,66 @@ test('VM execution locks custom memory over the Codex preset and keeps only harn
   assert.deepEqual(meta.environment_fingerprint.resource_limits, meta.sandbox.resources);
 });
 
+test('persistent COM2 keeps one HELLO and consecutive sequences across describe and two runs',
+  { timeout: 6000 }, async t => {
+    const { executor, connect, peers } = await setup(t);
+    const sequence = { rx: 1n, tx: 1n };
+    const [guest] = await Promise.all([connect({ sequence }), executor.describe(t.signal), executor.describe(t.signal)]);
+    // Any replacement UDS client faces the same counters as the original client.
+    const reconnect = connect({ sequence }).then(() => assert.fail('unexpected second HELLO'));
+    const runs = async () => {
+      for (const id of [1n, 2n]) {
+        const pending = executor.prepare({ ...spec, run_id: 'serial-' + id }, t.signal);
+        await prepare(guest, id);
+        const { handle } = await pending;
+        const [started] = await Promise.all([executor.start(handle, { bind_broker }, t.signal), start(guest, id)]);
+        guest.receipt(id);
+        assert.equal(await started.exited, 0);
+        await Promise.all([executor.destroy(handle), destroy(guest, id)]);
+        await executor.describe(t.signal);
+      }
+    };
+    await Promise.race([runs(), reconnect]);
+    assert.equal(peers.size, 1);
+    assert.deepEqual(sequence, { rx: 10n, tx: 14n });
+    const ended = once(guest.stream.resume(), 'end');
+    executor.close();
+    executor.close();
+    await ended;
+    await assert.rejects(executor.describe(), /closed/);
+  });
+
+test('UDS keeps a live session referenced and lets an idle executor exit', { timeout: 8000 }, async t => {
+  const { config, connect } = await setup(t);
+  const peer = connect();
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { VexelOsExecutor } from './dist/executor/index.js';
+    const executor = new VexelOsExecutor(JSON.parse(process.argv[1]));
+    const signal = new AbortController().signal;
+    await executor.describe(signal);
+    const { handle } = await executor.prepare(JSON.parse(process.argv[2]), signal);
+    const started = await executor.start(handle, { bind_broker: stream => stream.resume() }, signal);
+    await started.exited;
+    await executor.destroy(handle);
+  `, JSON.stringify(config), JSON.stringify(spec)], { stdio: 'inherit' });
+  t.after(() => child.kill());
+  const exited = once(child, 'exit');
+  const guest = await peer;
+  await prepare(guest);
+  await start(guest);
+  // Let the child reach the receipt wait with no timers or other referenced handles.
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(child.exitCode, null);
+  guest.receipt(1n);
+  await destroy(guest);
+  assert.deepEqual(await exited, [0, null]);
+});
+
 test('UDS lifecycle, isolated streams, receipt, idempotent cancellation and cleanup', async t => {
   const { executor, connect } = await setup(t);
-  await Promise.all([connect(), executor.describe(t.signal).then(d => assert.equal(d.capabilities.broker_fd_v1, true))]);
-  const peer = connect();
+  const [guest, description] = await Promise.all([connect(), executor.describe(t.signal)]);
+  assert.equal(description.capabilities.broker_fd_v1, true);
   const pending = executor.prepare(spec, t.signal);
-  const guest = await peer;
   await prepare(guest);
   const { handle, fingerprint } = await pending;
   assert.equal(handle.sandbox_instance_id, hex);
@@ -319,11 +374,9 @@ test('restart reconciles the leased boot and domain exactly once before admissio
   assert.throws(() => supervisor.transition('preparing'));
   const other = connect();
   const stale = supervisor.executor.reconcile({ mode: 'handle', handle: { ...handle, sandbox_instance_id: '0000000000000010' } }, t.signal);
-  await other;
+  const guest = await other;
   assert.equal((await stale).results[0].status, 'uncertain');
-  const peer = connect();
   const recovery = recoverExecution(out, runId, supervisor.execution, t.signal);
-  const guest = await peer;
   await guest.read(M.SESSION_QUERY, 9n);
   guest.send(M.QUERY_ACK, 9n, json({ state: 'alive', session_domain_id: 9, boot_id: hex }));
   await destroy(guest, 9n);
@@ -563,20 +616,24 @@ test('cancelling the first waiter during HELLO leaves the shared handshake usabl
   await Promise.all([executor.destroy(handle), destroy(guest)]);
 });
 
-test('faulted active session uses fresh, short-lived HELLO and reconcile probes', { timeout: 5000 }, async t => {
+test('faulted active session reconnects once and reuses the new transport for recovery', { timeout: 5000 }, async t => {
   const vm = await setup(t);
   const { guest, domains: [d] } = await liveDomains(t, vm, 1);
   guest.stream.destroy();
   await assert.rejects(d.exited);
-  const [probe] = await Promise.all([vm.connect(), vm.executor.describe(t.signal)]);
-  await once(probe.stream.resume(), 'end');
-  const peer = vm.connect();
+  const [fresh] = await Promise.all([vm.connect(), vm.executor.describe(t.signal)]);
   const result = vm.executor.reconcile({ mode: 'workspace', run_ids: [d.handle.run_id], handles: [d.handle] }, t.signal);
-  const fresh = await peer;
   await fresh.read(M.SESSION_QUERY, d.id);
   fresh.send(M.QUERY_ACK, d.id, json({ state: 'alive', session_domain_id: 1, boot_id: hex }));
   await destroy(fresh);
   assert.equal((await result).results[0].cleaned, true);
+  await vm.executor.destroy({ ...d.handle });
+  const next = vm.executor.prepare({ ...spec, run_id: 'after-recovery' }, t.signal);
+  await prepare(fresh, 2n);
+  const { handle } = await next;
+  await Promise.all([vm.executor.destroy(handle), destroy(fresh, 2n)]);
+  assert.equal(vm.peers.size, 2);
+  vm.executor.close();
   await once(fresh.stream.resume(), 'end');
 });
 
