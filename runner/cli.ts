@@ -47,7 +47,7 @@ const usage = `Usage:
   cr agent variants <spec.json> [--base <dir>] [--dry-run] [--if-exists skip|error|overwrite] [--json]
   cr schema export [--target all|agent|contest|batch|results|automation] [--out <file>] [--json]
   cr coverage [--workspace <dir>] [--base <dir>] [--agent <id>] [--contest <id>] [--missing-only] [--min-repeats <n>] [--emit-spec] [--chunk-size <n>] [--out <dir-or-file>] [--json]
-  cr batch plan <batch.json> [--out <plan.json>]
+  cr batch plan <batch.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--out <plan.json>] [--json]
   cr batch run <plan.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--workspace <dir>] [--json]
   cr batch resume <batch-id> [--workspace <dir>] [--json]
   cr batch status [batch-id] [--workspace <dir>] [--json]
@@ -190,7 +190,9 @@ async function readAutomationJson(filePath: string): Promise<unknown> {
   }
 }
 async function parseExecutionOption(raw: string | undefined, executor: string | undefined): Promise<unknown> {
-  if (!raw && !executor) return undefined;
+  if (raw === undefined && executor === undefined) return undefined;
+  if (raw !== undefined && !raw.trim()) throw new CliError('--execution requires a JSON object or file', 3, 'validation_error');
+  if (executor !== undefined && !executor.trim()) throw new CliError('--executor requires docker or vexelos', 3, 'validation_error');
   if (executor !== undefined && executor !== 'docker' && executor !== 'vexelos') throw new CliError('--executor must be docker or vexelos', 3, 'validation_error');
   try {
     if (raw) {
@@ -388,6 +390,11 @@ async function main(args: string[]) {
       const ref = position(positionals)!;
       const execution = await parseExecutionOption(values.execution, values.executor);
       const rawSpec = await readJson(ref);
+      if (!rawSpec || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) throw new CliError('Batch spec must be a non-empty JSON object', 3, 'validation_error');
+      if (execution && (rawSpec as Record<string, unknown>).execution !== undefined &&
+          JSON.stringify((rawSpec as Record<string, unknown>).execution) !== JSON.stringify(execution)) {
+        throw new CliError('CLI execution conflicts with the locked batch spec', 3, 'validation_error');
+      }
       const plan = await makePlan(execution ? { ...(rawSpec as Record<string, unknown>), execution } : rawSpec, dirname(resolve(ref)));
       if (values.out) await writeFile(values.out, JSON.stringify(plan, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       if (!values.out || values.json) print(plan);
@@ -399,7 +406,7 @@ async function main(args: string[]) {
       const ref = position(positionals)!;
       const root = workdir(values.workspace);
       let batchId: string;
-      if (command === 'resume' && (values.execution || values.executor)) throw new CliError('cr batch resume does not accept execution overrides; regenerate the plan', 3, 'validation_error');
+      if (command === 'resume' && (values.execution !== undefined || values.executor !== undefined)) throw new CliError('cr batch resume does not accept execution overrides; regenerate the plan', 3, 'validation_error');
       if (command === 'run') {
         const rawPlan = planSchema.parse(await readJson(ref));
         const execution = await parseExecutionOption(values.execution, values.executor);

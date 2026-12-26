@@ -9,7 +9,7 @@ function Metric({ label, sample }: { label: string; sample: Sample }) {
   const status = sample.status;
   const knownStatus = status === 'absent' || status === 'unknown' || status === 'unavailable_crash' ? status : undefined;
   const value = status === 'ok' && sample.value !== null && sample.value !== undefined ? String(sample.value) : (knownStatus ? statusLabel[knownStatus] : (sample.status ? '未知' : '未采集'));
-  return <div className="border-l-2 border-border/60 pl-3"><div className="text-[10px] text-muted-foreground">{label}</div><div className="mt-1 font-mono text-sm tabular-nums">{value}</div><div className="mt-0.5 text-[9px] text-muted-foreground">{sample.unit ?? '—'} · {sample.trust_level ?? '未知'}</div></div>;
+  return <div className="border-l-2 border-border/60 pl-3"><div className="text-[10px] text-muted-foreground">{label}</div><div className={label === 'receipt_sha256' ? 'mt-1 break-all font-mono text-sm tabular-nums' : 'mt-1 font-mono text-sm tabular-nums'}>{value}</div><div className="mt-0.5 text-[9px] text-muted-foreground">{sample.unit ?? '—'} · {sample.trust_level ?? '未知'}</div></div>;
 }
 export function RunTelemetryPanel({ telemetry }: { telemetry?: Telemetry }) {
   if (!telemetry) return <Card className="p-4 text-xs text-muted-foreground">暂无执行域遥测（旧版运行或尚未生成回执）。</Card>;

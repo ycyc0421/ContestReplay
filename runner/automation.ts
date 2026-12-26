@@ -317,6 +317,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
                 batch: allSchemas.batch,
                 plan: allSchemas.plan,
                 chunked_plan: allSchemas.chunked_plan,
+                execution: allSchemas.execution,
               }
             : target === 'automation'
               ? {
@@ -325,7 +326,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
                   chunked_plan: allSchemas.chunked_plan,
                   coverage_rerun: allSchemas.coverage_rerun,
                 }
-              : { results: allSchemas.results, result: allSchemas.result };
+              : { results: allSchemas.results, result: allSchemas.result, environment_fingerprint: allSchemas.environment_fingerprint, telemetry_projection: allSchemas.telemetry_projection };
 
   const capabilities = {
     harnesses: harnessCapabilities(),

@@ -3,7 +3,7 @@ import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { resolveContest, sha256 } from './config.js';
-import { environmentFingerprintV1Schema } from './executor/types.js';
+import { environmentAntiMixingKey, environmentFingerprintV1Schema } from './executor/types.js';
 import { telemetryProjectionV1Schema } from './executor/telemetry.js';
 
 export const scoringModeSchema = z.enum(['icpc', 'cf', 'ioi', 'last_ac']);
@@ -211,6 +211,7 @@ export const runReplaySchema = z.strictObject({
   submissions: z.array(replaySubmissionSchema),
   frames: z.array(replayFrameSchema),
   telemetry: runProgressTelemetrySchema,
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
   session_summaries: z.array(sessionSummarySchema).optional(),
 });
 export type RunReplay = z.infer<typeof runReplaySchema>;
@@ -1811,6 +1812,7 @@ export async function readRunProgress(
     recent_activity: state.recentActivities,
     telemetry: state.telemetry,
     ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
+    ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
     ...(state.meta.execution_telemetry ? { execution_telemetry: state.meta.execution_telemetry } : {}),
   });
 }
@@ -2180,6 +2182,9 @@ export async function buildGhostRace(
       replay.protocol_sha256 !== baseline.protocol_sha256
     ) {
       throw new Error('Protocol mismatch in ghost race');
+    }
+    if (JSON.stringify(environmentAntiMixingKey(replay.environment_fingerprint)) !== JSON.stringify(environmentAntiMixingKey(baseline.environment_fingerprint))) {
+      throw new Error('Execution environment mismatch in ghost race');
     }
     if (replay.time_limit_ms !== baseline.time_limit_ms) {
       throw new Error(`Time limit mismatch in ghost race: expected ${baseline.time_limit_ms}, got ${replay.time_limit_ms}`);

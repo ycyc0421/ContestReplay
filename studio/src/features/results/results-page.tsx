@@ -33,7 +33,8 @@ const compatibilityKey = (result: Result) =>
 function environmentLabel(result: Result): string {
   const env = result.environment_fingerprint;
   if (!env || env.backend === 'docker') return 'Docker';
-  return `VexelOS · ${env.topology}${env.workspace_exec === true ? ' · workspace_exec' : ''}`;
+  if (env.backend === 'local-mock') return 'Local mock';
+  return `VexelOS${env.topology ? ` · ${env.topology}` : ''}${env.workspace_exec === true ? ' · workspace_exec' : ''}`;
 }
 
 export function secondaryHeaderFor(mode: string): string {
@@ -122,7 +123,7 @@ export function ResultsPage() {
     if (selected.size >= 8) { toast.error('一次竞速最多选择 8 个运行'); return; }
     const first = entries.find(item => selected.has(item.result.run_id));
     if (first && compatibilityKey(first.result) !== compatibilityKey(entry.result)) {
-      toast.error('只能选择同一 Contest、数据版本与评测协议的运行', { description: '不同 Revision 的 Agent 可以比较，不同比赛输入不能混入同一竞速。' });
+      toast.error('只能选择同一 Contest、数据版本、评测协议与执行环境的运行', { description: '不同 Revision 的 Agent 可以比较，不同比赛输入或执行环境不能混入同一竞速。' });
       return;
     }
     setSelected(previous => new Set(previous).add(entry.result.run_id));
