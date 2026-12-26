@@ -48,6 +48,7 @@ const socketConfig = z.strictObject({
 const absolutePath = z.string().regex(/^\/[^\0]+$/);
 const bootOptions = z.strictObject({
   rootfs_path: absolutePath,
+  staging_dir: absolutePath.optional(),
   accel: z.enum(['kvm', 'tcg']).default('kvm'),
   idle_timeout_ms: timeout,
   shutdown_grace_ms: timeout,
@@ -286,7 +287,12 @@ export class VexelOsExecutor implements ExecutorV1 {
           (tool_quota_pages ?? 0) > session_quota_pages) {
         throw new Error('VexelOS quota exceeds parent');
       }
-      const env = Object.entries(harnessEnvSchema.parse(spec.env ?? {}))
+      const envMap = new Map<string, string>(Object.entries(harnessEnvSchema.parse(spec.env ?? {})));
+      if (spec.env !== undefined && envMap.size === 0) {
+        envMap.set('HOME', '/workspace');
+        envMap.set('TMPDIR', '/workspace/.tmp');
+      }
+      const env = [...envMap.entries()]
         .flatMap(([key, value]) => value ? [key + '=' + value] : []);
       const attachments = spec.attachments ?? [];
       const files = [

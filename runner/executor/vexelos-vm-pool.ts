@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import type { z } from 'zod';
 import { canonical } from '../serialization.js';
@@ -41,7 +42,7 @@ const bootQemu: VexelBootDriver = ({ args, directory }) => spawn('setpriv', [
 
 // OVMF also writes terminal sequences to COM2. Do not open the VXCR stream
 // until the broker owns the UART. Only legacy ISO boots need shell input.
-async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
+export async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(config.connect_timeout_ms ?? 15000)]);
   const output = child.stdout!;
   const input = child.stdin!;
@@ -81,8 +82,10 @@ async function stage(source: string, destination: string, expected: string, sign
 async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signal: AbortSignal,
                       onFailure: () => void) {
   const { managed } = config;
-  const directory = await mkdtemp('/tmp/cr-vm-');
-  const socketPath = join(directory, 'com2.sock');
+  const stagingRoot = managed.staging_dir ?? process.env.CR_VEXELOS_STAGING_DIR ?? tmpdir();
+  const directory = await mkdtemp(join(stagingRoot, 'cr-vm-'));
+  const socketDirectory = await mkdtemp(join(tmpdir(), 'cr-vs-'));
+  const socketPath = join(socketDirectory, 'com2.sock');
   try {
     const args = ['-machine', 'q35,accel=' + managed.accel, '-m', '512M', '-smp', '4',
       '-display', 'none', '-monitor', 'none', '-no-reboot', '-nic', 'none',
@@ -107,6 +110,7 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
     const emergency = () => {
       child.kill('SIGKILL');
       rmSync(directory, { recursive: true, force: true });
+      rmSync(socketDirectory, { recursive: true, force: true });
     };
     const hooks = { emergency, onFailure };
     activeVms.add(hooks);
@@ -135,6 +139,7 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         try {
           await exited;
           await rm(directory, { recursive: true, force: true });
+          await rm(socketDirectory, { recursive: true, force: true });
         } finally {
           clearTimeout(timer);
           activeVms.delete(hooks);
@@ -147,6 +152,7 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
     };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
+    await rm(socketDirectory, { recursive: true, force: true });
     throw error;
   }
 }
