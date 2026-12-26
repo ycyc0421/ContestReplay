@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { vexelDoctor, resolveStagingRoot } from '../dist/vexel-doctor.js';
+import { vexelDoctor, resolveStagingRoot, resolveUdsTempRoot, redact } from '../dist/vexel-doctor.js';
 
 test('resolveStagingRoot trims env/config and rejects unsafe paths', async () => {
   const previous = process.env.CR_VEXELOS_STAGING_DIR;
@@ -39,4 +39,23 @@ test('doctor returns structured failures for directories and FIFOs', async t => 
 test('doctor CLI supports json/share and exits nonzero on invalid UDS', async () => {
   const result = await new Promise(resolve => { const child = spawn(process.execPath, ['dist/cli.js', 'vexel', 'doctor', '--json', '--share', '--socket-path', '/' + 'x'.repeat(120)], { stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; child.stdout.on('data', chunk => out += chunk); child.once('close', code => resolve({ code, out })); });
   assert.equal(result.code, 1); assert.equal(JSON.parse(result.out).ok, false);
+});
+
+test('share redaction respects path punctuation and rootfs boundaries', () => {
+  const value = '/home/albert/work \'/Users/albert/x\' /rootfs/image /root/log /run/user/123/a albert token';
+  const redacted = redact(value, true);
+  assert.match(redacted, /\/rootfs\/image/);
+  assert.match(redacted, /<private>\/log/);
+});
+
+test('UDS default root uses byte length and remains shared by doctor', async () => {
+  const previous = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = '/' + '界'.repeat(30);
+    assert.equal(resolveUdsTempRoot(), '/tmp');
+    const report = await vexelDoctor({ stagingDir: '/tmp' });
+    assert.equal(report.checks.find(item => item.name === 'uds_path')?.value.path.startsWith('/tmp/'), true);
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+  }
 });
