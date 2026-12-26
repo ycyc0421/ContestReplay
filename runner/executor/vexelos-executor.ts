@@ -9,7 +9,7 @@ import {
   type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec, type StartedExecution,
 } from './types.js';
 import { buildCrashTelemetryProjection, type TelemetryProjectionV1 } from './telemetry.js';
-import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, validateInputPath, VxCrProtocolError } from './vexelos-codec.js';
+import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, validateInputPath, VXCR_MAX_INPUT_PATH_BYTES, VxCrProtocolError } from './vexelos-codec.js';
 import { connectVxCrUnixSocket, VxCrRequestError, type VxCrTransport } from './vexelos-transport.js';
 
 function pages(size: string) {
@@ -23,12 +23,13 @@ function pages(size: string) {
 const memoryPages = z.string().transform(pages).pipe(z.uint32().positive());
 const sessionMemory = z.string().refine(size => {
   const count = pages(size);
-  return Number.isInteger(count) && count >= 16 && count <= 32_768;
-}, 'VexelOS session_memory must be 16..32768 whole 4096-byte pages');
+  return Number.isInteger(count) && count >= 1 && count <= 0xffff_ffff;
+}, 'VexelOS session_memory must be 1..4294967295 whole 4096-byte pages');
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const timeout = z.int().min(1).max(300_000).optional();
-export const vexelConfigSchema = z.strictObject({
+const socketConfig = z.strictObject({
+  workspace_exec: z.boolean().optional(),
   backend: z.literal('vexelos-vm'),
   socket_path: z.string().regex(/^\/[^\0]+$/).refine(path => Buffer.byteLength(path) <= 107),
   kernel_sha: sha,
@@ -42,10 +43,35 @@ export const vexelConfigSchema = z.strictObject({
   connect_timeout_ms: timeout,
   rpc_timeout_ms: timeout,
   ack_timeout_ms: timeout,
-}).readonly();
-export type VexelConfig = z.infer<typeof vexelConfigSchema>;
+});
+
+const absolutePath = z.string().regex(/^\/[^\0]+$/);
+const bootOptions = z.strictObject({
+  rootfs_path: absolutePath,
+  accel: z.enum(['kvm', 'tcg']).default('kvm'),
+  idle_timeout_ms: timeout,
+  shutdown_grace_ms: timeout,
+});
+const managedConfig = socketConfig.omit({ socket_path: true }).extend({
+  managed: z.union([
+    bootOptions.extend({
+      iso_path: absolutePath,
+      ovmf_code_path: absolutePath.optional(),
+      com1_start_broker: z.boolean().optional(),
+    }),
+    bootOptions.extend({
+      kernel_path: absolutePath,
+      kernel_cmdline: z.string().max(2048).regex(/^[^\0]*$/).optional(),
+      direct_boot_broker: z.boolean().optional(),
+    }),
+  ]).readonly(),
+});
+export const vexelConfigSchema = z.union([socketConfig.readonly(), managedConfig.readonly()]);
+export type VexelConfig = Readonly<z.infer<typeof socketConfig>>;
+export type ManagedVexelConfig = Readonly<z.infer<typeof managedConfig>>;
 
 export interface VexelOsExecutorOptions {
+  onFatal?: () => void;
   blastRadiusCoordinator?: SharedVmBlastRadiusCoordinator;
   teardownVm?: (sandboxInstanceId: string) => Promise<boolean | void>;
 }
@@ -89,9 +115,9 @@ export class VexelOsExecutor implements ExecutorV1 {
   private probes = 0;
   private readonly preparing = new Set<string>();
 
-  constructor(config: z.input<typeof vexelConfigSchema>, private readonly options: VexelOsExecutorOptions = {}) {
+  constructor(config: z.input<typeof socketConfig>, private readonly options: VexelOsExecutorOptions = {}) {
     this.coordinator = options.blastRadiusCoordinator ?? new SharedVmBlastRadiusCoordinator();
-    this.config = vexelConfigSchema.parse(config);
+    this.config = socketConfig.readonly().parse(config);
   }
 
   private async connect(): Promise<Connection> {
@@ -109,6 +135,9 @@ export class VexelOsExecutor implements ExecutorV1 {
       if (!hello.capabilities.includes('domain_cpu_stats_v1') ||
           (this.config.topology === 'shared_vm_multi_domain' && !hello.capabilities.includes('multi_session_shared_host'))) {
         throw new VxCrProtocolError('Missing VexelOS capability');
+      }
+      if (this.config.workspace_exec && !hello.workspace_exec_supported) {
+        throw new VxCrRequestError('Guest lacks workspace_exec_supported');
       }
       signal.throwIfAborted();
       const connection: Connection = { transport, hello };
@@ -131,6 +160,10 @@ export class VexelOsExecutor implements ExecutorV1 {
     if (VexelOsExecutor.owners.get(this.config.socket_path) === this) {
       VexelOsExecutor.owners.delete(this.config.socket_path);
     }
+  }
+
+  backendExited() {
+    if (this.connection) this.fatal(this.connection, new Error('VM process exited'));
   }
 
   close() {
@@ -156,6 +189,7 @@ export class VexelOsExecutor implements ExecutorV1 {
       }
     }
     connection.transport.close();
+    this.options.onFatal?.();
   }
 
   private async waitForConnection(pending: Promise<Connection>, signal?: AbortSignal) {
@@ -211,7 +245,7 @@ export class VexelOsExecutor implements ExecutorV1 {
           multi_session_shared_host: shared, execution_receipt_v1: true, domain_cpu_stats_v1: true,
           host_cpu_steal: false, reconcile_after_restart: hello.capabilities.includes('reconcile_after_restart'),
           broker_fd_v1: true, uds_channels: false, graceful_stop_signal: false, session_archive_stream: false,
-          max_concurrent_sessions: shared ? hello.max_concurrent_sessions : 1,
+          max_concurrent_sessions: shared ? hello.max_sessions : 1,
         },
       };
     } finally {
@@ -232,7 +266,8 @@ export class VexelOsExecutor implements ExecutorV1 {
     const begin = performance.now();
     const config = this.config;
     const topology = spec.topology ?? config.topology;
-    if (spec.harness !== 'broker-fd' || topology !== config.topology ||
+    if ((spec.workspace_exec !== undefined && spec.workspace_exec !== !!config.workspace_exec) ||
+        spec.harness !== 'broker-fd' || topology !== config.topology ||
         spec.image_or_rootfs !== config.rootfs_sha || spec.harness_version !== config.harness_version ||
         (spec.toolchain_version !== undefined && spec.toolchain_version !== (config.toolchain_version ?? null))) {
       throw new Error('VexelOS run specification mismatch');
@@ -254,35 +289,41 @@ export class VexelOsExecutor implements ExecutorV1 {
       const env = Object.entries(harnessEnvSchema.parse(spec.env ?? {}))
         .flatMap(([key, value]) => value ? [key + '=' + value] : []);
       const attachments = spec.attachments ?? [];
-      if (1 + attachments.length > 16) throw new Error('VXCR M1 allows at most 16 input files including problems.pdf');
       const files = [
         { name: 'problems.pdf', bytes: await readFile(spec.pdf_path, { signal }) },
         ...attachments.map(file => ({ ...file, name: 'attachments/' + file.name })),
       ];
       for (const file of files) {
-        validateInputPath(file.name);
+        validateInputPath(file.name, VXCR_MAX_INPUT_PATH_BYTES);
         if (38 + Buffer.byteLength(file.name) + file.bytes.length > VXCR_MAX_REASSEMBLED_BYTES) {
-          throw new Error('VXCR M1 input exceeds logical message size');
+          throw new Error('VXCR input exceeds logical message size');
         }
       }
       signal.throwIfAborted();
       const connection = await this.acquire(signal);
       const { hello, transport } = connection;
       signal.throwIfAborted();
-      if (this.sessions.size + this.preparing.size > hello.max_concurrent_sessions) {
+      if (this.sessions.size + this.preparing.size > hello.max_sessions) {
         throw new Error('VexelOS unavailable');
       }
-      if (hello.max_session_quota_pages !== undefined && session_quota_pages > hello.max_session_quota_pages) {
-        throw new Error('VexelOS session_memory exceeds HELLO_ACK max_session_quota_pages');
+      if (files.length > hello.max_input_files) {
+        throw new VxCrRequestError('Exceeded HELLO_ACK max_input_files');
+      }
+      for (const file of files) validateInputPath(file.name, hello.max_input_path_bytes);
+      if (session_quota_pages < hello.min_session_quota_pages) {
+        throw new VxCrRequestError('VexelOS session_memory below HELLO_ACK min_session_quota_pages');
+      }
+      if (session_quota_pages > hello.max_session_quota_pages) {
+        throw new VxCrRequestError('VexelOS session_memory exceeds HELLO_ACK max_session_quota_pages');
       }
       const fingerprint = computeEnvironmentFingerprint({
         backend: config.backend, backend_version: config.backend_version, abi_profile: hello.abi_profile,
-        kernel_sha: config.kernel_sha, image_or_rootfs_sha: config.rootfs_sha, topology,
+        kernel_sha: config.kernel_sha, workspace_exec: config.workspace_exec, image_or_rootfs_sha: config.rootfs_sha, topology,
         harness_version: config.harness_version, toolchain_version: config.toolchain_version ?? null,
         resource_limits: { ...limits, session_memory }, protocol_fingerprint: spec.protocol_fingerprint,
       });
       const allocation = await transport.prepareSession({
-        run_id: spec.run_id, bin_path: config.bin_path, argv: [config.bin_path],
+        run_id: spec.run_id, workspace_exec: config.workspace_exec, bin_path: config.bin_path, argv: [config.bin_path],
         ...(env.length ? { env } : {}),
         session_quota_pages, tool_quota_pages, cpu_weight: limits.cpu_weight,
       }).catch(error => {
@@ -453,6 +494,7 @@ export class VexelOsExecutor implements ExecutorV1 {
           try {
             await destroyDomain(transport, BigInt(handle.session_domain_id));
           } catch (error) {
+            if (!session.connection.teardown && this.options.onFatal) this.fatal(session.connection, error as Error);
             if (!session.connection.teardown) throw error;
           }
         }

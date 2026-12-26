@@ -91,6 +91,7 @@ export const environmentFingerprintV1Schema = z.strictObject({
   backend: z.enum(executorBackends),
   backend_version: z.string().min(1),
   kernel_sha: sha256PrefixedSchema.nullable(),
+  workspace_exec: z.boolean().optional(),
   image_or_rootfs_sha: sha256PrefixedSchema,
   abi_profile: z.string().min(1),
   topology: z.enum(executionTopologies),
@@ -110,6 +111,7 @@ export function computeEnvironmentFingerprint(input: EnvironmentFingerprintInput
     backend: input.backend,
     backend_version: input.backend_version,
     kernel_sha: input.kernel_sha,
+    ...(input.workspace_exec !== undefined ? { workspace_exec: input.workspace_exec } : {}),
     image_or_rootfs_sha: input.image_or_rootfs_sha,
     abi_profile: input.abi_profile,
     topology: input.topology,
@@ -135,6 +137,7 @@ export interface EnvironmentAntiMixingKey {
   abi_profile: string;
   topology: ExecutionTopology;
   kernel_sha: string | null;
+  workspace_exec?: boolean;
 }
 
 export const LEGACY_DOCKER_ENVIRONMENT_KEY: Readonly<EnvironmentAntiMixingKey> = Object.freeze({
@@ -145,7 +148,7 @@ export const LEGACY_DOCKER_ENVIRONMENT_KEY: Readonly<EnvironmentAntiMixingKey> =
 });
 
 export function environmentAntiMixingKey(
-  fingerprint?: Pick<EnvironmentFingerprintV1, 'backend' | 'abi_profile' | 'topology' | 'kernel_sha'> | null,
+  fingerprint?: Pick<EnvironmentFingerprintV1, 'backend' | 'abi_profile' | 'topology' | 'kernel_sha' | 'workspace_exec'> | null,
 ): EnvironmentAntiMixingKey {
   if (!fingerprint) return { ...LEGACY_DOCKER_ENVIRONMENT_KEY };
   return {
@@ -153,6 +156,7 @@ export function environmentAntiMixingKey(
     abi_profile: fingerprint.abi_profile,
     topology: fingerprint.topology,
     kernel_sha: fingerprint.kernel_sha,
+    ...(fingerprint.workspace_exec ? { workspace_exec: true } : {}),
   };
 }
 
@@ -167,6 +171,7 @@ export interface ExecutorPrepareSpec {
   readonly harness: 'builtin-responses' | 'codex' | 'broker-fd';
   readonly harness_version: string;
   readonly image_or_rootfs: string;
+  readonly workspace_exec?: boolean;
   /** Host-staged PDF path (renderPdf() always remains host-side outside ExecutorV1). */
   readonly pdf_path: string;
   readonly protocol_fingerprint: string;

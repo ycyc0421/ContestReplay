@@ -73,10 +73,10 @@ async function destroy(guest, id = 1n) {
 }
 const bind_broker = stream => stream.resume();
 
-test('M1 rejects invalid session quotas, file counts and UTF-8 paths before connecting', async t => {
+test('rejects malformed quotas, unsafe paths and oversized messages before connecting', async t => {
   const { executor, config } = await setup(t);
   const connect = t.mock.method(executor, 'connect', () => assert.fail('unexpected HELLO'));
-  for (const size of ['60k', '128m0', '65537', '134221824', '256m', '4g']) {
+  for (const size of ['0', '128m0', '65537', '16t']) {
     assert.throws(() => new VexelOsExecutor({ ...config, session_memory: size }), /session_memory/);
     for (const resource_limits of [
       { ...spec.resource_limits, memory: size },
@@ -85,13 +85,38 @@ test('M1 rejects invalid session quotas, file counts and UTF-8 paths before conn
       await assert.rejects(executor.prepare({ ...spec, resource_limits }, t.signal), /session_memory/);
     }
   }
+  for (const name of ['../escape', 'x'.repeat(65536)]) {
+    await assert.rejects(executor.prepare({ ...spec, attachments: [{ name, bytes: Buffer.alloc(1) }] }, t.signal),
+      /INPUT_FILE_PUT relative path/);
+  }
+  await assert.rejects(executor.prepare({
+    ...spec, attachments: [{ name: 'x', bytes: Buffer.alloc(524292) }],
+  }, t.signal), /logical message size/);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test('v1 defaults reject out-of-range quotas, counts and paths after HELLO but before allocation', async t => {
+  const { executor, connect } = await setup(t, { session_memory: '4g' });
+  const peer = connect();
+  const pending = executor.describe();
+  const guest = await peer;
+  await pending;
+  const helloBytes = guest.stream.bytesRead;
+  for (const memory of ['60k', '134221824', '256m', '4g']) {
+    await assert.rejects(executor.prepare({ ...spec, resource_limits: { ...spec.resource_limits, memory } }, t.signal),
+      /session_quota_pages/);
+  }
   const attachments = Array.from({ length: 16 }, (_, i) => ({ name: String(i), bytes: Buffer.alloc(1) }));
-  await assert.rejects(executor.prepare({ ...spec, attachments }, t.signal), /16 input files/);
+  await assert.rejects(executor.prepare({ ...spec, attachments }, t.signal), /max_input_files/);
   const name = '题'.repeat(26) + 'a';
   assert.equal(Buffer.byteLength('attachments/' + name), 91);
   await assert.rejects(executor.prepare({ ...spec, attachments: [{ name, bytes: Buffer.alloc(1) }] }, t.signal),
     /INPUT_FILE_PUT relative path/);
-  assert.equal(connect.mock.callCount(), 0);
+  const ended = once(guest.stream, 'end');
+  executor.close();
+  guest.stream.resume();
+  await ended;
+  assert.equal(guest.stream.bytesRead, helloBytes);
 });
 
 test('M1 accepts 16 pages, 16 inputs and a 90-byte relative path', async t => {

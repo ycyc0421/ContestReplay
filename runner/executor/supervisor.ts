@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { agentRevision, sha256 } from '../config.js';
 import { canonical } from '../serialization.js';
 import { DockerExecutor } from './docker-executor.js';
+import { VexelVmPool } from './vexelos-vm-pool.js';
 import { VexelOsExecutor, vexelConfigSchema } from './vexelos-executor.js';
 import {
   executionHandleSchema, lifecycleStates, SandboxCleanupError,
@@ -25,9 +26,9 @@ export function executionRevision(input: Parameters<typeof agentRevision>[0], im
 
 export function matchesExecution(spec: ExecutionSpec | undefined, executor: ExecutorV1) {
   if (spec?.backend === 'vexelos-vm') {
-    return executor instanceof VexelOsExecutor && canonical(executor.config) === canonical(spec);
+    return (executor instanceof VexelOsExecutor || executor instanceof VexelVmPool) && canonical(executor.config) === canonical(spec);
   }
-  return !(executor instanceof VexelOsExecutor);
+  return !(executor instanceof VexelOsExecutor || executor instanceof VexelVmPool);
 }
 
 export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): ExecutorV1 {
@@ -35,7 +36,9 @@ export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): Exe
     throw new Error(spec.backend === 'docker' ? 'Executor backend mismatch' :
       'Executor does not match locked VexelOS configuration');
   }
-  return injected ?? (spec?.backend === 'vexelos-vm' ? VexelOsExecutor.forConfig(spec) : new DockerExecutor());
+  if (injected) return injected;
+  if (spec?.backend !== 'vexelos-vm') return new DockerExecutor();
+  return 'managed' in spec ? VexelVmPool.forConfig(spec) : VexelOsExecutor.forConfig(spec);
 }
 
 const leaseSchema = z.strictObject({
@@ -80,7 +83,7 @@ export class Supervisor {
               execution?: ExecutionSpec, injected?: ExecutorV1,
               private readonly notify?: (state: LifecycleState, handle?: ExecutionHandle) => void) {
     this.execution = executionSpecSchema.parse(execution ??
-      (injected instanceof VexelOsExecutor ? injected.config : { backend: 'docker' }));
+      (injected instanceof VexelOsExecutor || injected instanceof VexelVmPool ? injected.config : { backend: 'docker' }));
     this.executor = selectExecutor(this.execution, injected);
   }
 

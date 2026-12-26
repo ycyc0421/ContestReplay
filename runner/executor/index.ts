@@ -6,3 +6,4 @@ export * from './broker-fd.js';
 export * from './vexelos-transport.js';
 export * from './vexelos-executor.js';
 export * from './supervisor.js';
+export * from './vexelos-vm-pool.js';

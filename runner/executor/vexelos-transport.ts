@@ -7,7 +7,7 @@ import { BrokerFrameDecoder, encodeBrokerFrame } from './broker-fd.js';
 import { VXCR_MAX_FRAME_PAYLOAD_BYTES, VXCR_MAX_REASSEMBLED_BYTES } from './types.js';
 import {
   RECEIPT_FLAG_ABORTED, VXCR_FLAG_ACK_REQ, VXCR_FLAG_STREAM_CHUNK, VXCR_FLAG_STREAM_EOF, VXCR_MSG_TYPE as M,
-  VxCrChunkReassembler, VxCrProtocolError, decodeReceiptSnapshotV1, encodeInputFilePutPayload,
+  VXCR_MAX_INPUT_PATH_BYTES, VxCrChunkReassembler, VxCrProtocolError, decodeReceiptSnapshotV1, encodeInputFilePutPayload,
   encodeVxCrFrame, encodeVxCrFrameAck,
   type ReceiptSnapshotV1, type ReassembledVxCrMessage, type VxCrMsgType,
 } from './vexelos-codec.js';
@@ -20,6 +20,7 @@ export interface VxCrTransportOptions {
 const arg = z.string().refine(s => !s.includes('\0') && Buffer.byteLength(s) <= 95);
 const prepareRequest = z.strictObject({
   run_id: z.string().optional(),
+  workspace_exec: z.boolean().optional(),
   session_quota_pages: z.uint32().optional(),
   tool_quota_pages: z.uint32().optional(),
   cpu_weight: z.uint32().optional(),
@@ -34,9 +35,18 @@ const helloReply = z.object({
   v: z.literal(1), boot_id: z.string(), boot_id_u64: domain,
   abi_profile: z.literal('vexelos-x86_64-musl-abi-v1'),
   clock_khz: z.int().positive(), clock_calibrated: z.boolean(),
-  max_session_quota_pages: z.uint32().positive().optional(),
-  max_concurrent_sessions: z.int().positive(), capabilities: z.array(z.string()),
-});
+  min_session_quota_pages: z.uint32().positive().default(16),
+  max_session_quota_pages: z.uint32().positive().default(32768),
+  max_sessions: z.uint32().positive().optional(),
+  max_input_files: z.uint32().positive().default(16),
+  max_input_path_bytes: z.uint32().positive().max(VXCR_MAX_INPUT_PATH_BYTES).default(90),
+  workspace_exec_supported: z.boolean().default(false),
+  max_concurrent_sessions: z.uint32().positive(), capabilities: z.array(z.string()),
+}).refine(reply => reply.min_session_quota_pages <= reply.max_session_quota_pages,
+  'Invalid HELLO_ACK session quota range').transform(reply => ({
+  ...reply,
+  max_sessions: Math.min(reply.max_sessions ?? reply.max_concurrent_sessions, reply.max_concurrent_sessions),
+}));
 const ok = z.literal(true);
 const prepared = z.object({ ok, session_domain_id: domain, wt_id: domain });
 const started = z.object({ ok, session_domain_id: domain, pid: z.int().positive() });
@@ -239,6 +249,10 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   private readonly pendingWrites = new Set<(error: Error) => void>();
   private readonly acks = new Map<bigint, Waiter<void>>();
   private nextSeq = 1n;
+  private limits?: z.infer<typeof helloReply>;
+  private readonly domains = new Set<bigint>();
+  private allocating = 0;
+  private readonly inputCounts = new Map<bigint, number>();
   private ready = false;
   private failure?: Error;
   private closed = false;
@@ -452,22 +466,57 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     });
   }
 
-  hello(clientName = 'vexel-m1-e2e') {
+  async hello(clientName = 'vexel-m1-e2e') {
     const payload = Buffer.from(JSON.stringify({ v: 1, client: clientName }));
-    return this.rpc(0n, M.HELLO_REQ, M.HELLO_ACK, helloReply.refine(
+    const hello = await this.rpc(0n, M.HELLO_REQ, M.HELLO_ACK, helloReply.refine(
       reply => reply.boot_id_u64 === this.bootId && reply.capabilities.includes('broker_fd_v1') &&
         reply.capabilities.includes('execution_receipt_v1'), 'Invalid HELLO_ACK',
     ), payload);
+    this.limits = Object.freeze(hello);
+    return hello;
   }
 
   async prepareSession(req: VxCrPrepareRequest) {
-    const payload = Buffer.from(JSON.stringify(prepareRequest.parse(req)));
-    return this.rpc(0n, M.SESSION_PREPARE, M.SESSION_PREPARE, prepared, payload);
+    const request = prepareRequest.parse(req);
+    if (!this.limits) throw new VxCrProtocolError('HELLO required');
+    if (request.workspace_exec && !this.limits.workspace_exec_supported) {
+      throw new VxCrRequestError('Guest lacks workspace_exec_supported');
+    }
+    if (request.session_quota_pages !== undefined && request.session_quota_pages < this.limits.min_session_quota_pages) {
+      throw new VxCrRequestError('Below min_session_quota_pages');
+    }
+    if (Math.max(request.session_quota_pages ?? 0, request.tool_quota_pages ?? 0) >
+        this.limits.max_session_quota_pages) {
+      throw new VxCrRequestError('Exceeded max_session_quota_pages');
+    }
+    const payload = Buffer.from(JSON.stringify(request));
+    if (this.domains.size + this.allocating >= this.limits.max_sessions) {
+      throw new VxCrRequestError('Exceeded max_sessions');
+    }
+    this.allocating++;
+    try {
+      const allocation = await this.rpc(0n, M.SESSION_PREPARE, M.SESSION_PREPARE, prepared, payload);
+      this.domains.add(allocation.session_domain_id);
+      return allocation;
+    } finally {
+      this.allocating--;
+    }
   }
 
   async putInputFile(id: bigint, relPath: string, data: Uint8Array, mode?: number) {
-    const payload = encodeInputFilePutPayload(relPath, data, mode);
-    return this.rpc(id, M.INPUT_FILE_PUT, M.INPUT_FILE_PUT_ACK, z.object({ ok, bytes: z.literal(data.length) }), payload);
+    if (!this.limits) throw new VxCrProtocolError('HELLO required');
+    const payload = encodeInputFilePutPayload(relPath, data, mode, this.limits.max_input_path_bytes);
+    const count = this.inputCounts.get(id) ?? 0;
+    if (count >= this.limits.max_input_files) {
+      throw new VxCrRequestError('Exceeded VXCR input limits');
+    }
+    this.inputCounts.set(id, count + 1);
+    try {
+      return await this.rpc(id, M.INPUT_FILE_PUT, M.INPUT_FILE_PUT_ACK, z.object({ ok, bytes: z.literal(data.length) }), payload);
+    } catch (error) {
+      if (this.inputCounts.has(id)) this.inputCounts.set(id, this.inputCounts.get(id)! - 1);
+      throw error;
+    }
   }
 
   startSession(id: bigint) {
@@ -494,6 +543,8 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + (result.error ?? 'unconfirmed'));
     this.bridges.get(id)?.finish(result);
     this.bridges.delete(id);
+    this.inputCounts.delete(id);
+    this.domains.delete(id);
     return result;
   }
 

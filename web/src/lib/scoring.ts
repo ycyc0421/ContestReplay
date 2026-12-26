@@ -548,10 +548,11 @@ export function verifyRunConsistency(
     runEnv.backend !== baseEnv.backend ||
     runEnv.abi_profile !== baseEnv.abi_profile ||
     runEnv.topology !== baseEnv.topology ||
-    runEnv.kernel_sha !== baseEnv.kernel_sha
+    runEnv.kernel_sha !== baseEnv.kernel_sha ||
+    !!runEnv.workspace_exec !== !!baseEnv.workspace_exec
   ) {
     const fmtEnv = (env: NormalizedEnvironmentKey) =>
-      `${env.backend}/${env.abi_profile}/${env.topology}/${env.kernel_sha ? shortId(env.kernel_sha.replace(/^sha256:/, '')) : 'null'}`;
+      `${env.backend}/${env.abi_profile}/${env.topology}/${env.kernel_sha ? shortId(env.kernel_sha.replace(/^sha256:/, '')) : 'null'}${env.workspace_exec ? '/workspace_exec' : ''}`;
     reasons.push({
       code: 'environment_mismatch',
       label: '执行环境指纹不一致（禁止跨后端/内核/ABI/拓扑混榜）',

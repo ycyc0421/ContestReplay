@@ -955,15 +955,18 @@ export function projectVexelReceiptSnapshotToTelemetry(input: Omit<ProjectVexelR
   });
 }
 
-export function validateInputPath(path: string): void {
-  if (Buffer.byteLength(path) > 90 || path.includes('\0') || Buffer.from(path).toString() !== path ||
+export const VXCR_MAX_INPUT_PATH_BYTES = 0xffff; // uint16 path length on the wire
+
+export function validateInputPath(path: string, maxBytes = 90): void {
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > VXCR_MAX_INPUT_PATH_BYTES ||
+      Buffer.byteLength(path) > maxBytes || path.includes('\0') || Buffer.from(path).toString() !== path ||
       path.split('/').some(part => !part || part === '.' || part === '..')) {
     throw new VxCrProtocolError('Invalid INPUT_FILE_PUT relative path');
   }
 }
 
-export function encodeInputFilePutPayload(relPath: string, data: Uint8Array, mode = 0o644): Buffer {
-  validateInputPath(relPath);
+export function encodeInputFilePutPayload(relPath: string, data: Uint8Array, mode = 0o644, maxPathBytes = 90): Buffer {
+  validateInputPath(relPath, maxPathBytes);
   const path = Buffer.from(relPath);
   const header = Buffer.alloc(38);
   header.writeUInt16LE(path.length, 0);
@@ -972,17 +975,17 @@ export function encodeInputFilePutPayload(relPath: string, data: Uint8Array, mod
   return Buffer.concat([header, path, data]);
 }
 
-export function decodeInputFilePutPayload(bytes: Uint8Array) {
+export function decodeInputFilePutPayload(bytes: Uint8Array, maxPathBytes = 90) {
   const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (buf.length < 38) throw new VxCrProtocolError('Truncated INPUT_FILE_PUT header');
   const pathLength = buf.readUInt16LE();
-  if (pathLength > 90) throw new VxCrProtocolError('Invalid INPUT_FILE_PUT path length');
+  if (pathLength > maxPathBytes) throw new VxCrProtocolError('Invalid INPUT_FILE_PUT path length');
   const end = 38 + pathLength;
   if (end > buf.length) throw new VxCrProtocolError('Truncated INPUT_FILE_PUT path');
   const path = buf.subarray(38, end);
   const relPath = path.toString();
   if (!Buffer.from(relPath).equals(path)) throw new VxCrProtocolError('Invalid UTF-8 path');
-  validateInputPath(relPath);
+  validateInputPath(relPath, maxPathBytes);
   const data = buf.subarray(end);
   if (!createHash('sha256').update(data).digest().equals(buf.subarray(6, 38))) {
     throw new VxCrProtocolError('INPUT_FILE_PUT SHA-256 mismatch');
