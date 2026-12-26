@@ -6,6 +6,15 @@ import { speedTierSchema } from './harnesses.js';
 import { readJson } from './plan.js';
 import { scoringModes, type ScoringMode } from './protocol.js';
 import { getBatch } from './queue.js';
+import {
+  environmentAntiMixingKey,
+  environmentFingerprintV1Schema,
+  type EnvironmentFingerprintV1,
+} from './executor/types.js';
+import {
+  telemetryProjectionV1Schema,
+  type TelemetryProjectionV1,
+} from './executor/telemetry.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative();
@@ -42,7 +51,7 @@ const v2ResultSchema = z.strictObject({
   score: count, max_score: count, submissions: z.array(legacySubmission),
 });
 const v1ResultSchema = v2ResultSchema.extend({ model: v2ModelSchema.omit({ vendor: true }) });
-export const resultSchema = z.strictObject({
+export const v3ResultSchema = z.strictObject({
   run_id: z.uuid(),
   contest_id: z.string(),
   contest_title: z.string().optional(),
@@ -65,18 +74,37 @@ export const resultSchema = z.strictObject({
   telemetry: telemetrySchema.optional(),
   submissions: z.array(submission),
 });
-export type Result = z.infer<typeof resultSchema>;
+export const v4ResultSchema = v3ResultSchema.extend({
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
+});
+export const resultSchema = v4ResultSchema;
+export type Result = z.infer<typeof v4ResultSchema>;
 export type ResultSubmission = z.infer<typeof submission>;
 export type ResultTelemetry = z.infer<typeof telemetrySchema>;
 
 export const resultsSchema = z.discriminatedUnion('schema_version', [
   z.strictObject({ schema_version: z.literal(1), results: z.array(v1ResultSchema) }),
   z.strictObject({ schema_version: z.literal(2), results: z.array(v2ResultSchema) }),
-  z.strictObject({ schema_version: z.literal(3), results: z.array(resultSchema) }),
+  z.strictObject({ schema_version: z.literal(3), results: z.array(v3ResultSchema) }),
+  z.strictObject({ schema_version: z.literal(4), results: z.array(v4ResultSchema) }),
 ]);
-export const resultBundle = (results: Result[]) => ({ schema_version: 3 as const, results });
 
-const metadata = resultSchema.omit({ score: true, max_score: true, submissions: true, model: true, telemetry: true }).strip().extend({
+function hasV4ResultFields(result: Result): boolean {
+  return result.environment_fingerprint !== undefined || result.execution_telemetry !== undefined;
+}
+
+export function resultBundle(
+  results: Result[],
+  opts?: { schemaVersion?: 3 | 4 },
+): { schema_version: 3 | 4; results: Result[] } {
+  const version: 3 | 4 = opts?.schemaVersion ?? (results.some(hasV4ResultFields) ? 4 : 3);
+  return { schema_version: version, results };
+}
+
+export const resultBundleV4 = (results: Result[]) => ({ schema_version: 4 as const, results });
+
+const metadata = v4ResultSchema.omit({ score: true, max_score: true, submissions: true, model: true, telemetry: true }).strip().extend({
   contest_revision: digest.optional(),
   problems: z.array(z.object({ id: z.string(), max_points: count })).optional(),
   input_sha256: z.object({ contest: digest }),
@@ -88,6 +116,8 @@ const metadata = resultSchema.omit({ score: true, max_score: true, submissions: 
     speed_tier: speedTierSchema.optional(),
     service_tier: z.string().optional(),
   }),
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
+  execution_telemetry: telemetryProjectionV1Schema.optional(),
 });
 
 const isAccepted = (verdict: string) => ['accepted', 'OK', 'AC'].includes(verdict);
@@ -303,6 +333,16 @@ function mergeCompatibleRun(existing: Result, incoming: Result): Result {
   const agent_name = mergeOptionalField(existing.agent_name, incoming.agent_name, runId);
   const total_problems = mergeOptionalField(existing.total_problems, incoming.total_problems, runId);
   const telemetry = mergeOptionalField(existing.telemetry, incoming.telemetry, runId);
+  const environment_fingerprint = mergeOptionalField<EnvironmentFingerprintV1>(
+    existing.environment_fingerprint,
+    incoming.environment_fingerprint,
+    runId,
+  );
+  const execution_telemetry = mergeOptionalField<TelemetryProjectionV1>(
+    existing.execution_telemetry,
+    incoming.execution_telemetry,
+    runId,
+  );
   const vendor = mergeOptionalField(existing.model.vendor, incoming.model.vendor, runId);
   const reasoning_effort = mergeOptionalField(existing.model.reasoning_effort, incoming.model.reasoning_effort, runId);
   const speed_tier = mergeOptionalField(existing.model.speed_tier, incoming.model.speed_tier, runId);
@@ -336,18 +376,26 @@ function mergeCompatibleRun(existing: Result, incoming: Result): Result {
     max_score: existing.max_score,
     ...(total_problems !== undefined ? { total_problems } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
+    ...(environment_fingerprint !== undefined ? { environment_fingerprint } : {}),
+    ...(execution_telemetry !== undefined ? { execution_telemetry } : {}),
     submissions,
   });
 }
 
 export function mergeResults(bundles: unknown[]) {
   const results = new Map<string, Result>();
-  for (const bundle of bundles) for (const result of resultsSchema.parse(bundle).results) {
-    const normalized = result as Result;
-    const current = results.get(normalized.run_id);
-    results.set(normalized.run_id, current ? mergeCompatibleRun(current, normalized) : normalized);
+  let sawV4 = false;
+  for (const bundle of bundles) {
+    const parsed = resultsSchema.parse(bundle);
+    if (parsed.schema_version === 4) sawV4 = true;
+    for (const result of parsed.results) {
+      const normalized = result as Result;
+      const current = results.get(normalized.run_id);
+      results.set(normalized.run_id, current ? mergeCompatibleRun(current, normalized) : normalized);
+    }
   }
-  return resultBundle([...results.values()]);
+  const merged = [...results.values()];
+  return resultBundle(merged, sawV4 || merged.some(hasV4ResultFields) ? { schemaVersion: 4 } : undefined);
 }
 
 export type ProblemScoreBreakdown = {
@@ -545,7 +593,22 @@ export function rankResults(bundle: unknown, familyOrOpts?: string | RankOptions
   for (const rawResult of resultsSchema.parse(bundle).results) {
     const result = rawResult as Result;
     if ((opts.family && result.model.family !== opts.family) || (opts.vendor && (!('vendor' in result.model) || result.model.vendor !== opts.vendor))) continue;
-    const key = JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256]);
+    // Locked v1 anti-mixing key: extend protocol key with (backend, abi_profile, topology, kernel_sha).
+    // Legacy v1-v3 results without environment_fingerprint normalize to
+    // ('docker', 'linux-x86_64-oci-legacy', 'container_1to1', null).
+    const env = environmentAntiMixingKey(result.environment_fingerprint);
+    const key = JSON.stringify([
+      result.contest_id,
+      result.data_version,
+      result.contest_revision,
+      result.protocol_id,
+      result.protocol_version,
+      result.protocol_sha256,
+      env.backend,
+      env.abi_profile,
+      env.topology,
+      env.kernel_sha,
+    ]);
     const rows = group.get(key) ?? [];
     rows.push(result);
     group.set(key, rows);

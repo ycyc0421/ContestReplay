@@ -1,4 +1,10 @@
-import type { NormalizedResult, ResultSubmission, ScoringMode } from './results-schema';
+import {
+  resolveNormalizedEnvironment,
+  type NormalizedEnvironmentKey,
+  type NormalizedResult,
+  type ResultSubmission,
+  type ScoringMode,
+} from './results-schema';
 import { shortId } from './utils';
 
 export function isAcceptedVerdict(verdict: string): boolean {
@@ -300,12 +306,14 @@ export interface ContestBaseline {
   points_known?: boolean;
   total_problems?: number;
   official_run_count: number;
+  environment: NormalizedEnvironmentKey;
 }
 
 export type ConsistencyMismatchCode =
   | 'protocol_mismatch'
   | 'data_version_mismatch'
   | 'contest_revision_mismatch'
+  | 'environment_mismatch'
   | 'unknown_contest';
 
 export interface ConsistencyReason {
@@ -340,6 +348,7 @@ export function extractContestBaselines(officialResults: readonly NormalizedResu
         ...(run.points_known !== undefined ? { points_known: run.points_known } : {}),
         ...(run.total_problems !== undefined ? { total_problems: run.total_problems } : {}),
         official_run_count: 1,
+        environment: resolveNormalizedEnvironment(run),
       });
     } else {
       existing.official_run_count += 1;
@@ -372,7 +381,11 @@ export function verifyRunConsistency(
 
   const reasons: ConsistencyReason[] = [];
 
-  if (run.protocol_sha256 !== baseline.protocol_sha256) {
+  if (
+    run.protocol_sha256 !== baseline.protocol_sha256 ||
+    run.protocol_id !== baseline.protocol_id ||
+    run.protocol_version !== baseline.protocol_version
+  ) {
     reasons.push({
       code: 'protocol_mismatch',
       label: '评测协议摘要不一致',
@@ -396,6 +409,24 @@ export function verifyRunConsistency(
       label: '场次材料修订不一致',
       expected: shortId(baseline.contest_revision),
       actual: shortId(run.contest_revision),
+    });
+  }
+
+  const runEnv = resolveNormalizedEnvironment(run);
+  const baseEnv = baseline.environment;
+  if (
+    runEnv.backend !== baseEnv.backend ||
+    runEnv.abi_profile !== baseEnv.abi_profile ||
+    runEnv.topology !== baseEnv.topology ||
+    runEnv.kernel_sha !== baseEnv.kernel_sha
+  ) {
+    const fmtEnv = (env: NormalizedEnvironmentKey) =>
+      `${env.backend}/${env.abi_profile}/${env.topology}/${env.kernel_sha ? shortId(env.kernel_sha.replace(/^sha256:/, '')) : 'null'}`;
+    reasons.push({
+      code: 'environment_mismatch',
+      label: '执行环境指纹不一致（禁止跨后端/内核/ABI/拓扑混榜）',
+      expected: fmtEnv(baseEnv),
+      actual: fmtEnv(runEnv),
     });
   }
 

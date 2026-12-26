@@ -24,6 +24,7 @@
     "test:web": "vitest run --config web/vite.config.ts",
     "test:e2e": "pnpm build && playwright test",
     "test:docker": "pnpm build && CR_TEST_DOCKER=1 node --test test/docker.test.js",
+    "test:vexelos-m1": "pnpm build && node --test test/vexelos-m1-e2e.test.js",
     "test:codex": "pnpm build && CR_TEST_CODEX=1 node --test test/codex.test.js"
   },
   "dependencies": {

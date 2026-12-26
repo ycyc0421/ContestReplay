@@ -21,6 +21,7 @@ import type { Connections } from './connections.js';
 import { speedTierSchema } from './harnesses.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { protocolDigest, protocolDigestForPreset, protocolForPreset, protocolPresetNames, resolveProtocolPreset } from './protocol.js';
+import type { ExecutorV1 } from './executor/types.js';
 import { runBench } from './run.js';
 
 export { resolveOjAccountPolicy, selectMatchingOjAccounts, type OjAccountPolicyResolution };
@@ -649,6 +650,7 @@ export async function executeJob(
     out: string;
     runId: string;
     signal: AbortSignal;
+    executor?: ExecutorV1;
     store?: Connections;
     ojAccounts?: OjAccounts;
     ojPool?: OjAccountPool;
@@ -667,6 +669,7 @@ export async function executeJob(
     image: job.image,
     infer,
     key,
+    executor: opts.executor,
     ojAccounts: opts.ojAccounts,
     ojPool: opts.ojPool,
   });
