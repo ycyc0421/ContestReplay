@@ -70,12 +70,14 @@ const usage = `Usage:
   cr push-target remove <id> [--json]
   cr push-target test <id> [--json]
   cr mcp [--workspace <dir>] [--base <dir>]
-  cr studio [--workspace <dir>] [--port <number>]`;
+  cr studio [--workspace <dir>] [--port <number>]
+  cr vexel doctor [--json] [--share] [--staging-dir <absolute-path>] [--socket-path <absolute-path>] [--iso <path>] [--rootfs <path>]`;
 const str = { type: 'string' } as const;
 const multiStr = { type: 'string', multiple: true } as const;
 const bool = { type: 'boolean' } as const;
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const print = (data: unknown) => console.log(JSON.stringify(data, null, 2));
+const shareError = (message: string) => message.replace(/\/home\/[^/]+(?=\/|$)/g, '<private>').replace(/\/Users\/[^/]+(?=\/|$)/g, '<private>').replace(/\/var\/home\/[^/]+(?=\/|$)/g, '<private>').replace(/\/run\/user\/\d+(?=\/|$)/g, '<private>').replace(/\/root(?=\/|$)/g, '<private>');
 
 class CliError extends Error {
   constructor(message: string, readonly exitCode: 1 | 2 | 3 | 4 = 1, readonly code = 'error') {
@@ -207,10 +209,11 @@ async function main(args: string[]) {
     group === 'push-target' ||
     group === 'mcp' ||
     (group === 'agent' && (command === 'batch-apply' || command === 'variants')) ||
-    (group === 'contest' && (command === 'batch-import' || command === 'inspect-pdf' || command === 'synth-pdf'));
+    (group === 'contest' && (command === 'batch-import' || command === 'inspect-pdf' || command === 'synth-pdf')) ||
+    (group === 'vexel' && command === 'doctor');
   try {
     if (!group || args.includes('--help') || args.includes('-h') ||
-        (args.length === 1 && ['bench', 'batch', 'run', 'contest', 'agent', 'connection', 'provider', 'schema', 'oj-account', 'push-target'].includes(group))) {
+        (args.length === 1 && ['bench', 'batch', 'run', 'contest', 'agent', 'connection', 'provider', 'schema', 'oj-account', 'push-target', 'vexel'].includes(group))) {
       console.log(usage); return 0;
     }
     if (group === 'bench' && command === 'run') {
@@ -843,6 +846,7 @@ async function main(args: string[]) {
     if (group === 'vexel' && command === 'doctor') {
       const { positionals, values: v } = parseArgs({ args: rest, allowPositionals: true, options: { json: bool, share: bool, 'staging-dir': str, 'socket-path': str, iso: str, rootfs: str } });
       if (positionals.length) throw new CliError(usage, 3, 'validation_error');
+      for (const value of [v['staging-dir'], v['socket-path'], v.iso, v.rootfs]) if (value === '') throw new CliError('Option values must not be empty', 3, 'validation_error');
       const report = await vexelDoctor({ stagingDir: v['staging-dir'], socketPath: v['socket-path'], isoPath: v.iso, rootfsPath: v.rootfs, share: v.share });
       if (v.json) print(report); else console.log(report.checks.map(c => (c.ok ? 'OK ' : 'FAIL ') + c.name + ': ' + c.detail + (c.remedy ? ' — ' + c.remedy : '')).join('\n'));
       return report.ok ? 0 : 1;
@@ -861,7 +865,7 @@ async function main(args: string[]) {
     if (wantsJson && !isMcp) {
       print({ ok: false, error: classified.message, code: classified.code });
     } else {
-      console.error(classified.message);
+      console.error(args.includes('--share') ? shareError(classified.message) : classified.message);
     }
     return classified.exitCode;
   }

@@ -27,6 +27,10 @@ const sessionMemory = z.string().refine(size => {
 }, 'VexelOS session_memory must be 1..4294967295 whole 4096-byte pages');
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const vexelGuestEnvSchema = z.strictObject({
+  LANG: z.enum(['C', 'C.UTF-8', 'POSIX']).optional(), LC_ALL: z.enum(['C', 'C.UTF-8', 'POSIX']).optional(),
+  HOME: z.string().min(1).refine(value => !value.includes('\\0')), TMPDIR: z.string().min(1).refine(value => !value.includes('\\0')),
+}).partial();
 const timeout = z.int().min(1).max(300_000).optional();
 const socketConfig = z.strictObject({
   workspace_exec: z.boolean().optional(),
@@ -287,11 +291,11 @@ export class VexelOsExecutor implements ExecutorV1 {
           (tool_quota_pages ?? 0) > session_quota_pages) {
         throw new Error('VexelOS quota exceeds parent');
       }
-      const envMap = new Map<string, string>(Object.entries(harnessEnvSchema.parse(spec.env ?? {})));
-      if (spec.env !== undefined && envMap.size === 0) {
-        envMap.set('HOME', '/workspace');
-        envMap.set('TMPDIR', '/workspace/.tmp');
-      }
+      const rawEnv = spec.env ?? {};
+      if ('CR_BROKER_FD' in rawEnv) throw new Error('CR_BROKER_FD is host-managed and cannot be passed to VexelOS');
+      const envMap = new Map<string, string>(Object.entries(vexelGuestEnvSchema.parse(rawEnv)));
+      if (!envMap.has('HOME')) envMap.set('HOME', '/workspace');
+      if (!envMap.has('TMPDIR')) envMap.set('TMPDIR', '/workspace/.tmp');
       const env = [...envMap.entries()]
         .flatMap(([key, value]) => value ? [key + '=' + value] : []);
       const attachments = spec.attachments ?? [];

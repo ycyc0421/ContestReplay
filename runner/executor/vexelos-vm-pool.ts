@@ -15,10 +15,12 @@ import {
   type ExecutorPrepareSpec, type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec,
 } from './types.js';
 import { VexelOsExecutor, vexelConfigSchema, type ManagedVexelConfig } from './vexelos-executor.js';
+import { resolveStagingRoot } from '../vexel-doctor.js';
 
 export interface VexelBootDriver {
-  (boot: { args: string[]; directory: string; socketPath: string; signal: AbortSignal }): ChildProcess;
+  (boot: { args: string[]; directory: string; socketPath: string; signal: AbortSignal }): ChildProcess | Promise<ChildProcess>;
 }
+export interface VexelVmPoolOptions { waitForBroker?: boolean; }
 
 const activeVms = new Set<{ emergency: () => void; onFailure: () => void }>();
 
@@ -44,10 +46,12 @@ const bootQemu: VexelBootDriver = ({ args, directory }) => spawn('setpriv', [
 // until the broker owns the UART. Only legacy ISO boots need shell input.
 export async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(config.connect_timeout_ms ?? 15000)]);
-  const output = child.stdout!;
-  const input = child.stdin!;
-  input.on('error', () => input.destroy());
+  const output = child.stdout;
+  if (!output) throw new Error('QEMU driver did not provide stdout for broker readiness');
   let prompt = 'iso_path' in config.managed && config.managed.com1_start_broker;
+  const input = prompt ? child.stdin : undefined;
+  if (prompt && !input) throw new Error('QEMU driver did not provide stdin for legacy broker prompt');
+  input?.on('error', () => input.destroy());
   let tail = '';
   for await (const [bytes] of on(output, 'data', { signal, close: ['end', 'close'] })) {
     tail += bytes.toString('latin1');
@@ -61,7 +65,8 @@ export async function waitForBroker(child: ChildProcess, config: ManagedVexelCon
       prompt = false;
       // Stay below the legacy COM1 UART FIFO size even under TCG.
       for (const chunk of 'exec /bin/vexel_brokerd.elf\n'.match(/.{1,8}/gs)!) {
-        input.write(chunk);
+        if (input?.destroyed) break;
+        input!.write(chunk);
         await delay(15, undefined, { signal });
       }
     }
@@ -82,14 +87,16 @@ async function stage(source: string, destination: string, expected: string, sign
 async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signal: AbortSignal,
                       onFailure: () => void) {
   const { managed } = config;
-  const stagingRoot = managed.staging_dir ?? process.env.CR_VEXELOS_STAGING_DIR ?? tmpdir();
+  const stagingRoot = resolveStagingRoot(managed.staging_dir);
   const directory = await mkdtemp(join(stagingRoot, 'cr-vm-'));
-  const socketDirectory = await mkdtemp(join(tmpdir(), 'cr-vs-'));
-  const socketPath = join(socketDirectory, 'com2.sock');
+  let socketDirectory: string | undefined;
   try {
+    socketDirectory = await mkdtemp(join(tmpdir().length + 20 <= 80 ? tmpdir() : '/tmp', 'cr-vs-'));
+    const socketPath = join(socketDirectory, 'com2.sock');
+    if (Buffer.byteLength(socketPath) > 107) throw new Error('VexelOS UDS path exceeds Linux sun_path limit');
     const args = ['-machine', 'q35,accel=' + managed.accel, '-m', '512M', '-smp', '4',
       '-display', 'none', '-monitor', 'none', '-no-reboot', '-nic', 'none',
-      '-serial', 'stdio', '-chardev', 'socket,id=mux,path=' + socketPath + ',server=on,wait=off',
+      '-serial', 'stdio', '-chardev', 'socket,id=mux,path=' + socketPath.replaceAll(',', ',,') + ',server=on,wait=off',
       '-device', 'isa-serial,chardev=mux,iobase=0x2f8,irq=3',
       '-drive', 'id=root,file=root.img,format=raw,if=none', '-device', 'ide-hd,drive=root,bus=ide.0'];
     if ('iso_path' in managed) {
@@ -106,11 +113,11 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
     }
     await stage(managed.rootfs_path, join(directory, 'root.img'), config.rootfs_sha, signal);
     signal.throwIfAborted();
-    const child = driver({ args, directory, socketPath, signal });
+    const child = await driver({ args, directory, socketPath, signal });
     const emergency = () => {
       child.kill('SIGKILL');
-      rmSync(directory, { recursive: true, force: true });
-      rmSync(socketDirectory, { recursive: true, force: true });
+      try { rmSync(directory, { recursive: true, force: true }); } catch {}
+      try { rmSync(socketDirectory!, { recursive: true, force: true }); } catch {}
     };
     const hooks = { emergency, onFailure };
     activeVms.add(hooks);
@@ -138,8 +145,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         const timer = setTimeout(() => child.kill('SIGKILL'), managed.shutdown_grace_ms ?? 2000);
         try {
           await exited;
-          await rm(directory, { recursive: true, force: true });
-          await rm(socketDirectory, { recursive: true, force: true });
+          const cleaned = await Promise.allSettled([rm(directory, { recursive: true, force: true }), rm(socketDirectory!, { recursive: true, force: true })]);
+          const failure = cleaned.find(item => item.status === 'rejected'); if (failure?.status === 'rejected') throw failure.reason;
         } finally {
           clearTimeout(timer);
           activeVms.delete(hooks);
@@ -151,8 +158,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
       },
     };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
-    await rm(socketDirectory, { recursive: true, force: true });
+    const cleaned = await Promise.allSettled([rm(directory, { recursive: true, force: true }), socketDirectory ? rm(socketDirectory, { recursive: true, force: true }) : Promise.resolve()]);
+    const failure = cleaned.find(item => item.status === 'rejected'); if (failure?.status === 'rejected') throw failure.reason;
     throw error;
   }
 }
@@ -168,7 +175,7 @@ class Vm {
   users = 0;
   capacity = 1;
 
-  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => Promise<void>) {
+  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => Promise<void>, private readonly options: VexelVmPoolOptions = {}) {
     const { managed, ...external } = config;
     const failed = () => {
       if (this.stopping) return;
@@ -179,7 +186,7 @@ class Vm {
     this.ready = this.processReady.then(async ({ socketPath, child }) => {
       this.child = child;
       this.shutdown.signal.throwIfAborted();
-      if (driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
+      if (this.options.waitForBroker ?? driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
       this.executor = new VexelOsExecutor({ ...external, socket_path: socketPath }, {
         teardownVm: () => retire(this),
         onFatal: () => retire(this),
@@ -205,7 +212,7 @@ type PoolInput = Extract<z.input<typeof vexelConfigSchema>, { managed: unknown }
 function parseManagedConfig(input: PoolInput) {
   const config = vexelConfigSchema.parse(input);
   if (!('managed' in config)) throw new Error('Managed boot required');
-  return config;
+  return { ...config, managed: { ...config.managed, staging_dir: resolveStagingRoot(config.managed.staging_dir) } };
 }
 
 /** One shared boot per locked configuration, or one independent boot per dedicated run. */
@@ -230,7 +237,7 @@ export class VexelVmPool implements ExecutorV1 {
   private closed = false;
   private cleanupFailure?: SandboxCleanupError;
 
-  constructor(input: PoolInput, private readonly driver: VexelBootDriver = bootQemu) {
+  constructor(input: PoolInput, private readonly driver: VexelBootDriver = bootQemu, private readonly options: VexelVmPoolOptions = {}) {
     this.config = parseManagedConfig(input);
   }
 
@@ -257,7 +264,7 @@ export class VexelVmPool implements ExecutorV1 {
       if (this.cleanupFailure) throw this.cleanupFailure;
       let vm = this.shared;
       if (!vm) {
-        vm = new Vm(this.config, this.driver, this.retire);
+        vm = new Vm(this.config, this.driver, this.retire, this.options);
         this.machines.add(vm);
         if (this.config.topology === 'shared_vm_multi_domain') this.shared = vm;
       }

@@ -56,7 +56,10 @@ async function setup(t, overrides = {}, options = {}) {
 
 async function prepare(guest, id = 1n, { pages = 32768, env } = {}) {
   const req = JSON.parse(await guest.read(M.SESSION_PREPARE, 0n));
-  assert.deepEqual(req.env, env);
+  const expectedEnv = [...(env ?? [])];
+  if (!expectedEnv.some(value => value.startsWith('HOME='))) expectedEnv.push('HOME=/workspace');
+  if (!expectedEnv.some(value => value.startsWith('TMPDIR='))) expectedEnv.push('TMPDIR=/workspace/.tmp');
+  assert.deepEqual(req.env, expectedEnv);
   assert.equal(req.session_quota_pages, pages);
   guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1 }));
   const file = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, id));
