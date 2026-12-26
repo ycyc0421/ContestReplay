@@ -7,7 +7,7 @@ import { BrokerFrameDecoder, encodeBrokerFrame } from './broker-fd.js';
 import { VXCR_MAX_FRAME_PAYLOAD_BYTES, VXCR_MAX_REASSEMBLED_BYTES } from './types.js';
 import {
   RECEIPT_FLAG_ABORTED, VXCR_FLAG_ACK_REQ, VXCR_FLAG_STREAM_CHUNK, VXCR_FLAG_STREAM_EOF, VXCR_MSG_TYPE as M,
-  VxCrChunkReassembler, VxCrProtocolError, decodeReceiptSnapshotV1, encodeInputFilePutPayload,
+  VXCR_MAX_INPUT_PATH_BYTES, VxCrChunkReassembler, VxCrProtocolError, decodeReceiptSnapshotV1, encodeInputFilePutPayload,
   encodeVxCrFrame, encodeVxCrFrameAck,
   type ReceiptSnapshotV1, type ReassembledVxCrMessage, type VxCrMsgType,
 } from './vexelos-codec.js';
@@ -35,13 +35,18 @@ const helloReply = z.object({
   v: z.literal(1), boot_id: z.string(), boot_id_u64: domain,
   abi_profile: z.literal('vexelos-x86_64-musl-abi-v1'),
   clock_khz: z.int().positive(), clock_calibrated: z.boolean(),
+  min_session_quota_pages: z.uint32().positive().default(16),
   max_session_quota_pages: z.uint32().positive().default(32768),
-  max_sessions: z.uint32().positive().default(4),
+  max_sessions: z.uint32().positive().optional(),
   max_input_files: z.uint32().positive().default(16),
-  max_input_path_bytes: z.uint32().positive().default(90),
+  max_input_path_bytes: z.uint32().positive().max(VXCR_MAX_INPUT_PATH_BYTES).default(90),
   workspace_exec_supported: z.boolean().default(false),
-  max_concurrent_sessions: z.int().positive(), capabilities: z.array(z.string()),
-});
+  max_concurrent_sessions: z.uint32().positive(), capabilities: z.array(z.string()),
+}).refine(reply => reply.min_session_quota_pages <= reply.max_session_quota_pages,
+  'Invalid HELLO_ACK session quota range').transform(reply => ({
+  ...reply,
+  max_sessions: Math.min(reply.max_sessions ?? reply.max_concurrent_sessions, reply.max_concurrent_sessions),
+}));
 const ok = z.literal(true);
 const prepared = z.object({ ok, session_domain_id: domain, wt_id: domain });
 const started = z.object({ ok, session_domain_id: domain, pid: z.int().positive() });
@@ -473,16 +478,19 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 
   async prepareSession(req: VxCrPrepareRequest) {
     const request = prepareRequest.parse(req);
-    if (request.workspace_exec && !this.limits?.workspace_exec_supported) {
+    if (!this.limits) throw new VxCrProtocolError('HELLO required');
+    if (request.workspace_exec && !this.limits.workspace_exec_supported) {
       throw new VxCrRequestError('Guest lacks workspace_exec_supported');
     }
-    if (this.limits && Math.max(request.session_quota_pages ?? 0, request.tool_quota_pages ?? 0) >
+    if (request.session_quota_pages !== undefined && request.session_quota_pages < this.limits.min_session_quota_pages) {
+      throw new VxCrRequestError('Below min_session_quota_pages');
+    }
+    if (Math.max(request.session_quota_pages ?? 0, request.tool_quota_pages ?? 0) >
         this.limits.max_session_quota_pages) {
       throw new VxCrRequestError('Exceeded max_session_quota_pages');
     }
     const payload = Buffer.from(JSON.stringify(request));
-    if (this.limits && this.domains.size + this.allocating >=
-        Math.min(this.limits.max_sessions, this.limits.max_concurrent_sessions)) {
+    if (this.domains.size + this.allocating >= this.limits.max_sessions) {
       throw new VxCrRequestError('Exceeded max_sessions');
     }
     this.allocating++;
@@ -496,9 +504,10 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   async putInputFile(id: bigint, relPath: string, data: Uint8Array, mode?: number) {
-    const payload = encodeInputFilePutPayload(relPath, data, mode);
+    if (!this.limits) throw new VxCrProtocolError('HELLO required');
+    const payload = encodeInputFilePutPayload(relPath, data, mode, this.limits.max_input_path_bytes);
     const count = this.inputCounts.get(id) ?? 0;
-    if (this.limits && (count >= this.limits.max_input_files || Buffer.byteLength(relPath) > this.limits.max_input_path_bytes)) {
+    if (count >= this.limits.max_input_files) {
       throw new VxCrRequestError('Exceeded VXCR input limits');
     }
     this.inputCounts.set(id, count + 1);

@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   VexelVmPool, VXCR_MSG_TYPE as M, decodeInputFilePutPayload, environmentAntiMixingKey,
-  selectExecutor, connectVxCrUnixSocket,
+  selectExecutor, connectVxCrUnixSocket, SandboxCleanupError, encodeInputFilePutPayload,
 } from '../dist/executor/index.js';
 import { makePlan, verifyJob } from '../dist/plan.js';
 import { Guest, helloAck, json } from './vxcr-guest.js';
@@ -44,9 +44,10 @@ async function fixture(t, overrides = {}, extensions = {}) {
       const [socket] = await once(server, 'connection');
       const guest = new Guest(socket);
       await guest.read(M.HELLO_REQ, 0n);
-      const fields = JSON.stringify(extensions);
-      guest.send(M.HELLO_ACK, 0n, fields === '{}' ? helloAck :
-        Buffer.from(fields.slice(0, -1) + ',' + helloAck.toString().slice(1)));
+      // Preserve the original uint64 boot token without a JSON number round trip.
+      const fields = JSON.stringify({ max_concurrent_sessions: 4, ...extensions });
+      const body = helloAck.toString().replace('"max_concurrent_sessions":4', fields.slice(1, -1));
+      guest.send(M.HELLO_ACK, 0n, Buffer.from(body));
       return guest;
     })();
     boots.push({ directory, args, guest, child, server });
@@ -175,6 +176,8 @@ test('v1 defaults and v1.1 reject unsupported exec, quota and files before alloc
   await guest.read(M.HELLO_REQ, 0n);
   guest.send(M.HELLO_ACK, 0n, helloAck);
   const limits = await hello;
+  assert.equal(limits.min_session_quota_pages, 16);
+  await assert.rejects(host.prepareSession({ session_quota_pages: 15 }), /min_session_quota_pages/);
   assert.deepEqual([limits.max_session_quota_pages, limits.max_sessions, limits.max_input_files,
     limits.max_input_path_bytes, limits.workspace_exec_supported], [32768, 4, 16, 90, false]);
   await assert.rejects(host.prepareSession({ workspace_exec: true }), /workspace_exec_supported/);
@@ -184,7 +187,7 @@ test('v1 defaults and v1.1 reject unsupported exec, quota and files before alloc
   for (const extension of [{ max_input_files: 1 }, { max_input_path_bytes: 8 }]) {
     const fixture2 = await fixture(t, {}, extension);
     await assert.rejects(fixture2.pool.prepare({ ...spec, attachments: [{ name: 'x', bytes: Buffer.alloc(1) }] }, t.signal),
-      /input limits/);
+      /max_input_files|INPUT_FILE_PUT relative path/);
   }
 });
 
@@ -282,4 +285,130 @@ test('failed spawn without a PID releases staged files', { timeout: 5000 }, asyn
   await assert.rejects(pool.prepare(spec, t.signal));
   await pool.close();
   assert.equal(existsSync(dir), false);
+});
+
+test('v1.1 negotiates 256 MiB, eight slots and 17 inputs with a longer UTF-8 path', { timeout: 5000 }, async t => {
+  const { pool, peer } = await fixture(t, { topology: 'shared_vm_multi_domain', session_memory: '256m' }, {
+    max_session_quota_pages: 65536, max_concurrent_sessions: 8, max_input_files: 17, max_input_path_bytes: 96,
+  });
+  assert.equal((await pool.describe()).capabilities.max_concurrent_sessions, 8);
+  const guest = await peer();
+  const attachments = Array.from({ length: 16 }, (_, i) => ({
+    name: i === 0 ? '题'.repeat(28) : String(i), bytes: Buffer.from([i]),
+  }));
+  const pending = pool.prepare({
+    ...spec, attachments, resource_limits: { ...spec.resource_limits, memory: '256m' },
+  }, t.signal);
+  assert.equal((await allocate(guest)).session_quota_pages, 65536);
+  for (const { name, bytes } of attachments) {
+    const payload = await guest.read(M.INPUT_FILE_PUT, 1n);
+    const file = decodeInputFilePutPayload(payload, 96);
+    assert.equal(file.relPath, 'attachments/' + name);
+    assert.deepEqual(file.data, bytes);
+    guest.send(M.INPUT_FILE_PUT_ACK, 1n, json({ ok: true, bytes: bytes.length }));
+  }
+  const { handle, fingerprint } = await pending;
+  assert.equal(fingerprint.resource_limits.session_memory, '256m');
+  await finish(pool, guest, handle);
+});
+
+test('M2-C quota floor, conflicting slot counts and malformed guest limits fail closed', { timeout: 5000 }, async t => {
+  const { pool, peer } = await fixture(t, { topology: 'shared_vm_multi_domain' }, {
+    min_session_quota_pages: 32, max_session_quota_pages: 32768, max_concurrent_sessions: 4, max_sessions: 8,
+  });
+  assert.equal((await pool.describe()).capabilities.max_concurrent_sessions, 4);
+  const guest = await peer();
+  const before = guest.stream.bytesRead;
+  await assert.rejects(pool.prepare({
+    ...spec, resource_limits: { ...spec.resource_limits, session_memory: '64k' },
+  }, t.signal), /min_session_quota_pages/);
+  assert.equal(guest.stream.bytesRead, before);
+  for (const invalid of [
+    { min_session_quota_pages: 33, max_session_quota_pages: 32 },
+    { max_input_path_bytes: 65536 },
+  ]) {
+    const bad = await fixture(t, {}, invalid);
+    await assert.rejects(bad.pool.describe(), /Invalid HELLO_ACK|65535/);
+    assert.equal(existsSync(bad.boots[0].directory), false);
+  }
+});
+
+test('INPUT_FILE_PUT path limits preserve v1 defaults and uint16 length encoding', () => {
+  const longest = 'a'.repeat(65535);
+  const data = Buffer.from('x');
+  assert.throws(() => encodeInputFilePutPayload(longest, data), /relative path/);
+  const wire = encodeInputFilePutPayload(longest, data, 0o444, 65535);
+  assert.equal(decodeInputFilePutPayload(wire, 65535).relPath, longest);
+  assert.throws(() => encodeInputFilePutPayload('a', data, 0o444, 65536), /relative path/);
+  assert.throws(() => encodeInputFilePutPayload(longest + 'x', data, 0o444, 65535), /relative path/);
+});
+
+test('ISO boots select default or configured OVMF firmware without extra drive options', { timeout: 5000 }, async t => {
+  const { config, boots, driver } = await fixture(t);
+  const { kernel_path, rootfs_path } = config.managed;
+  for (const ovmf_code_path of [undefined, '/opt/firmware,local/OVMF.fd']) {
+    const pool = new VexelVmPool({
+      ...config, managed: { iso_path: kernel_path, rootfs_path, ovmf_code_path },
+    }, driver);
+    await pool.describe();
+    const expected = ovmf_code_path ? '/opt/firmware,,local/OVMF.fd' : '/usr/share/OVMF/OVMF_CODE_4M.fd';
+    assert.ok(boots.at(-1).args.includes('if=pflash,unit=0,format=raw,file=' + expected + ',readonly=on'));
+    await pool.close();
+  }
+});
+
+test('concurrent destroy shares the RPC and waits through dedicated VM stop', { timeout: 5000 }, async t => {
+  const { pool, peer, boots } = await fixture(t);
+  const pending = pool.prepare(spec, t.signal);
+  const guest = await peer();
+  await allocate(guest);
+  const { handle } = await pending;
+  const [vm] = pool.machines;
+  const stopping = Promise.withResolvers();
+  const proceed = Promise.withResolvers();
+  const stop = vm.stop.bind(vm);
+  const tracked = t.mock.method(vm, 'stop', async () => {
+    stopping.resolve();
+    await proceed.promise;
+    await stop();
+  });
+  const first = pool.destroy(handle);
+  try {
+    assert.equal(pool.destroy({ ...handle }), first);
+    await guest.read(M.SESSION_DESTROY, 1n);
+    guest.send(M.DESTROY_CONFIRMED, 1n, ok);
+    await stopping.promise;
+    assert.equal(pool.destroy(handle), first);
+    assert.equal(existsSync(boots[0].directory), true);
+  } finally {
+    proceed.resolve();
+  }
+  const result = await first;
+  assert.equal(existsSync(boots[0].directory), false);
+  assert.deepEqual(await pool.destroy(handle), result);
+  assert.equal(tracked.mock.callCount(), 1);
+});
+
+test('failed stop after ambiguous staging preserves SandboxCleanupError and uncertain lease', { timeout: 5000 }, async t => {
+  const { config, driver, peer } = await fixture(t);
+  const pool = new VexelVmPool(config, driver);
+  let lease;
+  const pending = pool.prepare({ ...spec, on_allocated: handle => { lease = handle; } }, t.signal);
+  const guest = await peer();
+  const [vm] = pool.machines;
+  const stop = vm.stop.bind(vm);
+  const cause = new Error('unconfirmed VM stop');
+  t.mock.method(vm, 'stop', async () => {
+    await stop();
+    throw cause;
+  });
+  await guest.read(M.SESSION_PREPARE, 0n);
+  guest.send(M.SESSION_PREPARE, 1n, json({ ok: true, session_domain_id: 1, wt_id: 1 }));
+  await guest.read(M.INPUT_FILE_PUT, 1n);
+  guest.stream.destroy();
+  await assert.rejects(pending, error => error instanceof SandboxCleanupError && error.cause === cause);
+  const recovered = await pool.reconcile({ mode: 'workspace', run_ids: [lease.run_id], handles: [lease] }, t.signal);
+  assert.equal(recovered.results[0].status, 'uncertain');
+  await assert.rejects(pool.prepare({ ...spec, run_id: 'next' }, t.signal), SandboxCleanupError);
+  await assert.rejects(pool.close(), SandboxCleanupError);
 });

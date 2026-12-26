@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import type { z } from 'zod';
 import { canonical } from '../serialization.js';
 import {
-  SandboxCleanupError, type ExecutionHandle, type ExecutorDescription, type ExecutorEventsOptions,
+  SandboxCleanupError, type ExecutionHandle, type ExecutorDescription, type ExecutorDestroyResult, type ExecutorEventsOptions,
   type ExecutorPrepareSpec, type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec,
 } from './types.js';
 import { VexelOsExecutor, vexelConfigSchema, type ManagedVexelConfig } from './vexelos-executor.js';
@@ -78,7 +78,9 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
       '-drive', 'id=root,file=root.img,format=raw,if=none', '-device', 'ide-hd,drive=root,bus=ide.0'];
     if ('iso_path' in managed) {
       await stage(managed.iso_path, join(directory, 'boot.iso'), config.kernel_sha, signal);
-      args.push('-drive', 'if=pflash,unit=0,format=raw,file=/usr/share/OVMF/OVMF_CODE_4M.fd,readonly=on',
+      const firmware = managed.ovmf_code_path ?? '/usr/share/OVMF/OVMF_CODE_4M.fd';
+      // QEMU escapes literal commas in -drive values by doubling them.
+      args.push('-drive', 'if=pflash,unit=0,format=raw,file=' + firmware.replaceAll(',', ',,') + ',readonly=on',
         '-cdrom', 'boot.iso');
     } else {
       await stage(managed.kernel_path, join(directory, 'kernel'), config.kernel_sha, signal);
@@ -140,7 +142,7 @@ class Vm {
   users = 0;
   capacity = 1;
 
-  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => void) {
+  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => Promise<void>) {
     const { managed, ...external } = config;
     const failed = () => {
       if (this.stopping) return;
@@ -153,7 +155,7 @@ class Vm {
       this.shutdown.signal.throwIfAborted();
       if (driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
       this.executor = new VexelOsExecutor({ ...external, socket_path: socketPath }, {
-        teardownVm: () => this.stop(),
+        teardownVm: () => retire(this),
         onFatal: () => retire(this),
       });
       const description = await this.executor.describe(this.shutdown.signal);
@@ -162,17 +164,13 @@ class Vm {
     });
   }
 
-  stop() {
-    return this.stopping ??= Promise.resolve().then(async () => {
-      clearTimeout(this.idle);
-      this.shutdown.abort();
-      this.executor?.backendExited();
-      this.executor?.close();
-      const vm = await this.processReady.catch(() => undefined);
-      await vm?.stop();
-    }).catch(cause => {
-      throw new SandboxCleanupError(cause);
-    });
+  async stop() {
+    clearTimeout(this.idle);
+    this.shutdown.abort();
+    this.executor?.backendExited();
+    this.executor?.close();
+    const vm = await this.processReady.catch(() => undefined);
+    await vm?.stop();
   }
 }
 
@@ -192,6 +190,7 @@ export class VexelVmPool implements ExecutorV1 {
   private readonly machines = new Set<Vm>();
   private readonly runs = new Map<string, Vm>();
   private readonly pending = new Set<string>();
+  private readonly destroying = new Map<string, Promise<ExecutorDestroyResult>>();
   private readonly destroyed = new Map<string, string>();
   private readonly changes = new EventEmitter().setMaxListeners(0);
   private shared?: Vm;
@@ -205,13 +204,19 @@ export class VexelVmPool implements ExecutorV1 {
   }
 
   private retire = (vm: Vm) => {
-    if (vm.stopping) return;
-    void vm.stop().then(() => {
+    if (vm.stopping) return vm.stopping;
+    // Publish a single confirmation before closing the transport: the
+    // blast-radius coordinator may request teardown again during stop().
+    vm.stopping = Promise.resolve().then(() => vm.stop()).catch(cause => {
+      this.cleanupFailure = cause instanceof SandboxCleanupError ? cause : new SandboxCleanupError(cause);
+      throw this.cleanupFailure;
+    });
+    void vm.stopping.then(() => {
       this.machines.delete(vm);
       if (this.shared === vm) this.shared = undefined;
-    }, cause => {
-      this.cleanupFailure = new SandboxCleanupError(cause);
-    }).finally(() => this.changes.emit('change'));
+      this.changes.emit('change');
+    }, () => this.changes.emit('change'));
+    return vm.stopping;
   };
 
   private async acquire(signal: AbortSignal) {
@@ -293,13 +298,13 @@ export class VexelVmPool implements ExecutorV1 {
         this.runs.set(spec.run_id, vm);
         return prepared;
       } catch (error) {
-        if (error instanceof SandboxCleanupError) this.retire(vm);
+        const ambiguous = error instanceof SandboxCleanupError;
+        if (ambiguous) this.retire(vm);
+        // A failed stop must escape as SandboxCleanupError before the lease
+        // can be confirmed or the original preparation error unwrapped.
         await this.release(vm);
-        // Inner prepare destroys a partially staged domain before rejecting.
-        // Ambiguous allocations are covered by the full VM stop above.
         if (allocated) this.confirmDestroyed(allocated);
-        if (error instanceof SandboxCleanupError) throw error.cause;
-        throw error;
+        throw ambiguous ? error.cause : error;
       }
     } finally {
       this.pending.delete(spec.run_id);
@@ -325,10 +330,18 @@ export class VexelVmPool implements ExecutorV1 {
     return this.owner(handle).executor.collect(handle, signal);
   }
 
-  async destroy(handle: ExecutionHandle) {
+  destroy(handle: ExecutionHandle): Promise<ExecutorDestroyResult> {
     const key = canonical(handle);
+    const pending = this.destroying.get(key);
+    if (pending) return pending;
     const previous = this.destroyed.get(key);
-    if (previous) return { handle, confirmed: true, destroyed_at: previous };
+    if (previous) return Promise.resolve({ handle, confirmed: true, destroyed_at: previous });
+    const cleanup = this.destroyOnce(handle).finally(() => this.destroying.delete(key));
+    this.destroying.set(key, cleanup);
+    return cleanup;
+  }
+
+  private async destroyOnce(handle: ExecutionHandle) {
     const vm = this.owner(handle);
     try {
       await vm.executor.destroy(handle);
@@ -336,11 +349,8 @@ export class VexelVmPool implements ExecutorV1 {
       if (!(error instanceof SandboxCleanupError)) throw error;
       this.retire(vm);
     }
-    if (this.runs.get(handle.run_id) === vm) {
-      this.runs.delete(handle.run_id);
-      await this.release(vm);
-    }
-    await vm.stopping;
+    this.runs.delete(handle.run_id);
+    await this.release(vm);
     return this.confirmDestroyed(handle);
   }
 
@@ -377,9 +387,6 @@ export class VexelVmPool implements ExecutorV1 {
     const key = canonical(this.config);
     if (VexelVmPool.pools.get(key) === this) VexelVmPool.pools.delete(key);
     this.changes.emit('change');
-    await Promise.all([...this.machines].map(vm => {
-      this.retire(vm);
-      return vm.stop();
-    }));
+    await Promise.all([...this.machines].map(this.retire));
   }
 }

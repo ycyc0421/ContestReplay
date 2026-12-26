@@ -9,7 +9,7 @@ import {
   type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec, type StartedExecution,
 } from './types.js';
 import { buildCrashTelemetryProjection, type TelemetryProjectionV1 } from './telemetry.js';
-import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, validateInputPath, VxCrProtocolError } from './vexelos-codec.js';
+import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, validateInputPath, VXCR_MAX_INPUT_PATH_BYTES, VxCrProtocolError } from './vexelos-codec.js';
 import { connectVxCrUnixSocket, VxCrRequestError, type VxCrTransport } from './vexelos-transport.js';
 
 function pages(size: string) {
@@ -23,8 +23,8 @@ function pages(size: string) {
 const memoryPages = z.string().transform(pages).pipe(z.uint32().positive());
 const sessionMemory = z.string().refine(size => {
   const count = pages(size);
-  return Number.isInteger(count) && count >= 16 && count <= 32_768;
-}, 'VexelOS session_memory must be 16..32768 whole 4096-byte pages');
+  return Number.isInteger(count) && count >= 1 && count <= 0xffff_ffff;
+}, 'VexelOS session_memory must be 1..4294967295 whole 4096-byte pages');
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const timeout = z.int().min(1).max(300_000).optional();
@@ -54,7 +54,11 @@ const bootOptions = z.strictObject({
 });
 const managedConfig = socketConfig.omit({ socket_path: true }).extend({
   managed: z.union([
-    bootOptions.extend({ iso_path: absolutePath, com1_start_broker: z.boolean().optional() }),
+    bootOptions.extend({
+      iso_path: absolutePath,
+      ovmf_code_path: absolutePath.optional(),
+      com1_start_broker: z.boolean().optional(),
+    }),
     bootOptions.extend({
       kernel_path: absolutePath,
       kernel_cmdline: z.string().max(2048).regex(/^[^\0]*$/).optional(),
@@ -241,7 +245,7 @@ export class VexelOsExecutor implements ExecutorV1 {
           multi_session_shared_host: shared, execution_receipt_v1: true, domain_cpu_stats_v1: true,
           host_cpu_steal: false, reconcile_after_restart: hello.capabilities.includes('reconcile_after_restart'),
           broker_fd_v1: true, uds_channels: false, graceful_stop_signal: false, session_archive_stream: false,
-          max_concurrent_sessions: shared ? Math.min(hello.max_sessions, hello.max_concurrent_sessions) : 1,
+          max_concurrent_sessions: shared ? hello.max_sessions : 1,
         },
       };
     } finally {
@@ -285,29 +289,32 @@ export class VexelOsExecutor implements ExecutorV1 {
       const env = Object.entries(harnessEnvSchema.parse(spec.env ?? {}))
         .flatMap(([key, value]) => value ? [key + '=' + value] : []);
       const attachments = spec.attachments ?? [];
-      if (1 + attachments.length > 16) throw new Error('VXCR M1 allows at most 16 input files including problems.pdf');
       const files = [
         { name: 'problems.pdf', bytes: await readFile(spec.pdf_path, { signal }) },
         ...attachments.map(file => ({ ...file, name: 'attachments/' + file.name })),
       ];
       for (const file of files) {
-        validateInputPath(file.name);
+        validateInputPath(file.name, VXCR_MAX_INPUT_PATH_BYTES);
         if (38 + Buffer.byteLength(file.name) + file.bytes.length > VXCR_MAX_REASSEMBLED_BYTES) {
-          throw new Error('VXCR M1 input exceeds logical message size');
+          throw new Error('VXCR input exceeds logical message size');
         }
       }
       signal.throwIfAborted();
       const connection = await this.acquire(signal);
       const { hello, transport } = connection;
       signal.throwIfAborted();
-      if (this.sessions.size + this.preparing.size > Math.min(hello.max_sessions, hello.max_concurrent_sessions)) {
+      if (this.sessions.size + this.preparing.size > hello.max_sessions) {
         throw new Error('VexelOS unavailable');
       }
-      if (files.length > hello.max_input_files || files.some(file => Buffer.byteLength(file.name) > hello.max_input_path_bytes)) {
-        throw new VxCrRequestError('Exceeded HELLO_ACK input limits');
+      if (files.length > hello.max_input_files) {
+        throw new VxCrRequestError('Exceeded HELLO_ACK max_input_files');
+      }
+      for (const file of files) validateInputPath(file.name, hello.max_input_path_bytes);
+      if (session_quota_pages < hello.min_session_quota_pages) {
+        throw new VxCrRequestError('VexelOS session_memory below HELLO_ACK min_session_quota_pages');
       }
       if (session_quota_pages > hello.max_session_quota_pages) {
-        throw new Error('VexelOS session_memory exceeds HELLO_ACK max_session_quota_pages');
+        throw new VxCrRequestError('VexelOS session_memory exceeds HELLO_ACK max_session_quota_pages');
       }
       const fingerprint = computeEnvironmentFingerprint({
         backend: config.backend, backend_version: config.backend_version, abi_profile: hello.abi_profile,

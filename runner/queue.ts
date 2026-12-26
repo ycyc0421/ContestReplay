@@ -11,7 +11,12 @@ import type { ExecutorV1 } from './executor/types.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { checkRuntime, chunkGroupIdSchema, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
 import { readRunProgress } from './progress.js';
+import { canonical } from './serialization.js';
 import type { PushDispatcher } from './push.js';
+
+function vmKey(spec: Extract<PlanJob['execution'], { backend: 'vexelos-vm' }>) {
+  return 'socket_path' in spec ? spec.socket_path : canonical(spec);
+}
 
 const idSchema = z.uuid();
 export const MAX_BATCH_BYTES = 64 * 1024 * 1024;
@@ -402,7 +407,7 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       const spec = job.execution;
       if (spec?.backend !== 'vexelos-vm') continue;
       if ('socket_path' in spec && spec.topology === 'vm_1to1' && concurrency > 1) throw new Error('Dedicated VM requires concurrency 1');
-      const key = 'socket_path' in spec ? spec.socket_path : JSON.stringify(spec);
+      const key = vmKey(spec);
       executors.set(key, selectExecutor(spec, executors.get(key) ?? options.executor));
     }
     if (options.concurrency !== undefined && batch.concurrency !== concurrency) {
@@ -635,7 +640,7 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
               runId,
               signal: subscribed,
               executor: planJob.execution?.backend === 'vexelos-vm'
-                ? executors.get('socket_path' in planJob.execution ? planJob.execution.socket_path : JSON.stringify(planJob.execution)) : options.executor,
+                ? executors.get(vmKey(planJob.execution)) : options.executor,
               store: options.store,
               ojAccounts,
               ojPool,
