@@ -48,7 +48,7 @@ const helloReply = z.object({
   max_sessions: Math.min(reply.max_sessions ?? reply.max_concurrent_sessions, reply.max_concurrent_sessions),
 }));
 const ok = z.literal(true);
-const prepared = z.object({ ok, session_domain_id: domain, wt_id: domain });
+const prepared = z.object({ ok, session_domain_id: domain, wt_id: domain, workspace_exec: z.boolean().optional() });
 const started = z.object({ ok, session_domain_id: domain, pid: z.int().positive() });
 const cancelled = z.object({ ok, session_domain_id: domain, aborted: z.boolean(), orphans_reaped: z.uint32() });
 const destroyed = z.object({
@@ -118,18 +118,22 @@ class M1MockAgentAdapter {
     const request = z.looseObject({ op: z.string(), params: z.unknown() }).parse(body);
     const { op, params } = request;
     if (op === 'model.infer') {
-      const { prompt, max_tokens } = z.strictObject({ prompt: z.string(), max_tokens: z.int() }).parse(params);
+      if (params !== null && typeof params === 'object' && !Array.isArray(params) &&
+          Object.hasOwn(params, 'messages')) return frame;
+      const legacy = z.strictObject({ prompt: z.string(), max_tokens: z.int() }).parse(params);
       return encodeBrokerFrame({ ...request, params: {
-        messages: [{ role: 'user', content: prompt }], max_output_tokens: max_tokens,
+        messages: [{ role: 'user', content: legacy.prompt }], max_output_tokens: legacy.max_tokens,
       } });
     }
     if (op === 'judge.status' && this.submissionId) {
-      z.strictObject({ submission_id: z.literal('sub-1') }).parse(params);
-      return encodeBrokerFrame({ ...request, params: { submission_id: this.submissionId } });
+      const legacy = z.strictObject({ submission_id: z.literal('sub-1') }).safeParse(params);
+      if (legacy.success) return encodeBrokerFrame({ ...request, params: { submission_id: this.submissionId } });
+      return frame;
     }
     if (op === 'contest.finish') {
-      z.strictObject({ summary: z.string() }).parse(params);
-      return encodeBrokerFrame({ ...request, params: {} });
+      const legacy = z.strictObject({ summary: z.string() }).safeParse(params);
+      if (legacy.success) return encodeBrokerFrame({ ...request, params: {} });
+      return frame;
     }
     return frame;
   }
@@ -423,7 +427,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   private rpc<T>(id: bigint, type: VxCrMsgType, replyType: VxCrMsgType, schema: z.ZodType<T>,
-                 payload: Buffer = Buffer.from('{}')): Promise<T> {
+                 payload: Buffer = Buffer.from('{}'), validate?: (value: T) => void): Promise<T> {
     if (payload.length > VXCR_MAX_REASSEMBLED_BYTES) {
       return Promise.reject(new VxCrRequestError('VXCR message overflow'));
     }
@@ -454,6 +458,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
           throw new VxCrRequestError('VXCR request failed: ' + error.data.error);
         }
         const value = schema.parse(body);
+        validate?.(value);
         if (type === M.HELLO_REQ) this.ready = true;
         return value;
       } catch (err) {
@@ -477,7 +482,13 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   async prepareSession(req: VxCrPrepareRequest) {
-    const request = prepareRequest.parse(req);
+    let request: VxCrPrepareRequest;
+    try {
+      request = prepareRequest.parse(req);
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    }
     if (!this.limits) throw new VxCrProtocolError('HELLO required');
     if (request.workspace_exec && !this.limits.workspace_exec_supported) {
       throw new VxCrRequestError('Guest lacks workspace_exec_supported');
@@ -495,7 +506,12 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     }
     this.allocating++;
     try {
-      const allocation = await this.rpc(0n, M.SESSION_PREPARE, M.SESSION_PREPARE, prepared, payload);
+      const allocation = await this.rpc(0n, M.SESSION_PREPARE, M.SESSION_PREPARE, prepared, payload,
+        value => {
+          if ((value.workspace_exec ?? false) !== Boolean(request.workspace_exec)) {
+            throw new VxCrProtocolError('SESSION_PREPARE workspace_exec mismatch');
+          }
+        });
       this.domains.add(allocation.session_domain_id);
       return allocation;
     } finally {

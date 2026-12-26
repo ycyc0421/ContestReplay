@@ -73,7 +73,8 @@ async function fixture(t, overrides = {}, extensions = {}) {
 
 async function allocate(guest, id = 1n) {
   const request = JSON.parse(await guest.read(M.SESSION_PREPARE, 0n));
-  guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1 }));
+  guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1,
+    ...(request.workspace_exec !== undefined ? { workspace_exec: request.workspace_exec } : {}) }));
   const file = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, id));
   guest.send(M.INPUT_FILE_PUT_ACK, id, json({ ok: true, bytes: file.data.length }));
   return request;
