@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Connections } from './connections.js';
 import { SandboxCleanupError } from './docker.js';
-import { DockerExecutor } from './executor/docker-executor.js';
+import { recoverExecution, selectExecutor } from './executor/supervisor.js';
 import type { ExecutorV1 } from './executor/types.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { checkRuntime, chunkGroupIdSchema, executeJob, planSchema, readJson, verifyPlan, type Plan, type PlanInputLoaders, type PlanJob } from './plan.js';
@@ -377,19 +377,9 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
           await options.recover(job.run_id!);
         }
       } else {
-        const recoveryExecutor: ExecutorV1 = options.executor ?? new DockerExecutor();
-        const reconcileResult = await recoveryExecutor.reconcile(
-          { mode: 'workspace', run_ids: staleJobs.map(({ job }) => job.run_id!), workspace_root: root },
-          signal,
-        );
-        const byRunId = new Map(reconcileResult.results.map(r => [r.run_id, r]));
-        for (const { job } of staleJobs) {
-          const rec = byRunId.get(job.run_id!);
-          if (!rec || rec.status === 'uncertain' || (rec.status === 'alive' && !rec.cleaned) || rec.cleaned === false) {
-            throw new SandboxCleanupError(
-              new Error(`Could not confirm cleanup for stale run ${job.run_id!} during reconcile (status=${rec?.status ?? 'missing'})`),
-            );
-          }
+        for (const { batch, job } of staleJobs) {
+          const spec = batch.plan.jobs[batch.jobs.indexOf(job)]!.execution;
+          await recoverExecution(root, job.run_id!, spec, signal, options.executor);
         }
       }
       const changedBatches = new Set<Batch>();
@@ -406,6 +396,13 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
     }
     const batch = await getBatch(root, batchId);
     const concurrency = concurrencySchema.parse(options.concurrency ?? batch.concurrency ?? 1);
+    const executors = new Map<string, ExecutorV1>();
+    for (const job of batch.plan.jobs) {
+      const spec = job.execution;
+      if (spec?.backend !== 'vexelos-vm') continue;
+      if (spec.topology === 'vm_1to1' && concurrency > 1) throw new Error('Dedicated VM requires concurrency 1');
+      executors.set(spec.socket_path, selectExecutor(spec, executors.get(spec.socket_path) ?? options.executor));
+    }
     if (options.concurrency !== undefined && batch.concurrency !== concurrency) {
       batch.concurrency = concurrency;
     }
@@ -635,7 +632,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
               out: root,
               runId,
               signal: subscribed,
-              executor: options.executor,
+              executor: planJob.execution?.backend === 'vexelos-vm'
+                ? executors.get(planJob.execution.socket_path) : options.executor,
               store: options.store,
               ojAccounts,
               ojPool,

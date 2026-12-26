@@ -1,0 +1,130 @@
+import { randomUUID } from 'node:crypto';
+import { renameSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { agentRevision, sha256 } from '../config.js';
+import { canonical } from '../serialization.js';
+import { DockerExecutor } from './docker-executor.js';
+import { VexelOsExecutor, vexelConfigSchema } from './vexelos-executor.js';
+import {
+  executionHandleSchema, lifecycleStates, SandboxCleanupError,
+  type ExecutionHandle, type ExecutorV1, type LifecycleState,
+} from './types.js';
+
+export const executionSpecSchema = z.union([
+  z.strictObject({ backend: z.literal('docker') }).readonly(),
+  vexelConfigSchema,
+]);
+export type ExecutionSpec = z.infer<typeof executionSpecSchema>;
+
+export function executionRevision(input: Parameters<typeof agentRevision>[0], image: string, execution?: ExecutionSpec) {
+  const revision = agentRevision(input, image);
+  return execution?.backend === 'vexelos-vm' ? sha256(canonical({ revision, execution })) : revision;
+}
+
+export function selectExecutor(spec?: ExecutionSpec, injected?: ExecutorV1): ExecutorV1 {
+  if (spec?.backend === 'vexelos-vm') {
+    if (!injected) return new VexelOsExecutor(spec);
+    if (!(injected instanceof VexelOsExecutor) || canonical(injected.config) !== canonical(spec)) {
+      throw new Error('Executor does not match locked VexelOS configuration');
+    }
+  }
+  if (injected instanceof VexelOsExecutor && spec?.backend === 'docker') throw new Error('Executor backend mismatch');
+  return injected ?? new DockerExecutor();
+}
+
+const leaseSchema = z.strictObject({
+  schema_version: z.literal(1), run_id: z.string().min(1), state: z.enum(lifecycleStates),
+  execution: executionSpecSchema, handle: executionHandleSchema.optional(),
+  updated_at: z.iso.datetime(),
+});
+type Lease = z.infer<typeof leaseSchema>;
+
+function persist(directory: string, lease: Lease) {
+  const tmp = join(directory, randomUUID() + '.tmp');
+  writeFileSync(tmp, JSON.stringify(lease) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+  renameSync(tmp, join(directory, 'execution-lease.json'));
+}
+
+const transitions: Record<LifecycleState, LifecycleState[]> = {
+  queued: ['preparing', 'terminal', 'cleanup_pending'],
+  preparing: ['running', 'terminal', 'cleanup_pending'],
+  running: ['settling', 'terminal', 'cleanup_pending'],
+  settling: ['terminal', 'cleanup_pending'],
+  cleanup_pending: ['terminal'],
+  terminal: [],
+};
+
+/** One writer per run under the workspace dispatch lock. Batch state owns admission. */
+export class Supervisor {
+  readonly now = () => performance.now();
+  readonly executor: ExecutorV1;
+  readonly execution: ExecutionSpec;
+  private state: LifecycleState = 'queued';
+  private handle?: ExecutionHandle;
+  private cancellation?: Promise<void>;
+
+  constructor(private readonly directory: string, private readonly runId: string,
+              execution?: ExecutionSpec, injected?: ExecutorV1,
+              private readonly notify?: (state: LifecycleState, handle?: ExecutionHandle) => void) {
+    this.execution = executionSpecSchema.parse(execution ??
+      (injected instanceof VexelOsExecutor ? injected.config : { backend: 'docker' }));
+    this.executor = selectExecutor(this.execution, injected);
+  }
+
+  transition = (state: LifecycleState, handle?: ExecutionHandle) => {
+    if (handle && handle.run_id !== this.runId) throw new Error('Lease run mismatch');
+    if (state === this.state && (!handle || this.handle === handle)) return;
+    if (state !== this.state && !transitions[this.state].includes(state)) throw new Error('Invalid execution transition');
+    const lease = leaseSchema.parse({
+      schema_version: 1, run_id: this.runId, state, execution: this.execution,
+      handle: handle ?? this.handle, updated_at: new Date().toISOString(),
+    });
+    persist(this.directory, lease);
+    this.handle = handle ?? this.handle;
+    if (this.state !== state) {
+      this.state = state;
+      this.notify?.(state, this.handle);
+    }
+  };
+
+  cancel(handle: ExecutionHandle, reason: string) {
+    if (handle.run_id !== this.runId) throw new Error('Cancellation run mismatch');
+    return this.cancellation ??= this.executor.cancel(handle, reason, 2000);
+  }
+}
+
+// Called only after acquiring the workspace lock. Never re-submit or resume guest work.
+export async function recoverExecution(root: string, runId: string, execution: ExecutionSpec | undefined,
+                                       signal: AbortSignal, injected?: ExecutorV1) {
+  const directory = join(root, runId);
+  let lease: Lease | undefined;
+  try {
+    lease = leaseSchema.parse(JSON.parse(await readFile(join(directory, 'execution-lease.json'), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SandboxCleanupError(error);
+  }
+  const expected = execution ?? { backend: 'docker' };
+  if (lease && (lease.run_id !== runId || canonical(lease.execution) !== canonical(expected) ||
+      (lease.handle && lease.handle.run_id !== runId))) {
+    throw new SandboxCleanupError(new Error('Lease identity mismatch'));
+  }
+  if (lease?.state === 'terminal') return;
+  if (expected.backend === 'vexelos-vm') {
+    // No lease means the previous owner never entered Prepare.
+    if (!lease) return;
+    if (!lease.handle) throw new SandboxCleanupError(new Error('Unknown VexelOS allocation'));
+  }
+  const executor = selectExecutor(expected, injected);
+  const result = await executor.reconcile({
+    mode: 'workspace', workspace_root: root, run_ids: [runId],
+    ...(lease?.handle ? { handles: [lease.handle] } : {}),
+  }, signal);
+  const record = result.results.find(r => r.run_id === runId);
+  if (!record || record.status === 'uncertain' || record.cleaned === false ||
+      (record.status === 'alive' && !record.cleaned)) {
+    throw new SandboxCleanupError(new Error('Unconfirmed cleanup for ' + runId));
+  }
+  if (lease) persist(directory, { ...lease, state: 'terminal', updated_at: new Date().toISOString() });
+}

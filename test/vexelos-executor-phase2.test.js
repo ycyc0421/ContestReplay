@@ -116,3 +116,119 @@ for (const fault of ['CRC', 'seq', 'FRAME_ACK', 'disconnect', 'timeout']) {
     await assert.rejects(executor.destroy(handle));
   });
 }
+
+import { PassThrough } from 'node:stream';
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { DockerExecutor, Supervisor, recoverExecution } from '../dist/executor/index.js';
+import { runBench } from '../dist/run.js';
+import { makePlan, verifyJob } from '../dist/plan.js';
+import { exportRun, rankResults, resultBundle } from '../dist/results.js';
+
+async function planned(config) {
+  const plan = await makePlan({
+    schema_version: 1, execution: config, agents: ['agent.json'], contests: ['contest.json'],
+  }, 'examples/demo', () => assert.fail('unexpected Docker inspection'));
+  const job = plan.jobs[0];
+  const inputs = await verifyJob(plan, job);
+  await assert.rejects(verifyJob(plan, { ...job, execution: { ...job.execution, bin_path: '/bin/other' } }));
+  return { inputs, execution: job.execution };
+}
+
+test('locked plan through runBench and FD 3 scores identically to Docker and ranks separately', async t => {
+  const { config, out, connect } = await setup(t);
+  const { inputs, execution } = await planned(config);
+  const peer = connect();
+  const running = runBench(inputs, {
+    out, image, execution, signal: t.signal, key: 'private-host-secret',
+    brokerInfer: async () => ({ model: inputs.profile.model, text: '3', finish_reason: 'stop' }),
+  });
+  const guest = await peer;
+  await prepare(guest);
+  await start(guest);
+  let seq = 0;
+  async function request(op, params) {
+    seq++;
+    await guest.ipc(1n, { v: 1, kind: 'req', req_id: String(seq), seq, op, params });
+    const response = await guest.response(1n);
+    assert.equal(response.ok, true);
+    return response.result;
+  }
+  const { run_id } = await request('session.init', { agent_name: 'test', agent_version: '1' });
+  const read = async name => readFile(join(out, run_id, name), 'utf8');
+  const lease = JSON.parse(await read('execution-lease.json'));
+  assert.equal(lease.state, 'running');
+  assert.equal(lease.handle.session_domain_id, '1');
+  guest.send(M.STDOUT_CHUNK, 1n, Buffer.from('private-host-secret'));
+  guest.send(M.STDERR_CHUNK, 1n, Buffer.from('diagnostic'));
+  await request('model.infer', { messages: [{ role: 'user', content: 'solve' }] });
+  const answers = ['2', '3'];
+  for (const answer of answers) await request('judge.submit', { problem_id: '1', answer, idempotency_key: answer });
+  await request('contest.finish', {});
+  guest.receipt(1n);
+  await destroy(guest);
+  const result = await running;
+  assert.equal(result.status, 'completed', result.reason);
+  assert.equal(JSON.parse(await read('execution-lease.json')).state, 'terminal');
+  assert.doesNotMatch(await read('agent.stdout.log'), /private-host-secret/);
+  assert.equal(await read('agent.stderr.log'), 'diagnostic');
+  const vm = await exportRun(out, run_id);
+  assert.equal(vm.environment_fingerprint.backend, 'vexelos-vm');
+  assert.equal(vm.execution_telemetry.receipt.present, true);
+  assert.equal(vm.score, 3);
+  const executor = new DockerExecutor({
+    dockerServerVersion: async () => '1', createContainer: async () => 'container',
+    removeContainer: async () => {}, inspectContainerState: async () => ({ kind: 'not_found' }),
+    attachContainer: () => ({
+      input: new PassThrough(), exited: Promise.resolve(0),
+      frames: (async function* () {
+        yield { op: 'ready' };
+        for (let i = 0; i < 3; i++) {
+          yield { op: 'next' };
+          yield { op: 'tool', index: 0 };
+        }
+      })(),
+    }),
+  });
+  let turn = 0;
+  const dockerRun = await runBench(inputs, {
+    out, image, executor, signal: t.signal, infer: async () => {
+      const answer = answers[turn++];
+      return { model: inputs.profile.model, output: [{
+        type: 'function_call', call_id: String(turn), name: answer ? 'submit' : 'finish',
+        arguments: JSON.stringify(answer ? { problem_id: '1', answer } : {}),
+      }] };
+    },
+  });
+  const docker = await exportRun(out, dockerRun.runId);
+  assert.equal(docker.score, vm.score);
+  const verdicts = run => run.submissions.map(({ problem_id, verdict, score }) => ({ problem_id, verdict, score }));
+  assert.deepEqual(verdicts(docker), verdicts(vm));
+  assert.equal(rankResults(resultBundle([docker, vm])).length, 2);
+});
+
+test('restart reconciles the leased boot and domain exactly once before admission', async t => {
+  const { config, out, connect } = await setup(t);
+  const runId = randomUUID();
+  const directory = join(out, runId);
+  await mkdir(directory);
+  const supervisor = new Supervisor(directory, runId, config);
+  supervisor.transition('preparing');
+  await assert.rejects(recoverExecution(out, runId, supervisor.execution, t.signal));
+  const handle = {
+    backend: 'vexelos-vm', topology: 'vm_1to1', run_id: runId, sandbox_instance_id: hex,
+    session_domain_id: '9', prepared_at: new Date().toISOString(),
+  };
+  supervisor.transition('running', handle);
+  supervisor.transition('running', handle);
+  assert.throws(() => supervisor.transition('preparing'));
+  const peer = connect();
+  const recovery = recoverExecution(out, runId, supervisor.execution, t.signal);
+  const guest = await peer;
+  await guest.read(M.SESSION_QUERY, 9n);
+  guest.send(M.QUERY_ACK, 9n, json({ state: 'alive', session_domain_id: 9, boot_id: hex }));
+  await destroy(guest, 9n);
+  await recovery;
+  await recoverExecution(out, runId, supervisor.execution, t.signal);
+  assert.equal(JSON.parse(await readFile(join(directory, 'execution-lease.json'))).state, 'terminal');
+});

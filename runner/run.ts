@@ -13,7 +13,6 @@ import { z } from 'zod';
 import { createContest, createMcp, finishArgs, statusArgs, submitArgs, type EventSink } from './contest.js';
 import { protocol, protocolDigestForPreset, protocolForPreset, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
 import {
-  agentRevision,
   normalizeRemoteJudgeAuth,
   resolveEffectivePointsKnown,
   resolveOjAccountPolicy,
@@ -21,7 +20,9 @@ import {
   type Inputs,
 } from './config.js';
 import { renderPdf, resources, SandboxCleanupError } from './docker.js';
-import { DockerExecutor } from './executor/docker-executor.js';
+import { Supervisor, executionRevision, type ExecutionSpec } from './executor/supervisor.js';
+import { vexelFailureReason } from './executor/vexelos-executor.js';
+import { attachHostBroker, createBrokerRelayInfer, type BrokerModelInfer, type HostBrokerHandle } from './executor/broker-fd.js';
 import {
   buildCrashTelemetryProjection,
   buildDockerTelemetryProjection,
@@ -172,26 +173,25 @@ export async function runBench(inputs: Inputs, opts: {
   out: string; image: string; infer?: Infer; key?: string; programJudge?: AnyProgramJudge; signal: AbortSignal;
   runId?: string;
   executor?: ExecutorV1;
+  execution?: ExecutionSpec;
+  brokerInfer?: BrokerModelInfer;
   ojAccounts?: OjAccounts;
   ojPool?: OjAccountPool;
   onStart?: (id: string, directory: string) => void;
   onLifecycleState?: (state: LifecycleState, handle?: ExecutionHandle) => void;
 }) {
-  const executor: ExecutorV1 = opts.executor ?? new DockerExecutor();
   const runId = opts.runId ?? randomUUID();
   const directory = resolve(opts.out, runId);
+  const supervisor = new Supervisor(directory, runId, opts.execution, opts.executor, opts.onLifecycleState);
+  const { executor, transition: transitionLifecycle, execution } = supervisor;
+  const vm = execution.backend === 'vexelos-vm' ? execution : undefined;
+  if (vm && vm.rootfs_sha !== opts.image) throw new Error('VexelOS image mismatch');
   const presetName = resolveProtocolPreset(inputs.contest.rules);
   const preset = protocolForPreset(presetName);
   const effectiveProtocolDigest = protocolDigestForPreset(presetName);
   const scoringMode = resolveScoringMode(inputs.contest.rules);
   const sandboxResources = inputs.profile.harness === 'codex' ? preset.sandbox : resources;
   const runWallStartPerf = performance.now();
-  let lifecycleState: LifecycleState = 'queued';
-  const transitionLifecycle = (nextState: LifecycleState, activeHandle?: ExecutionHandle) => {
-    lifecycleState = nextState;
-    opts.onLifecycleState?.(nextState, activeHandle);
-  };
-
   await mkdir(resolve(opts.out), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
   const effectivePointsKnown = inputs.contest.judge.kind !== 'local'
@@ -209,14 +209,14 @@ export async function runBench(inputs: Inputs, opts: {
     contest_title: inputs.contest.title, contest_revision: inputs.contestRevision,
     problems: inputs.contest.problems.map(({ id, max_points }) => ({ id, max_points })),
     ...(effectivePointsKnown !== undefined ? { points_known: effectivePointsKnown } : {}),
-    protocol_id: inputs.profile.harness === 'codex' ? 'codex-pdf-pages-mcp' : protocol.id, protocol_version: 2,
+    protocol_id: vm ? 'broker-fd-v1' : inputs.profile.harness === 'codex' ? 'codex-pdf-pages-mcp' : protocol.id, protocol_version: 2,
     protocol_preset: presetName, scoring_mode: scoringMode,
     protocol_sha256: effectiveProtocolDigest, rules: inputs.contest.rules,
     agent_id: inputs.agent.agent_id,
     ...(inputs.agentName ? { agent_name: inputs.agentName } : {}),
-    agent_revision: agentRevision(inputs, opts.image),
+    agent_revision: executionRevision(inputs, opts.image, execution),
     agent_digests: { source_sha256: inputs.agentDigest, profile_sha256: inputs.profileDigest, native_sha256: inputs.nativeDigest, effective_sha256: inputs.effectiveDigest },
-    harness: inputs.agent.harness, runner_version: '0.2.0', adapter_version: '0.2.0', judge_kind: inputs.contest.judge.kind,
+    harness: vm ? { kind: 'broker-fd', version: vm.harness_version } : inputs.agent.harness, runner_version: '0.2.0', adapter_version: '0.2.0', judge_kind: inputs.contest.judge.kind,
     ...(inputs.contest.judge.kind !== 'local'
       ? {
           judge_selector: {
@@ -229,7 +229,7 @@ export async function runBench(inputs: Inputs, opts: {
           },
         }
       : {}),
-    sandbox: { runtime: 'docker', image: opts.image, resources: sandboxResources },
+    sandbox: { runtime: execution.backend, image: opts.image, resources: sandboxResources },
     model: {
       model: inputs.profile.model, api: inputs.profile.api, base_url: inputs.profile.base_url,
       vendor: inputs.vendor, model_family_id: inputs.profile.model_family_id,
@@ -314,7 +314,9 @@ export async function runBench(inputs: Inputs, opts: {
   const wait = <T>(p: Promise<T>) => Promise.race([p, stoppedPromise]);
   let stage: string | undefined;
   let sessionResult: SessionArchiveResult = { status: 'not_connected', files: [] };
-  const isCodex = inputs.profile.harness === 'codex';
+  const isCodex = !vm && inputs.profile.harness === 'codex';
+  let broker: HostBrokerHandle | undefined;
+  let backendFailure: string | undefined;
   let handle: ExecutionHandle | undefined;
   let startedExec: StartedExecution | undefined;
   let environmentFingerprint: EnvironmentFingerprintV1 | undefined;
@@ -345,8 +347,8 @@ export async function runBench(inputs: Inputs, opts: {
     await writeFile(pdfPath, inputs.pdf, { mode: 0o444 });
     opts.signal.throwIfAborted();
     const limits = inputs.contest.rules;
-    if (inputs.profile.harness === 'codex') {
-      if (!opts.key) throw new RunFailure('missing_model_key');
+    if (vm || inputs.profile.harness === 'codex') {
+      if (!opts.key && !(vm && opts.brokerInfer)) throw new RunFailure('missing_model_key');
       let judge: AnyProgramJudge | undefined = opts.programJudge;
       if (!judge && inputs.contest.judge.kind !== 'local') {
         const backend = inputs.contest.judge;
@@ -383,6 +385,72 @@ export async function runBench(inputs: Inputs, opts: {
       }
       activeJudge = judge;
       opts.signal.throwIfAborted();
+    }
+    if (vm) {
+      const infer = opts.brokerInfer ?? createBrokerRelayInfer({
+        baseUrl: inputs.profile.base_url, apiKey: opts.key!, model: inputs.profile.model, timeoutMs: preset.requestTimeoutMs,
+      });
+      transitionLifecycle('preparing');
+      const prepared = await executor.prepare({
+        run_id: runId, harness: 'broker-fd', harness_version: vm.harness_version,
+        image_or_rootfs: opts.image, topology: vm.topology, toolchain_version: vm.toolchain_version,
+        pdf_path: pdfPath, attachments: inputs.attachments, protocol_fingerprint: effectiveProtocolDigest,
+        resource_limits: sandboxResources, on_allocated: allocated => transitionLifecycle('preparing', allocated),
+      }, opts.signal);
+      handle = prepared.handle;
+      prepareAttempted = true;
+      environmentFingerprint = prepared.fingerprint;
+      prepareMs = prepared.prepare_ms;
+      const diag = createWriteStream(join(directory, 'guest.diag.jsonl'), { mode: 0o600, flags: 'wx' });
+      const closed = finished(diag);
+      void closed.catch(() => {});
+      writers.push({ stream: diag, closed, flush() {} });
+      await once(diag, 'open');
+      const bindBroker = (stream: import('node:stream').Duplex) => {
+        transitionLifecycle('running', prepared.handle);
+        executionStartPerf = supervisor.now();
+        const bound = attachHostBroker(stream, {
+          inputs, runId, sessionId: prepared.handle.session_domain_id, infer, event, programJudge: activeJudge,
+          key: opts.key, signal: opts.signal, deadlineSignal: deadline.signal, now: supervisor.now,
+          onDiagLine: line => { if (!diag.destroyed) diag.write(line + '\n'); },
+        });
+        broker = bound;
+        contestMatch = bound.match;
+        elapsed = bound.match.elapsed;
+        started = true;
+        timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
+        event({ type: 'run_started', started_at: new Date().toISOString() });
+      };
+      startedExec = await executor.start(handle, {
+        deadline_ms: limits.time_limit_ms, on_stdout: stdout, on_stderr: stderr, bind_broker: bindBroker,
+      }, opts.signal);
+      const bound = broker as HostBrokerHandle | undefined;
+      if (!bound) throw new RunFailure('sandbox_start_failed');
+      const outcome = await Promise.race([
+        bound.terminal,
+        startedExec.exited.then(code => code === 0
+          ? { status: 'completed' as const, reason: 'agent_ended' }
+          : { status: 'void' as const, reason: 'sandbox_exited' }),
+      ]);
+      executionEndPerf = supervisor.now();
+      bound.match.close();
+      transitionLifecycle('settling', handle);
+      reason = outcome.reason;
+      if (reason === 'finish' || reason === 'turn_limit') {
+        await waitForGraceExit(startedExec.exited, opts.signal);
+      }
+      await supervisor.cancel(handle, reason);
+      const exitCode = await startedExec.exited;
+      await bound.drainReadable();
+      if (bound.hasProtocolError()) throw new RunFailure('sandbox_protocol_error');
+      if (opts.signal.aborted) throw new RunFailure('interrupted');
+      if (outcome.status === 'completed' && exitCode !== 0 && !['time_limit', 'turn_limit', 'finish'].includes(reason)) {
+        throw new RunFailure('sandbox_exited');
+      }
+      status = outcome.status;
+    } else if (inputs.profile.harness === 'codex') {
+      if (!opts.key) throw new RunFailure('missing_model_key');
+      const judge = activeJudge;
       const input = join(stage, 'input');
       await mkdir(input, { mode: 0o755 });
       await writeFile(join(input, 'problems.pdf'), inputs.pdf, { mode: 0o444 });
@@ -399,7 +467,7 @@ export async function runBench(inputs: Inputs, opts: {
       let live: ReturnType<typeof match> | undefined;
       let endRun!: (reason: string) => void;
       const terminal = new Promise<string>(resolve => { endRun = resolve; });
-      const session = () => live ??= (contestMatch = match(inputs, event, judge, undefined, undefined, {
+      const session = () => live ??= (contestMatch = match(inputs, event, judge, supervisor.now, undefined, {
         onFault: () => endRun('judge_error'),
       }));
       closeChannels = await serveContestChannels({
@@ -482,7 +550,7 @@ export async function runBench(inputs: Inputs, opts: {
     if (!startedExec.frames || !startedExec.input) throw new RunFailure('sandbox_start_failed');
     const workerReady = await Promise.race([wait(startedExec.frames.next()), interrupt(AbortSignal.timeout(20_000))]);
     if (workerReady.done || !ready.safeParse(workerReady.value).success) throw new RunFailure('sandbox_start_failed');
-    contest = createContest(inputs.judge, event, { timeLimitMs: limits.time_limit_ms, maxSubmissions: limits.max_submissions });
+    contest = createContest(inputs.judge, event, { timeLimitMs: limits.time_limit_ms, maxSubmissions: limits.max_submissions }, supervisor.now);
     elapsed = contest.elapsed;
     executionStartPerf = performance.now();
     transitionLifecycle('running', handle);
@@ -589,8 +657,12 @@ export async function runBench(inputs: Inputs, opts: {
     else if (opts.signal.aborted) {
       reason = 'interrupted';
       if (handle) {
-        void executor.cancel(handle, 'user_cancel', 2_000).catch(() => {});
+        await supervisor.cancel(handle, 'user_cancel').catch(() => {});
       }
+    }
+    else if (vm) {
+      reason = error instanceof RunFailure ? error.message : vexelFailureReason(error);
+      backendFailure = reason;
     }
     else if (deadline.signal.aborted && started) {
       status = 'completed';
@@ -600,7 +672,7 @@ export async function runBench(inputs: Inputs, opts: {
       if (handle) transitionLifecycle('settling', handle);
       if (inputs.profile.harness === 'codex' && handle && startedExec) {
         // Gently signal bridge.js (SIGTERM) and wait up to 1.5s for session flush before force removal.
-        void executor.cancel(handle, 'time_limit', 2_000).catch(() => {});
+        void supervisor.cancel(handle, 'time_limit').catch(() => {});
         await waitForGraceExit(startedExec.exited, opts.signal, 1_500);
       }
     }
@@ -623,6 +695,11 @@ export async function runBench(inputs: Inputs, opts: {
         collectThrew = true;
       }
     }
+    if (vm && handle && !collected?.telemetry.receipt.present) {
+      status = 'void';
+      if (!backendFailure && reason !== 'interrupted') reason = 'sandbox_exited';
+      backendFailure = reason;
+    }
     let sandboxCleanupFailed = reason === 'sandbox_cleanup_failed';
     if (prepareAttempted && !sandboxCleanupFailed) {
       const destroyHandle: ExecutionHandle = handle ?? {
@@ -639,6 +716,7 @@ export async function runBench(inputs: Inputs, opts: {
           throw new SandboxCleanupError(new Error('Executor did not confirm sandbox destruction'));
         }
       } catch {
+        if (vm && status === 'void') backendFailure ??= reason;
         status = 'void';
         reason = 'sandbox_cleanup_failed';
         sandboxCleanupFailed = true;
@@ -670,8 +748,10 @@ export async function runBench(inputs: Inputs, opts: {
         catch { status = 'void'; reason = opts.signal.aborted ? 'interrupted' : contestMatch.failed() ? 'judge_error' : 'judge_unsettled'; }
         settleMs = Math.max(0, Math.round(performance.now() - settleStartPerf));
       }
-      await contestMatch.dispose();
+      if (!broker) await contestMatch.dispose();
     }
+    const hostBroker = broker as HostBrokerHandle | undefined;
+    await hostBroker?.close();
     try { await ownedJudge?.dispose?.(); } catch { /* ignore dispose errors */ }
     ojLease?.release();
     for (const writer of writers) { writer.flush(); writer.stream.end(); }
@@ -703,6 +783,7 @@ export async function runBench(inputs: Inputs, opts: {
       total_output_tokens: hasOutputTokens ? totalOutputTokens : null,
       tool_call_count: hostToolCallCount,
       tool_latencies_ms: hostToolLatenciesMs,
+      ...hostBroker?.stats(),
     };
     let executionTelemetry: TelemetryProjectionV1 | undefined;
     if (collected?.telemetry) {
@@ -743,12 +824,14 @@ export async function runBench(inputs: Inputs, opts: {
       await rename(tmpRunJson, runJsonPath);
     } catch {
       await rm(tmpRunJson, { force: true }).catch(() => {});
+      if (vm && status === 'completed') { status = 'void'; reason = 'runner_error'; }
     }
-    if (!sandboxCleanupFailed && (lifecycleState as LifecycleState) !== 'cleanup_pending') {
+    if (!sandboxCleanupFailed) {
       transitionLifecycle('terminal', handle);
     }
     event({
       type: 'run_ended', status, reason,
+      ...(backendFailure ? { backend_fault_reason: backendFailure } : {}),
       score: status === 'completed' ? contestMatch?.score() ?? contest?.score() ?? 0 : null,
       max_score: inputs.contest.problems.reduce((sum, p) => sum + p.max_points, 0),
       ...(isCodex ? { session_archive_status: sessionResult.status } : {}),

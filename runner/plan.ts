@@ -2,7 +2,6 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import { createInference } from './model.js';
 import {
-  agentRevision,
   file as readBoundedFile,
   loadAgent,
   loadContest,
@@ -22,6 +21,7 @@ import { speedTierSchema } from './harnesses.js';
 import { OjAccountPool, OjAccounts } from './oj-accounts.js';
 import { protocolDigest, protocolDigestForPreset, protocolForPreset, protocolPresetNames, resolveProtocolPreset } from './protocol.js';
 import type { ExecutorV1 } from './executor/types.js';
+import { executionRevision, executionSpecSchema } from './executor/supervisor.js';
 import { runBench } from './run.js';
 
 export { resolveOjAccountPolicy, selectMatchingOjAccounts, type OjAccountPolicyResolution };
@@ -38,6 +38,7 @@ export const DEFAULT_MAX_JOBS_PER_CHUNK = MAX_PLAN_JOBS;
 export const chunkGroupIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 export const chunkSizeSchema = z.number().int().min(1).max(MAX_PLAN_CELLS);
 const axisSpecSchema = z.strictObject({ schema_version: z.literal(1),
+  execution: executionSpecSchema.optional(),
   agents: z.array(path).min(1).max(100), contests: z.array(path).min(1).max(100),
 }).refine(s => s.agents.length * s.contests.length <= MAX_PLAN_CELLS, `maximum ${MAX_PLAN_CELLS} jobs`);
 export const cellSchema = z.strictObject({
@@ -48,6 +49,7 @@ export const cellSchema = z.strictObject({
 export type MatrixCell = z.infer<typeof cellSchema>;
 const cellsSpecSchema = z.strictObject({
   schema_version: z.literal(2),
+  execution: executionSpecSchema.optional(),
   cells: z.array(cellSchema).min(1).max(MAX_PLAN_CELLS),
 })
   .refine(s => new Set(s.cells.map(cell => JSON.stringify([cell.agent, cell.contest]))).size === s.cells.length, 'duplicate matrix cell')
@@ -56,6 +58,7 @@ export const specSchema = z.union([axisSpecSchema, cellsSpecSchema]);
 
 const chunkedAxisSpecSchema = z.strictObject({
   schema_version: z.literal(1),
+  execution: executionSpecSchema.optional(),
   agents: z.array(path).min(1).max(1000),
   contests: z.array(path).min(1).max(5000),
   chunk_size: chunkSizeSchema.optional(),
@@ -63,6 +66,7 @@ const chunkedAxisSpecSchema = z.strictObject({
 
 const chunkedCellsSpecSchema = z.strictObject({
   schema_version: z.literal(2),
+  execution: executionSpecSchema.optional(),
   cells: z.array(cellSchema).min(1).max(MAX_CHUNKED_CELLS),
   chunk_size: chunkSizeSchema.optional(),
 }).refine(
@@ -72,6 +76,7 @@ const chunkedCellsSpecSchema = z.strictObject({
 
 export const chunkedSpecSchema = z.union([chunkedAxisSpecSchema, chunkedCellsSpecSchema]);
 export const planJobSchema = z.strictObject({
+  execution: executionSpecSchema.optional(),
   image: imageRef, harness: z.enum(['builtin-responses', 'codex']), model_family_id: z.string().optional(),
   agent_path: absPath, agent_id: z.string().min(1), agent_name: z.string().min(1).max(120).optional(),
   speed_tier: speedTierSchema.optional(), credential_source: z.string().min(1).max(256).optional(),
@@ -84,6 +89,9 @@ export const planJobSchema = z.strictObject({
   repeat_index: z.number().int().min(1).max(20).optional(),
   repeat_total: z.number().int().min(1).max(20).optional(),
 }).superRefine((job, ctx) => {
+  if (job.execution?.backend === 'vexelos-vm' && job.image !== job.execution.rootfs_sha) {
+    ctx.addIssue({ code: 'custom', path: ['image'], message: 'VexelOS rootfs mismatch' });
+  }
   const hasIndex = job.repeat_index !== undefined;
   const hasTotal = job.repeat_total !== undefined;
   if (hasIndex !== hasTotal) {
@@ -190,7 +198,7 @@ export async function makePlan(
     assertHarnessProtocolCompatible(input.profile);
     const { harness, model_family_id } = input.profile;
     let image: string | undefined = images.get(harness);
-    if (!image) { image = await getImage(imageFor(harness)); images.set(harness, image); }
+    if (!image) { image = spec.execution?.backend === 'vexelos-vm' ? spec.execution.rootfs_sha : await getImage(imageFor(harness)); images.set(harness, image); }
     agents.push({
       input,
       entry: {
@@ -198,7 +206,7 @@ export async function makePlan(
         ...(input.agentName ? { agent_name: input.agentName } : {}),
         speed_tier: input.speedTier,
         credential_source: credentialSourceFor(input),
-        agent_revision: agentRevision(input, image),
+        agent_revision: executionRevision(input, image, spec.execution),
         image, harness, ...(model_family_id ? { model_family_id } : {}),
         agent_sha256: input.agentDigest, profile_sha256: input.profileDigest, effective_sha256: input.effectiveDigest,
         ...(input.nativeDigest ? { native_sha256: input.nativeDigest } : {}),
@@ -230,9 +238,9 @@ export async function makePlan(
     contest: typeof contests[number],
     repeat?: { index: number; total: number },
   ): PlanJob => {
-    assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
+    if (spec.execution?.backend !== 'vexelos-vm') assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
     return {
-      ...agent.entry,
+      ...agent.entry, ...(spec.execution ? { execution: spec.execution } : {}),
       ...contest,
       ...(repeat ? { repeat_index: repeat.index, repeat_total: repeat.total } : {}),
     };
@@ -422,7 +430,7 @@ export async function makeChunkedPlans(
     const { harness, model_family_id } = input.profile;
     let image: string | undefined = images.get(harness);
     if (!image) {
-      image = await getImage(imageFor(harness));
+      image = spec.execution?.backend === 'vexelos-vm' ? spec.execution.rootfs_sha : await getImage(imageFor(harness));
       images.set(harness, image);
     }
     const entry = {
@@ -431,7 +439,7 @@ export async function makeChunkedPlans(
       ...(input.agentName ? { agent_name: input.agentName } : {}),
       speed_tier: input.speedTier,
       credential_source: credentialSourceFor(input),
-      agent_revision: agentRevision(input, image),
+      agent_revision: executionRevision(input, image, spec.execution),
       image,
       harness,
       ...(model_family_id ? { model_family_id } : {}),
@@ -490,13 +498,13 @@ export async function makeChunkedPlans(
       const agent = agentsByPath.get(cell.agent);
       const contest = contestsByPath.get(cell.contest);
       if (!agent || !contest) throw new Error('Matrix cell references an unknown input');
-      assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
+      if (spec.execution?.backend !== 'vexelos-vm') assertCompatible(agent.entry.harness, compatibility.get(contest.contest_path)!, agent.entry.agent_id);
       if (cell.repeats === undefined) {
-        return [{ ...agent.entry, ...contest }];
+        return [{ ...agent.entry, ...(spec.execution ? { execution: spec.execution } : {}), ...contest }];
       }
       const total = cell.repeats;
       return Array.from({ length: total }, (_, idx) => ({
-        ...agent.entry,
+        ...agent.entry, ...(spec.execution ? { execution: spec.execution } : {}),
         ...contest,
         repeat_index: idx + 1,
         repeat_total: total,
@@ -591,7 +599,7 @@ function verifyAgent(job: PlanJob, input: AgentInput, contest: ContestInput['con
       (job.speed_tier ?? 'standard') !== (input.speedTier ?? 'standard') ||
       job.credential_source !== credentialSourceFor(input) ||
       input.profileDigest !== job.profile_sha256 || input.nativeDigest !== job.native_sha256 || input.effectiveDigest !== job.effective_sha256 ||
-      agentRevision(input, job.image) !== job.agent_revision) {
+      executionRevision(input, job.image, job.execution) !== job.agent_revision) {
     throw new Error('Agent inputs changed; regenerate the plan');
   }
 }
@@ -607,7 +615,7 @@ export async function verifyJob(plan: Plan, job: PlanJob, store?: Connections, l
   const inputs = await loadInputsImpl(job.contest_path, job.agent_path, store);
   verifyContest(job, inputs);
   verifyAgent(job, inputs, inputs.contest);
-  assertCompatible(job.harness, inputs.contest, job.agent_id);
+  if (job.execution?.backend !== 'vexelos-vm') assertCompatible(job.harness, inputs.contest, job.agent_id);
   return inputs;
 }
 export async function verifyPlan(
@@ -633,7 +641,7 @@ export async function verifyPlan(
     if (runtime) await modelKey(agent, store);
     verifyContest(job, contest);
     verifyAgent(job, agent, contest.contest);
-    assertCompatible(job.harness, contest.contest, job.agent_id);
+    if (job.execution?.backend !== 'vexelos-vm') assertCompatible(job.harness, contest.contest, job.agent_id);
     if (runtime && contest.contest.judge.kind !== 'local') {
       await checkOjReadiness(contest.contest.judge, ojAccounts);
     }
@@ -641,7 +649,7 @@ export async function verifyPlan(
 }
 export async function checkRuntime(plan: Plan) {
   if (plan.protocol_sha256 !== protocolDigest) throw new Error('Evaluation protocol changed; regenerate the plan');
-  for (const image of new Set(plan.jobs.map(job => job.image))) await inspectImage(image);
+  for (const image of new Set(plan.jobs.filter(job => job.execution?.backend !== 'vexelos-vm').map(job => job.image))) await inspectImage(image);
 }
 export async function executeJob(
   plan: Plan,
@@ -657,6 +665,7 @@ export async function executeJob(
     loadInputs?: PlanInputLoaders['loadInputs'];
   },
 ) {
+  job = planJobSchema.parse(job);
   const inputs = await verifyJob(plan, job, opts.store, opts.loadInputs ?? loadInputs);
   const key = await modelKey(inputs, opts.store);
   opts.signal.throwIfAborted();
@@ -666,6 +675,7 @@ export async function executeJob(
     : undefined;
   return runBench(inputs, {
     ...opts,
+    execution: job.execution,
     image: job.image,
     infer,
     key,
