@@ -123,6 +123,11 @@ class M1MockAgentAdapter {
   }
 }
 
+interface BridgeOptions {
+  m1MockAgent?: boolean;
+  onOutput?: (type: 'stdout' | 'stderr', chunk: Buffer) => void;
+}
+
 class SessionBridge implements VxCrSessionBridge {
   readonly brokerStream: Duplex;
   readonly completion: Promise<Completion>;
@@ -136,7 +141,8 @@ class SessionBridge implements VxCrSessionBridge {
   get stdout() { return Buffer.concat(this.out); }
   get stderr() { return Buffer.concat(this.err); }
 
-  constructor(send: (payload: Buffer) => Promise<void>, private readonly mock?: M1MockAgentAdapter) {
+  constructor(send: (payload: Buffer) => Promise<void>,
+              private readonly options: BridgeOptions, private readonly mock?: M1MockAgentAdapter) {
     this.completion = new Promise((resolve, reject) => {
       this.resolve = resolve;
       this.reject = reject;
@@ -186,8 +192,13 @@ class SessionBridge implements VxCrSessionBridge {
           this.fail(err instanceof Error ? err : new Error(String(err)));
         }
         break;
-      case M.STDOUT_CHUNK: this.out.push(payload); break;
-      case M.STDERR_CHUNK: this.err.push(payload); break;
+      case M.STDOUT_CHUNK:
+      case M.STDERR_CHUNK: {
+        const stdout = msg_type === M.STDOUT_CHUNK;
+        if (this.options.onOutput) this.options.onOutput(stdout ? 'stdout' : 'stderr', payload);
+        else (stdout ? this.out : this.err).push(payload);
+        break;
+      }
     }
   }
 
@@ -467,7 +478,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   /** Bind before SESSION_START so even the first FD 3 write reaches the host broker. */
-  openSessionBridge(id: bigint, opts: { m1MockAgent?: boolean } = {}): VxCrSessionBridge {
+  openSessionBridge(id: bigint, opts: BridgeOptions = {}): VxCrSessionBridge {
     if (this.failure) throw this.failure;
     if (!this.ready) throw new VxCrProtocolError('HELLO required');
     domain.parse(id);
@@ -479,7 +490,7 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
           await this.send(M.BROKER_IPC_MSG, id, payload);
         }
       })),
-      opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,
+      opts, opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,
     );
     this.bridges.set(id, bridge);
     return bridge;
@@ -487,17 +498,19 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 }
 
 export async function connectVxCrUnixSocket(socketPath: string, opts: VxCrTransportOptions & {
+  signal?: AbortSignal;
   connectTimeoutMs?: number;
   retryIntervalMs?: number;
 } = {}): Promise<VxCrTransport> {
   const deadline = performance.now() + (opts.connectTimeoutMs ?? 15_000);
   while (true) {
+    opts.signal?.throwIfAborted();
     const timeout = deadline - performance.now();
     if (timeout <= 0) throw new Error('VXCR connect timeout');
     const socket = createConnection(socketPath);
     const timer = setTimeout(() => socket.destroy(new Error('VXCR connect timeout')), timeout);
     try {
-      await once(socket, 'connect');
+      await once(socket, 'connect', { signal: opts.signal });
       return new VxCrTransport(socket, opts);
     } catch (err) {
       socket.destroy();
@@ -506,6 +519,6 @@ export async function connectVxCrUnixSocket(socketPath: string, opts: VxCrTransp
     } finally {
       clearTimeout(timer);
     }
-    await delay(Math.max(0, Math.min(deadline - performance.now(), opts.retryIntervalMs ?? 50)));
+    await delay(Math.max(0, Math.min(deadline - performance.now(), opts.retryIntervalMs ?? 50)), undefined, { signal: opts.signal });
   }
 }

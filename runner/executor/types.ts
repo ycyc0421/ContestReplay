@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Writable } from 'node:stream';
+import type { Duplex, Writable } from 'node:stream';
 import { z } from 'zod';
 import { canonical } from '../serialization.js';
 import type { HarnessEnv } from '../harnesses.js';
@@ -159,6 +159,9 @@ export function environmentAntiMixingKey(
 // --- ExecutorV1 (8 Methods) ---
 
 export interface ExecutorPrepareSpec {
+  /** Record the allocation before staging inputs, including partial prepares. */
+  readonly on_allocated?: (handle: ExecutionHandle) => void;
+  readonly attachments?: readonly { name: string; bytes: Uint8Array }[];
   readonly run_id: string;
   readonly harness: 'builtin-responses' | 'codex' | 'broker-fd';
   readonly harness_version: string;
@@ -183,6 +186,7 @@ export interface PreparedExecution {
 }
 
 export interface ExecutorStartSpec {
+  readonly bind_broker?: (stream: Duplex) => void;
   readonly deadline_ms?: number;
   readonly initial_input?: string;
   readonly on_stdout?: (chunk: Buffer) => void;
@@ -241,7 +245,7 @@ export interface ExecutorDestroyResult {
 
 export type ReconcileSpec =
   | { readonly mode: 'handle'; readonly handle: ExecutionHandle }
-  | { readonly mode: 'workspace'; readonly run_ids: readonly string[]; readonly workspace_root?: string };
+  | { readonly mode: 'workspace'; readonly run_ids: readonly string[]; readonly workspace_root?: string; readonly handles?: readonly ExecutionHandle[] };
 
 export interface ReconcileHandleResult {
   readonly run_id: string;
