@@ -7,7 +7,7 @@ import { duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { loadInputs } from '../dist/config.js';
 import {
-  VXCR_MSG_TYPE as M, VxCrTransport, VxCrProtocolError, attachHostBroker, connectVxCrUnixSocket,
+  VXCR_MSG_TYPE as M, VxCrTransport, VxCrProtocolError, VxCrRequestError, attachHostBroker, connectVxCrUnixSocket,
   crc32Ieee, decodeInputFilePutPayload, decodeVxCrFrame, encodeBrokerFrame, encodeVxCrFrame,
   encodeVxCrFrameAck, projectVexelReceiptSnapshotToTelemetry, telemetryProjectionV1Schema,
 } from '../dist/executor/index.js';
@@ -78,12 +78,13 @@ class Guest {
     return JSON.parse(bytes.subarray(4));
   }
 
-  receipt(id, abort = false) {
+  snapshot(id, abort, orphans = 0) {
     const raw = Buffer.alloc(196);
     raw.writeBigUInt64LE(id);
     raw.writeBigInt64LE(abort ? -1n : 0n, 16);
     raw.writeUInt32LE(abort ? 2 : 32, 24);
     raw.writeUInt32LE(1, 56);
+    raw.writeUInt32LE(orphans, 60);
     raw.writeUInt32LE(1, 72);
     raw.writeBigUInt64LE(4000n, 80);
     raw.writeUInt32LE(1, 128);
@@ -91,6 +92,10 @@ class Guest {
     raw.writeUInt32LE(20, 156);
     raw.writeUInt32LE(clock_khz, 192);
     this.send(M.RECEIPT_SNAPSHOT, id, raw);
+  }
+
+  receipt(id, abort = false) {
+    this.snapshot(id, abort);
     if (abort) {
       this.send(M.SESSION_CANCEL_ACK, id, json({ ok: true, aborted: true, session_domain_id: Number(id), orphans_reaped: 0 }));
     } else {
@@ -363,8 +368,7 @@ for (const [name, pattern, inject] of [
     guest.send(M.STDOUT_CHUNK, 1n, Buffer.from('x'), 2);
     guest.send(M.STDERR_CHUNK, 1n, Buffer.from('y'));
   }],
-  ['inner IPC length', /length/, guest => guest.send(M.BROKER_IPC_MSG, 1n, Buffer.alloc(5))],
-  ['overflow', /overflow/, (_guest, host) => host.putInputFile(3n, 'large', Buffer.alloc(524292)).catch(() => {})],
+  ['unbound receipt', /Unbound/, guest => guest.snapshot(3n, true)],
   ['ACK timeout', /ACK timeout/, () => {}],
 ]) {
   test('poisons pending and future work on ' + name, { timeout: 3000 }, async t => {
@@ -372,10 +376,11 @@ for (const [name, pattern, inject] of [
     const bridge = host.openSessionBridge(1n);
     const fault = once(host, 'fault');
     const pending = Promise.allSettled([
-      host.putInputFile(1n, 'input', Buffer.alloc(90000)), host.querySession(1n), host.querySession(2n), bridge.completion,
+      host.querySession(2n), host.putInputFile(1n, 'input', Buffer.alloc(90000)),
+      host.querySession(1n), host.querySession(3n), bridge.completion,
     ]);
-    await guest.read(M.INPUT_FILE_PUT, 1n, 3);
     await guest.read(M.SESSION_QUERY, 2n);
+    await guest.read(M.INPUT_FILE_PUT, 1n, 3);
     inject(guest, host);
     const [error] = await fault;
     assert.ok(error instanceof VxCrProtocolError);
@@ -424,4 +429,143 @@ test('cancel drops a queued broker reply before the domain can be reused', { tim
   await guest.read(M.SESSION_QUERY, 2n);
   guest.send(M.QUERY_ACK, 2n, json({ state: 'alive', session_domain_id: 2, boot_id: hex }));
   assert.equal((await query).state, 'alive');
+});
+
+async function queryAlive(host, guest, id) {
+  const query = host.querySession(id);
+  await guest.read(M.SESSION_QUERY, id);
+  guest.send(M.QUERY_ACK, id, json({ state: 'alive', session_domain_id: Number(id), boot_id: hex }));
+  assert.equal((await query).state, 'alive');
+  assert.equal(host.faulted, false);
+}
+
+test('Prepared cancellation accepts an unbound receipt only for the pending domain', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  await prepare(host, guest, 1n);
+  const cancel = host.cancelSession(1n);
+  await guest.read(M.SESSION_CANCEL, 1n);
+  guest.receipt(1n, true);
+  assert.equal((await cancel).aborted, true);
+  await queryAlive(host, guest, 2n);
+});
+
+test('autonomous abort completes from the receipt and ends FD 3 without an exit or ACK', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const bridge = host.openSessionBridge(1n);
+  const ended = once(bridge.brokerStream, 'end');
+  bridge.brokerStream.resume();
+  guest.snapshot(1n, true, 2);
+  assert.deepEqual(await bridge.completion, { ok: true, aborted: true, session_domain_id: 1n, orphans_reaped: 2 });
+  await ended;
+  assert.equal(bridge.brokerStream.writableEnded, true);
+  assert.equal(bridge.receiptSnapshot.receipt.flags, 2);
+  await queryAlive(host, guest, 2n);
+});
+
+test('explicit cancel waits for ACK after the abort receipt', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const bridge = host.openSessionBridge(1n);
+  const cancel = host.cancelSession(1n);
+  await guest.read(M.SESSION_CANCEL, 1n);
+  guest.snapshot(1n, true);
+  await queryAlive(host, guest, 2n);
+  assert.equal(bridge.brokerStream.writableEnded, false);
+  guest.send(M.SESSION_CANCEL_ACK, 1n, json({ ok: true, session_domain_id: 1, aborted: true, orphans_reaped: 0 }));
+  assert.deepEqual(await bridge.completion, await cancel);
+});
+
+test('natural exit wins a racing cancel with aborted:false', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const bridge = host.openSessionBridge(1n);
+  const cancel = host.cancelSession(1n);
+  await guest.read(M.SESSION_CANCEL, 1n);
+  guest.receipt(1n);
+  guest.send(M.SESSION_CANCEL_ACK, 1n, json({ ok: true, session_domain_id: 1, aborted: false, orphans_reaped: 0 }));
+  assert.equal((await cancel).aborted, false);
+  assert.equal((await bridge.completion).exit_code, 0);
+  await queryAlive(host, guest, 2n);
+});
+
+test('destroy failures preserve the bridge and receipt for retry', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  const bridge = host.openSessionBridge(1n);
+  for (const failure of [
+    { domain_destroyed: false, error: 'wt_discard_failed' },
+    { domain_destroyed: true, error: 'inputs_unlink_failed', used_pages_after: 0 },
+  ]) {
+    const destroy = host.destroySession(1n);
+    await guest.read(M.SESSION_DESTROY, 1n);
+    if (!failure.domain_destroyed) guest.snapshot(1n, true);
+    guest.send(M.DESTROY_CONFIRMED, 1n, json({ confirmed: false, sandbox_destroyed: false, ...failure }));
+    await assert.rejects(destroy, err => err instanceof VxCrRequestError && err.message.includes(failure.error));
+    assert.equal(bridge.brokerStream.writableEnded, false);
+    assert.equal(bridge.receiptSnapshot.receipt.domain_id, 1n);
+    assert.throws(() => host.openSessionBridge(1n), /Duplicate/);
+    await queryAlive(host, guest, 2n);
+  }
+  const retry = host.destroySession(1n);
+  await guest.read(M.SESSION_DESTROY, 1n);
+  guest.send(M.DESTROY_CONFIRMED, 1n, json({
+    confirmed: true, domain_destroyed: true, sandbox_destroyed: false, used_pages_after: 0,
+  }));
+  assert.deepEqual(await bridge.completion, await retry);
+});
+
+for (const [name, payload, pattern] of [
+  ['length', Buffer.alloc(5), /length/],
+  ['UTF-8', Buffer.from([1, 0, 0, 0, 255]), /UTF-8/],
+  ['JSON', Buffer.from([1, 0, 0, 0, 123]), /JSON/],
+  ['mock parameters', encodeBrokerFrame({ op: 'model.infer', params: {} }), /prompt/],
+]) {
+  test('invalid inner ' + name + ' fails only its bridge', { timeout: 3000 }, async t => {
+    const { host, guest } = await setup(t);
+    const bad = host.openSessionBridge(1n, { m1MockAgent: true });
+    const good = host.openSessionBridge(2n);
+    const failed = once(bad.brokerStream, 'error');
+    guest.send(M.BROKER_IPC_MSG, 1n, payload);
+    await assert.rejects(bad.completion, pattern);
+    await failed;
+    assert.equal(bad.brokerStream.destroyed, true);
+    // Late bytes and the terminal receipt still belong to the failed domain.
+    guest.send(M.STDOUT_CHUNK, 1n, Buffer.from('late'));
+    guest.snapshot(1n, true);
+    guest.send(M.STDOUT_CHUNK, 2n, Buffer.from('healthy'));
+    guest.receipt(2n);
+    assert.equal((await good.completion).exit_code, 0);
+    assert.equal(good.stdout.toString(), 'healthy');
+    assert.equal(bad.receiptSnapshot.receipt.domain_id, 1n);
+    assert.equal(host.faulted, false);
+  });
+}
+
+test('oversize PUT including path and header rejects before writing', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  await assert.rejects(host.putInputFile(1n, 'large', Buffer.alloc(524292)), VxCrRequestError);
+  await queryAlive(host, guest, 1n);
+});
+
+test('concurrent chunked PUTs share one TX window while reverse ACKs bypass it', { timeout: 3000 }, async t => {
+  const { host, guest } = await setup(t);
+  host.openSessionBridge(2n);
+  const first = host.putInputFile(1n, 'a', Buffer.alloc(86000, 1));
+  const second = host.putInputFile(2n, 'b', Buffer.alloc(90000, 2));
+  const head = await guest.read(M.INPUT_FILE_PUT, 1n, 3);
+  const firstSeq = guest.expected - 1n;
+  guest.send(M.STDOUT_CHUNK, 2n, Buffer.from('reverse'), 1);
+  const reverse = await guest.read(M.FRAME_ACK, 0n);
+  assert.equal(reverse.readBigUInt64LE(), guest.seq - 1n);
+  guest.stream.write(encodeVxCrFrameAck({ boot_id: boot, seq: guest.seq++, ack_seq: firstSeq }));
+  const tail = await guest.read(M.INPUT_FILE_PUT, 1n, 7);
+  assert.deepEqual(decodeInputFilePutPayload(Buffer.concat([head, tail])).data, Buffer.alloc(86000, 1));
+  guest.ack();
+  // The second transfer can start before the first RPC reply.
+  const next = await guest.read(M.INPUT_FILE_PUT, 2n, 3);
+  guest.ack();
+  const last = await guest.read(M.INPUT_FILE_PUT, 2n, 7);
+  assert.deepEqual(decodeInputFilePutPayload(Buffer.concat([next, last])).data, Buffer.alloc(90000, 2));
+  guest.ack();
+  guest.send(M.INPUT_FILE_PUT_ACK, 2n, json({ ok: true, bytes: 90000 }));
+  guest.send(M.INPUT_FILE_PUT_ACK, 1n, json({ ok: true, bytes: 86000 }));
+  await Promise.all([first, second]);
+  assert.equal(host.faulted, false);
 });

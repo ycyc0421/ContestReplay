@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { BrokerFrameDecoder, encodeBrokerFrame } from './broker-fd.js';
 import { VXCR_MAX_FRAME_PAYLOAD_BYTES, VXCR_MAX_REASSEMBLED_BYTES } from './types.js';
 import {
-  VXCR_FLAG_ACK_REQ, VXCR_FLAG_STREAM_CHUNK, VXCR_FLAG_STREAM_EOF, VXCR_MSG_TYPE as M,
+  RECEIPT_FLAG_ABORTED, VXCR_FLAG_ACK_REQ, VXCR_FLAG_STREAM_CHUNK, VXCR_FLAG_STREAM_EOF, VXCR_MSG_TYPE as M,
   VxCrChunkReassembler, VxCrProtocolError, decodeReceiptSnapshotV1, encodeInputFilePutPayload,
   encodeVxCrFrame, encodeVxCrFrameAck,
   type ReceiptSnapshotV1, type ReassembledVxCrMessage, type VxCrMsgType,
@@ -39,10 +39,17 @@ const helloReply = z.object({
 const ok = z.literal(true);
 const prepared = z.object({ ok, session_domain_id: domain, wt_id: domain });
 const started = z.object({ ok, session_domain_id: domain, pid: z.int().positive() });
-const cancelled = z.object({ ok, session_domain_id: domain, aborted: ok, orphans_reaped: z.uint32() });
+const cancelled = z.object({ ok, session_domain_id: domain, aborted: z.boolean(), orphans_reaped: z.uint32() });
 const destroyed = z.object({
   confirmed: ok, domain_destroyed: ok, sandbox_destroyed: z.literal(false), used_pages_after: z.uint32(),
 });
+const destroyReply = z.discriminatedUnion('confirmed', [
+  destroyed,
+  z.object({
+    confirmed: z.literal(false), domain_destroyed: z.boolean(), sandbox_destroyed: z.literal(false),
+    used_pages_after: z.uint32().optional(), error: z.string(),
+  }),
+]);
 const exitFields = z.object({
   exit_code: z.int(), flags: z.uint32(), oom_scope: z.enum(['none', 'tool_subdomain', 'session']),
 });
@@ -124,13 +131,12 @@ class SessionBridge implements VxCrSessionBridge {
   private readonly err: Buffer[] = [];
   private resolve!: (value: Completion) => void;
   private reject!: (error: Error) => void;
-  private ended = false;
+  private state: 'open' | 'finished' | 'failed' = 'open';
 
   get stdout() { return Buffer.concat(this.out); }
   get stderr() { return Buffer.concat(this.err); }
 
-  constructor(send: (payload: Buffer) => Promise<void>, fault: (error: Error) => void,
-              private readonly mock?: M1MockAgentAdapter) {
+  constructor(send: (payload: Buffer) => Promise<void>, private readonly mock?: M1MockAgentAdapter) {
     this.completion = new Promise((resolve, reject) => {
       this.resolve = resolve;
       this.reject = reject;
@@ -139,7 +145,7 @@ class SessionBridge implements VxCrSessionBridge {
     void this.completion.catch(() => {});
     let pending: Buffer = Buffer.alloc(0);
     const write = async (bytes: Buffer) => {
-      if (this.ended) return;
+      if (this.state !== 'open') return;
       pending = Buffer.concat([pending, bytes]);
       while (pending.length >= 4) {
         const size = 4 + pending.readUInt32LE();
@@ -161,47 +167,47 @@ class SessionBridge implements VxCrSessionBridge {
         callback(pending.length ? new VxCrProtocolError('Truncated broker frame') : null);
       },
     });
-    this.brokerStream.on('error', fault);
+    this.brokerStream.on('error', error => this.fail(error));
   }
 
-  receive({ msg_type, payload, session_domain_id }: ReassembledVxCrMessage) {
-    if (this.ended) throw new VxCrProtocolError('Data after session end');
+  receive({ msg_type, payload }: ReassembledVxCrMessage) {
+    // A failed FD can still have queued guest output before the domain is reaped.
+    if (this.state === 'failed') return;
+    if (this.state === 'finished') throw new VxCrProtocolError('Data after session end');
     switch (msg_type) {
       case M.BROKER_IPC_MSG:
-        if (payload.length < 4 || payload.readUInt32LE() + 4 !== payload.length) {
-          throw new VxCrProtocolError('Invalid BROKER_IPC_MSG length');
+        try {
+          if (payload.length < 4 || payload.readUInt32LE() + 4 !== payload.length) {
+            throw new VxCrProtocolError('Invalid BROKER_IPC_MSG length');
+          }
+          const [request] = new BrokerFrameDecoder().push(payload);
+          this.brokerStream.push(this.mock?.toHost(payload, request!.message) ?? payload);
+        } catch (err) {
+          this.fail(err instanceof Error ? err : new Error(String(err)));
         }
-        const [request] = new BrokerFrameDecoder().push(payload);
-        this.brokerStream.push(this.mock?.toHost(payload, request!.message) ?? payload);
         break;
       case M.STDOUT_CHUNK: this.out.push(payload); break;
       case M.STDERR_CHUNK: this.err.push(payload); break;
-      case M.RECEIPT_SNAPSHOT:
-        if (this.receiptSnapshot) throw new VxCrProtocolError('Duplicate receipt');
-        this.receiptSnapshot = decodeReceiptSnapshotV1(payload);
-        if (this.receiptSnapshot.receipt.domain_id !== session_domain_id) {
-          throw new VxCrProtocolError('Receipt domain mismatch');
-        }
-        break;
     }
   }
 
   finish(result: Completion) {
-    if (this.ended) return;
-    this.ended = true;
+    if (this.state !== 'open') return;
+    this.state = 'finished';
     this.brokerStream.end();
     this.brokerStream.push(null);
     this.resolve(result);
   }
 
   fail(error: Error) {
-    this.ended = true;
+    if (this.state !== 'open') return;
+    this.state = 'failed';
     this.reject(error);
     this.brokerStream.destroy(error);
   }
 }
 
-class VxCrRequestError extends Error {}
+export class VxCrRequestError extends Error {}
 
 interface Waiter<T> {
   resolve: (value: T) => void;
@@ -211,7 +217,7 @@ interface Waiter<T> {
 export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   private readonly decoder: VxCrChunkReassembler;
   private readonly bridges = new Map<bigint, SessionBridge>();
-  private readonly queues = new Map<bigint, Promise<void>>();
+  private readonly queues = new Map<bigint | 'tx', Promise<void>>();
   private readonly replies = new Map<bigint, Waiter<ReassembledVxCrMessage> & { type: VxCrMsgType }>();
   private readonly pendingWrites = new Set<(error: Error) => void>();
   private readonly acks = new Map<bigint, Waiter<void>>();
@@ -278,8 +284,26 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   private receive(message: ReassembledVxCrMessage) {
     const { session_domain_id: id, msg_type: type } = message;
     if (!this.ready && type !== M.HELLO_ACK) throw new VxCrProtocolError('Expected HELLO_ACK');
+    if (type === M.RECEIPT_SNAPSHOT) {
+      const bridge = this.bridges.get(id);
+      const pending = this.replies.get(id)?.type;
+      const stopping = pending === M.SESSION_CANCEL_ACK || pending === M.DESTROY_CONFIRMED;
+      // Prepared domains can be cancelled before a broker FD is bound.
+      if (!bridge && !stopping) throw new VxCrProtocolError('Unbound session domain');
+      if (bridge?.receiptSnapshot) throw new VxCrProtocolError('Duplicate receipt');
+      const snapshot = decodeReceiptSnapshotV1(message.payload);
+      const { domain_id, flags, orphans_reaped } = snapshot.receipt;
+      if (domain_id !== id) throw new VxCrProtocolError('Receipt domain mismatch');
+      if (!bridge) return;
+      bridge.receiptSnapshot = snapshot;
+      // Autonomous guest aborts have neither SESSION_EXITED nor an RPC reply.
+      if (!stopping && (flags & RECEIPT_FLAG_ABORTED)) {
+        bridge.finish({ ok: true, session_domain_id: id, aborted: true, orphans_reaped });
+      }
+      return;
+    }
     if (type === M.BROKER_IPC_MSG || type === M.STDOUT_CHUNK || type === M.STDERR_CHUNK ||
-        type === M.RECEIPT_SNAPSHOT || type === M.SESSION_EXITED) {
+        type === M.SESSION_EXITED) {
       const bridge = this.bridges.get(id);
       if (!bridge) throw new VxCrProtocolError('Unbound session domain');
       if (type === M.SESSION_EXITED) {
@@ -297,8 +321,10 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     waiter.resolve(message);
   }
 
-  // M1 has no request IDs. Serialize each domain, including domain zero for prepares.
-  private enqueue<T>(id: bigint, work: () => Promise<T>): Promise<T> {
+  // M1 has no request IDs. Each domain queues whole RPCs, including domain zero
+  // for prepares. The shared TX queue holds only the send through its last ACK:
+  // two full frames exceed the COM2 ring. Reverse FRAME_ACKs bypass both queues.
+  private enqueue<T>(id: bigint | 'tx', work: () => Promise<T>): Promise<T> {
     const result = (this.queues.get(id) ?? Promise.resolve()).then(() => {
       if (this.failure) throw this.failure;
       return work();
@@ -324,7 +350,6 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 
   private async send(type: VxCrMsgType, id: bigint, payload: Buffer) {
     try {
-      if (payload.length > VXCR_MAX_REASSEMBLED_BYTES) throw new VxCrProtocolError('VXCR message overflow');
       const chunked = payload.length > VXCR_MAX_FRAME_PAYLOAD_BYTES;
       for (let offset = 0; offset < payload.length; offset += VXCR_MAX_FRAME_PAYLOAD_BYTES) {
         if (this.failure) throw this.failure;
@@ -359,6 +384,9 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 
   private rpc<T>(id: bigint, type: VxCrMsgType, replyType: VxCrMsgType, schema: z.ZodType<T>,
                  payload: Buffer = Buffer.from('{}')): Promise<T> {
+    if (payload.length > VXCR_MAX_REASSEMBLED_BYTES) {
+      return Promise.reject(new VxCrRequestError('VXCR message overflow'));
+    }
     return this.enqueue(id, async () => {
       if (type === M.HELLO_REQ) {
         if (this.ready) throw new VxCrProtocolError('HELLO already completed');
@@ -366,12 +394,18 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
         if (!this.ready) throw new VxCrProtocolError('HELLO required');
         if (type !== M.SESSION_PREPARE) domain.parse(id);
       }
-      const timer = setTimeout(() => this.fail(new VxCrProtocolError('VXCR RPC timeout')), this.opts.rpcTimeoutMs ?? 60_000);
+      let timer: NodeJS.Timeout | undefined;
       try {
+        let waiter!: Waiter<ReassembledVxCrMessage>;
         const reply = new Promise<ReassembledVxCrMessage>((resolve, reject) => {
-          this.replies.set(id, { type: replyType, resolve, reject });
+          waiter = { resolve, reject };
         });
-        const [message] = await Promise.all([reply, this.send(type, id, payload)]);
+        const sent = this.enqueue('tx', () => {
+          timer = setTimeout(() => this.fail(new VxCrProtocolError('VXCR RPC timeout')), this.opts.rpcTimeoutMs ?? 60_000);
+          this.replies.set(id, { type: replyType, ...waiter });
+          return this.send(type, id, payload);
+        });
+        const [message] = await Promise.all([reply, sent]);
         if (this.failure) throw this.failure;
         const body = controlBody(message);
         const error = failed.safeParse(body);
@@ -421,7 +455,8 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
   }
 
   async destroySession(id: bigint) {
-    const result = await this.rpc(id, M.SESSION_DESTROY, M.DESTROY_CONFIRMED, destroyed);
+    const result = await this.rpc(id, M.SESSION_DESTROY, M.DESTROY_CONFIRMED, destroyReply);
+    if (!result.confirmed) throw new VxCrRequestError('VXCR destroy failed: ' + result.error);
     this.bridges.get(id)?.finish(result);
     this.bridges.delete(id);
     return result;
@@ -438,13 +473,12 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
     domain.parse(id);
     if (this.bridges.has(id)) throw new VxCrProtocolError('Duplicate session bridge');
     const bridge: SessionBridge = new SessionBridge(
-      payload => this.enqueue(id, async () => {
+      payload => this.enqueue(id, () => this.enqueue('tx', async () => {
         // A cancellation can finish while the broker is preparing its response.
         if (!bridge.brokerStream.writableEnded && !bridge.brokerStream.destroyed) {
           await this.send(M.BROKER_IPC_MSG, id, payload);
         }
-      }),
-      error => this.fail(error),
+      })),
       opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,
     );
     this.bridges.set(id, bridge);

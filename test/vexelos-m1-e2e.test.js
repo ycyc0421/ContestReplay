@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agentRevision, loadInputs } from '../dist/config.js';
 import {
   DOMAIN_OOM_SCOPE_SESSION, DOMAIN_OOM_SCOPE_TOOL_SUBDOMAIN, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_OOM_HIT,
-  BrokerFrameDecoder, VxCrTransport, attachHostBroker, computeEnvironmentFingerprint, connectVxCrUnixSocket,
+  BrokerFrameDecoder, VxCrRequestError, VxCrTransport, attachHostBroker, computeEnvironmentFingerprint, connectVxCrUnixSocket,
   encodeVxCrFrame, projectVexelReceiptSnapshotToTelemetry, telemetryProjectionV1Schema, VXCR_MSG_TYPE,
 } from '../dist/executor/index.js';
 import { protocolDigestForPreset, resolveProtocolPreset } from '../dist/protocol.js';
@@ -401,6 +401,42 @@ test('VexelOS M1 production ISO over COM2', { skip: !iso, timeout: 300_000 }, as
     await destroy(host, session.id);
   }
   await t.test('E2E-2 strict FD v1 without adapter', t => strictContest(t, 'STRICT'));
+
+  await t.test('cancel a Prepared domain before binding FD 3', async () => {
+    const bin_path = '/usr/bin/cr_mock_agent';
+    const { session_domain_id: id } = await host.prepareSession({
+      run_id: randomUUID(), ...limits, bin_path, argv: [bin_path, '--mode', 'contest'],
+    });
+    assert.equal((await host.cancelSession(id)).aborted, true);
+    assert.equal((await host.querySession(id)).state, 'stopped');
+    await assert.rejects(host.startSession(id), err => err instanceof VxCrRequestError && /invalid_state/.test(err.message));
+    await destroy(host, id);
+    assert.equal(host.faulted, false);
+  });
+
+  await t.test('bad-ipc aborts autonomously during a healthy sibling contest', { timeout: 45_000 }, async t => {
+    const gate = Promise.withResolvers();
+    const bad = await prepare(t, host, inputs, null, { mode: 'bad-ipc' });
+    const good = await prepare(t, host, inputs, 'GOOD_SIBLING', { strict: true, inferGate: gate.promise });
+    try {
+      await host.startSession(good.id);
+      await good.inferring;
+      await host.startSession(bad.id);
+      const abort = await bad.bridge.completion;
+      assert.equal(abort.aborted, true);
+      assert.equal(abort.session_domain_id, bad.id);
+      assert.ok(bad.bridge.receiptSnapshot.receipt.flags & RECEIPT_FLAG_ABORTED);
+      assert.equal(abort.orphans_reaped, project(t, hello, bad).resources.orphans_reaped.value);
+      assert.equal(bad.bridge.brokerStream.writableEnded, true);
+      assert.equal((await host.querySession(good.id)).state, 'alive');
+      await destroy(host, bad.id);
+    } finally {
+      gate.resolve();
+    }
+    await healthy(t, hello, good);
+    await destroy(host, good.id);
+    assert.equal(host.faulted, false);
+  });
 
   await t.test('E2E-3 cancel process tree while peer is in model.infer', async t => {
     const gate = Promise.withResolvers();
