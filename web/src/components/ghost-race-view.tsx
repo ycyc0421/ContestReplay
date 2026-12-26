@@ -10,6 +10,7 @@ import {
 } from '@web/lib/ghost-race';
 import { cn, formatDuration, formatNumber } from '@web/lib/utils';
 import { Badge, Button, Card, Select, SelectItem } from './ui';
+import { VendorIcon } from './vendor-icon';
 
 function SeriesMarker({
   series,
@@ -226,11 +227,10 @@ export function GhostRaceView({
       <Card className="overflow-hidden">
         <div className="flex flex-col gap-3 border-b border-border-subtle bg-surface-subtle/60 px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
-              SYNCHRONIZED GHOST RACING
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-foreground">{timeline.contest_title}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15px] font-bold tracking-[-0.015em] text-foreground">
+                赛时竞速 · {timeline.contest_title}
+              </h2>
               <Badge tone="solid">{timeline.scoring_mode.toUpperCase()}</Badge>
               <span className="font-mono text-[11px] text-muted-foreground">
                 {timeline.participants.length} 条轨迹 · 数据 v{timeline.data_version}
@@ -339,6 +339,13 @@ export function GhostRaceView({
                       />
                     </svg>
                     <SeriesMarker series={series} size={6} />
+                    <VendorIcon
+                      vendor={p.model_vendor}
+                      requested={p.model_requested}
+                      familyKey={p.model_family_key}
+                      size="xs"
+                      framed={false}
+                    />
                     <span>{p.agent_name}</span>
                     {p.source === 'imported' && (
                       <span className="rounded-[2px] bg-[var(--series-2)]/15 px-1 font-mono text-[9px] text-[var(--series-2)]">
@@ -511,6 +518,12 @@ export function GhostRaceView({
                 <div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <SeriesMarker series={series} size={8} />
+                    <VendorIcon
+                      vendor={row.model_vendor}
+                      requested={row.model_requested}
+                      familyKey={row.model_family_key}
+                      size="sm"
+                    />
                     <span className="text-xs font-semibold text-foreground">{row.agent_name}</span>
                     {row.source === 'imported' && <Badge tone="teal">自跑导入</Badge>}
                     {row.unranked && <Badge tone="warning">未计名次</Badge>}

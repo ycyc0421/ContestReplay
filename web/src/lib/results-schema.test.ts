@@ -17,6 +17,37 @@ const RUN_UUID_1 = '11111111-1111-4111-8111-111111111111';
 const RUN_UUID_2 = '22222222-2222-4222-8222-222222222222';
 const RUN_UUID_3 = '33333333-3333-4333-8333-333333333333';
 
+const v4Run = {
+  run_id: RUN_UUID_2,
+  contest_id: 'demo-icpc',
+  data_version: 1,
+  contest_revision: DIGEST_A,
+  protocol_id: 'broker-fd-v1',
+  protocol_version: 2,
+  protocol_sha256: DIGEST_B,
+  agent_id: 'vexel-agent',
+  agent_revision: DIGEST_C,
+  harness: { kind: 'codex', version: '0.170.0' },
+  model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'] },
+  score: 2,
+  max_score: 5,
+  environment_fingerprint: {
+    schema_version: 1,
+    backend: 'vexelos-vm',
+    backend_version: '0.1.0',
+    kernel_sha: `sha256:${DIGEST_A}`,
+    image_or_rootfs_sha: `sha256:${DIGEST_B}`,
+    abi_profile: 'vexelos-x86_64-musl-abi-v1',
+    topology: 'vm_1to1',
+    harness_version: '0.170.0',
+    toolchain_version: 'musl-1.2.5',
+    resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
+    protocol_fingerprint: DIGEST_B,
+    fingerprint_sha256: DIGEST_C,
+  },
+  submissions: [],
+};
+
 function collectSourceFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -169,7 +200,7 @@ describe('results-schema v1/v2/v3 parsing & normalization', () => {
 
     const wrongVersion = parseResultsBundle({ schema_version: 99, results: [] }, 'imported');
     expect(wrongVersion.ok).toBe(false);
-    if (!wrongVersion.ok) expect(wrongVersion.error).toContain('schema_version');
+    if (!wrongVersion.ok) expect(wrongVersion.error).toContain('schema_version 1 / 2 / 3 / 4');
 
     const privateField = parseResultsBundle(
       {
@@ -199,7 +230,55 @@ describe('results-schema v1/v2/v3 parsing & normalization', () => {
     expect(sample.ok).toBe(true);
     if (sample.ok) {
       expect(sample.results.length).toBe(2);
+      expect(sample.duplicateConflicts).toEqual([]);
     }
+  });
+
+  it('detects within-bundle identical and conflicting duplicate run_ids explicitly', () => {
+    const baseRun = {
+      run_id: RUN_UUID_1,
+      contest_id: 'demo-icpc',
+      contest_title: 'Demo ICPC',
+      data_version: 2,
+      contest_revision: DIGEST_A,
+      protocol_id: 'codex-pdf-pages-mcp',
+      protocol_version: 1,
+      protocol_sha256: DIGEST_B,
+      agent_id: 'agent-a',
+      agent_name: 'Agent A',
+      agent_revision: DIGEST_C,
+      harness: { kind: 'codex', version: '0.170.0' },
+      model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'], vendor: 'openai', speed_tier: 'standard' as const },
+      score: 1,
+      max_score: 5,
+      submissions: [{ id: 's1', problem_id: 'A', elapsed_ms: 600_000, verdict: 'AC' }],
+    };
+
+    const identicalParsed = parseResultsBundle({ schema_version: 3, results: [baseRun, { ...baseRun }] }, 'imported');
+    expect(identicalParsed.ok).toBe(true);
+    if (identicalParsed.ok) {
+      expect(identicalParsed.duplicateConflicts).toHaveLength(1);
+      expect(identicalParsed.duplicateConflicts[0]?.kind).toBe('within_import_identical');
+    }
+
+    const conflictingParsed = parseResultsBundle(
+      { schema_version: 3, results: [baseRun, { ...baseRun, agent_name: 'Agent A Modified', score: 3 }] },
+      'imported',
+    );
+    expect(conflictingParsed.ok).toBe(true);
+    if (conflictingParsed.ok) {
+      expect(conflictingParsed.duplicateConflicts).toHaveLength(1);
+      expect(conflictingParsed.duplicateConflicts[0]?.kind).toBe('within_import_conflict');
+    }
+  });
+
+  it('flags a repeated v4 run_id with a different kernel as a conflict', () => {
+    const otherKernel = {
+      ...v4Run,
+      environment_fingerprint: { ...v4Run.environment_fingerprint, kernel_sha: `sha256:${DIGEST_C}` },
+    };
+    const parsed = parseResultsBundle({ schema_version: 4, results: [v4Run, otherKernel] }, 'imported');
+    expect(parsed).toMatchObject({ ok: true, duplicateConflicts: [{ kind: 'within_import_conflict' }] });
   });
 
   it('parses schema_version 4 with environment_fingerprint, enforces no-fake-zero metrics, and normalizes legacy v1-v3 environments', () => {
@@ -232,44 +311,7 @@ describe('results-schema v1/v2/v3 parsing & normalization', () => {
       expect(v3.results[0]?.environment).toEqual(LEGACY_DOCKER_ENVIRONMENT_KEY);
     }
 
-    const v4 = parseResultsBundle(
-      {
-        schema_version: 4,
-        results: [
-          {
-            run_id: RUN_UUID_2,
-            contest_id: 'demo-icpc',
-            data_version: 1,
-            contest_revision: DIGEST_A,
-            protocol_id: 'broker-fd-v1',
-            protocol_version: 2,
-            protocol_sha256: DIGEST_B,
-            agent_id: 'vexel-agent',
-            agent_revision: DIGEST_C,
-            harness: { kind: 'codex', version: '0.170.0' },
-            model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'] },
-            score: 2,
-            max_score: 5,
-            environment_fingerprint: {
-              schema_version: 1,
-              backend: 'vexelos-vm',
-              backend_version: '0.1.0',
-              kernel_sha: `sha256:${DIGEST_A}`,
-              image_or_rootfs_sha: `sha256:${DIGEST_B}`,
-              abi_profile: 'vexelos-x86_64-musl-abi-v1',
-              topology: 'vm_1to1',
-              harness_version: '0.170.0',
-              toolchain_version: 'musl-1.2.5',
-              resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
-              protocol_fingerprint: DIGEST_B,
-              fingerprint_sha256: DIGEST_C,
-            },
-            submissions: [],
-          },
-        ],
-      },
-      'imported',
-    );
+    const v4 = parseResultsBundle({ schema_version: 4, results: [v4Run] }, 'imported');
     expect(v4.ok).toBe(true);
     if (v4.ok) {
       expect(v4.schema_version).toBe(4);
@@ -301,6 +343,7 @@ describe('Zero-Runner / Zero-Secret Static Isolation Boundary', () => {
       /from\s+['"]node:/,
       /['"][^'"]*(?:connections|oj-accounts|credential-redaction|\/push)['"]/,
       /\bprocess\.env\b/,
+      /https?:\/\/[^\s'"]+\.(?:svg|png|jpg|jpeg|webp|woff2?|css|js)/i,
     ];
 
     const violations: string[] = [];

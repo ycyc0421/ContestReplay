@@ -13,7 +13,7 @@ try {
     (!saved && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.classList.toggle('dark', prefersDark);
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', prefersDark ? '#121314' : '#f3f3f1');
+  if (meta) meta.setAttribute('content', prefersDark ? '#0f1012' : '#f5f5f2');
 } catch {
   // Ignore storage restrictions
 }

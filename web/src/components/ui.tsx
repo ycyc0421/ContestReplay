@@ -140,7 +140,7 @@ export function SegmentedTabs<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex max-w-full flex-wrap items-center rounded-[3px] border bg-muted/75 p-0.5 text-muted-foreground',
+        'inline-flex max-w-full flex-wrap items-center rounded-[3px] border border-border bg-surface-head p-[2px] text-ink-secondary',
         className,
       )}
     >
@@ -165,16 +165,16 @@ export function SegmentedTabs<T extends string>({
               if (item.value !== value) onValueChange(item.value);
             }}
             className={cn(
-              'relative inline-flex items-center justify-center gap-1.5 rounded-[2px] font-medium transition-colors duration-150 focus-visible:z-10',
-              size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-xs sm:text-sm',
-              active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
+              'relative inline-flex items-center justify-center gap-1 rounded-[2px] transition-colors duration-150 focus-visible:z-10',
+              size === 'sm' ? 'h-[24px] px-2.5 text-[12px]' : 'h-8 px-3 text-xs sm:text-sm',
+              active ? 'font-semibold text-foreground' : 'font-medium text-ink-secondary hover:text-foreground',
             )}
           >
             {active && (
               <motion.span
                 layoutId={`web-seg-${id}`}
                 transition={reduced ? { duration: 0 } : SPRING_INDICATOR}
-                className="absolute inset-0 rounded-[2px] border border-border/80 bg-card"
+                className="absolute inset-0 rounded-[2px] bg-surface shadow-[0_1px_1px_rgba(0,0,0,0.06)]"
               />
             )}
             <span className="relative z-10 inline-flex items-center gap-1.5 whitespace-nowrap">

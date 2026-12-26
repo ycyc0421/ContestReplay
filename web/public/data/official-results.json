@@ -347,7 +347,7 @@
         {
           "id": "ic3-s1",
           "problem_id": "A",
-          "elapsed_ms": 360000,
+          "elapsed_ms": 540000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -356,7 +356,7 @@
         {
           "id": "ic3-s2",
           "problem_id": "B",
-          "elapsed_ms": 900000,
+          "elapsed_ms": 1320000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -365,15 +365,16 @@
         {
           "id": "ic3-s3",
           "problem_id": "C",
-          "elapsed_ms": 1740000,
-          "verdict": "WA",
+          "elapsed_ms": 2340000,
+          "verdict": "AC",
           "language": "cpp20",
+          "score": 1,
           "max_points": 1
         },
         {
           "id": "ic3-s4",
-          "problem_id": "C",
-          "elapsed_ms": 2100000,
+          "problem_id": "D",
+          "elapsed_ms": 4080000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -381,17 +382,16 @@
         },
         {
           "id": "ic3-s5",
-          "problem_id": "D",
-          "elapsed_ms": 3420000,
-          "verdict": "AC",
+          "problem_id": "E",
+          "elapsed_ms": 5640000,
+          "verdict": "WA",
           "language": "cpp20",
-          "score": 1,
           "max_points": 1
         },
         {
           "id": "ic3-s6",
           "problem_id": "E",
-          "elapsed_ms": 5340000,
+          "elapsed_ms": 6240000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -400,15 +400,16 @@
         {
           "id": "ic3-s7",
           "problem_id": "F",
-          "elapsed_ms": 7920000,
-          "verdict": "WA",
+          "elapsed_ms": 8940000,
+          "verdict": "AC",
           "language": "cpp20",
+          "score": 1,
           "max_points": 1
         },
         {
           "id": "ic3-s8",
-          "problem_id": "F",
-          "elapsed_ms": 8880000,
+          "problem_id": "G",
+          "elapsed_ms": 10440000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -416,17 +417,16 @@
         },
         {
           "id": "ic3-s9",
-          "problem_id": "G",
-          "elapsed_ms": 11700000,
-          "verdict": "AC",
+          "problem_id": "H",
+          "elapsed_ms": 13200000,
+          "verdict": "WA",
           "language": "cpp20",
-          "score": 1,
           "max_points": 1
         },
         {
           "id": "ic3-s10",
           "problem_id": "H",
-          "elapsed_ms": 14280000,
+          "elapsed_ms": 14880000,
           "verdict": "WA",
           "language": "cpp20",
           "max_points": 1
@@ -434,8 +434,8 @@
         {
           "id": "ic3-s11",
           "problem_id": "H",
-          "elapsed_ms": 15300000,
-          "verdict": "TLE",
+          "elapsed_ms": 16260000,
+          "verdict": "WA",
           "language": "cpp20",
           "max_points": 1
         }
@@ -640,7 +640,7 @@
         {
           "id": "ic5-s6",
           "problem_id": "E",
-          "elapsed_ms": 7680000,
+          "elapsed_ms": 5280000,
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
@@ -1436,6 +1436,1047 @@
           "verdict": "AC",
           "language": "cpp20",
           "score": 1,
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "6ab3c62a-d769-4d9d-8685-6f678913c702",
+      "agent_id": "codex-gpt53-high-fast",
+      "agent_name": "GPT-5.3 Codex · High (Fast)",
+      "agent_revision": "08dce1c2d883e09448b591a60f8cbc9b6166db3bbf5449143ed8165edd7f6a53",
+      "harness": {
+        "kind": "codex",
+        "version": "0.170.0"
+      },
+      "model": {
+        "requested": "gpt-5.3-codex",
+        "observed": [
+          "gpt-5.3-codex-2026-02"
+        ],
+        "family": "gpt-5.3-codex",
+        "vendor": "openai",
+        "reasoning_effort": "high",
+        "speed_tier": "fast",
+        "service_tier": "fast"
+      },
+      "score": 9,
+      "telemetry": {
+        "model_turns": 126,
+        "model_wait_ms": 5180000,
+        "total_input_tokens": 2050000,
+        "total_output_tokens": 229000,
+        "wall_ms": 17100000
+      },
+      "submissions": [
+        {
+          "id": "ic1r2-s1",
+          "problem_id": "A",
+          "elapsed_ms": 540000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s2",
+          "problem_id": "B",
+          "elapsed_ms": 1320000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s3",
+          "problem_id": "C",
+          "elapsed_ms": 2280000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s4",
+          "problem_id": "C",
+          "elapsed_ms": 2760000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s5",
+          "problem_id": "D",
+          "elapsed_ms": 3600000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s6",
+          "problem_id": "D",
+          "elapsed_ms": 4140000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s7",
+          "problem_id": "E",
+          "elapsed_ms": 6060000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s8",
+          "problem_id": "F",
+          "elapsed_ms": 7920000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s9",
+          "problem_id": "F",
+          "elapsed_ms": 8640000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s10",
+          "problem_id": "G",
+          "elapsed_ms": 10620000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s11",
+          "problem_id": "H",
+          "elapsed_ms": 12840000,
+          "verdict": "TLE",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s12",
+          "problem_id": "H",
+          "elapsed_ms": 14100000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s13",
+          "problem_id": "I",
+          "elapsed_ms": 15420000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r2-s14",
+          "problem_id": "J",
+          "elapsed_ms": 17040000,
+          "verdict": "TLE",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "6ab3c62a-d769-4d9d-8685-6f678913c703",
+      "agent_id": "codex-gpt53-high-fast",
+      "agent_name": "GPT-5.3 Codex · High (Fast)",
+      "agent_revision": "08dce1c2d883e09448b591a60f8cbc9b6166db3bbf5449143ed8165edd7f6a53",
+      "harness": {
+        "kind": "codex",
+        "version": "0.170.0"
+      },
+      "model": {
+        "requested": "gpt-5.3-codex",
+        "observed": [
+          "gpt-5.3-codex-2026-02"
+        ],
+        "family": "gpt-5.3-codex",
+        "vendor": "openai",
+        "reasoning_effort": "high",
+        "speed_tier": "fast",
+        "service_tier": "fast"
+      },
+      "score": 8,
+      "telemetry": {
+        "model_turns": 112,
+        "model_wait_ms": 4610000,
+        "total_input_tokens": 1840000,
+        "total_output_tokens": 204000,
+        "wall_ms": 17850000
+      },
+      "submissions": [
+        {
+          "id": "ic1r3-s1",
+          "problem_id": "A",
+          "elapsed_ms": 600000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s2",
+          "problem_id": "B",
+          "elapsed_ms": 1440000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s3",
+          "problem_id": "C",
+          "elapsed_ms": 2880000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s4",
+          "problem_id": "D",
+          "elapsed_ms": 4020000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s5",
+          "problem_id": "D",
+          "elapsed_ms": 4560000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s6",
+          "problem_id": "E",
+          "elapsed_ms": 6480000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s7",
+          "problem_id": "F",
+          "elapsed_ms": 8400000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s8",
+          "problem_id": "F",
+          "elapsed_ms": 9360000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s9",
+          "problem_id": "G",
+          "elapsed_ms": 11520000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s10",
+          "problem_id": "H",
+          "elapsed_ms": 14040000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s11",
+          "problem_id": "H",
+          "elapsed_ms": 15360000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s12",
+          "problem_id": "I",
+          "elapsed_ms": 16740000,
+          "verdict": "TLE",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic1r3-s13",
+          "problem_id": "I",
+          "elapsed_ms": 17520000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "96d5bc1f-6b81-4cb3-8b99-8f70fc44e802",
+      "agent_id": "codex-claude45-high-std",
+      "agent_name": "Claude Sonnet 4.5 · High",
+      "agent_revision": "48aa6ded418fc1d2e840b5b186cf318e35fac6bc3d03f25163ecab67cc0ba234",
+      "harness": {
+        "kind": "codex",
+        "version": "0.170.0"
+      },
+      "model": {
+        "requested": "claude-sonnet-4-5-20250929",
+        "observed": [
+          "claude-sonnet-4-5-20250929"
+        ],
+        "family": "claude-sonnet-4-5",
+        "vendor": "anthropic",
+        "reasoning_effort": "high",
+        "speed_tier": "standard"
+      },
+      "score": 7,
+      "telemetry": {
+        "model_turns": 108,
+        "model_wait_ms": 7850000,
+        "total_input_tokens": 1760000,
+        "total_output_tokens": 209000,
+        "wall_ms": 17900000
+      },
+      "submissions": [
+        {
+          "id": "ic5r2-s1",
+          "problem_id": "A",
+          "elapsed_ms": 960000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s2",
+          "problem_id": "B",
+          "elapsed_ms": 2100000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s3",
+          "problem_id": "C",
+          "elapsed_ms": 3480000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s4",
+          "problem_id": "C",
+          "elapsed_ms": 4140000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s5",
+          "problem_id": "D",
+          "elapsed_ms": 6120000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s6",
+          "problem_id": "E",
+          "elapsed_ms": 8220000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s7",
+          "problem_id": "F",
+          "elapsed_ms": 10560000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s8",
+          "problem_id": "F",
+          "elapsed_ms": 11460000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s9",
+          "problem_id": "G",
+          "elapsed_ms": 12300000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s10",
+          "problem_id": "H",
+          "elapsed_ms": 15120000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ic5r2-s11",
+          "problem_id": "H",
+          "elapsed_ms": 16860000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "a71e84b2-2c91-4d30-9f12-10485e6a9c01",
+      "agent_id": "builtin-qwen3-high-std",
+      "agent_name": "Qwen3-Coder 480B · High",
+      "agent_revision": "a218f6562774026fb74c50576d208947d2b6e5350af2accaad82bb1d7345509e",
+      "harness": {
+        "kind": "builtin-responses",
+        "version": "0.2.0"
+      },
+      "model": {
+        "requested": "qwen3-coder-480b",
+        "observed": [
+          "qwen3-coder-480b-a35b-instruct"
+        ],
+        "family": "qwen3-coder-480b",
+        "vendor": "qwen",
+        "reasoning_effort": "high",
+        "speed_tier": "standard"
+      },
+      "score": 5,
+      "telemetry": {
+        "model_turns": 86,
+        "model_wait_ms": 5340000,
+        "total_input_tokens": 1320000,
+        "total_output_tokens": 158000,
+        "wall_ms": 16900000
+      },
+      "submissions": [
+        {
+          "id": "qw1-s1",
+          "problem_id": "A",
+          "elapsed_ms": 960000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s2",
+          "problem_id": "B",
+          "elapsed_ms": 2280000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s3",
+          "problem_id": "C",
+          "elapsed_ms": 4320000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s4",
+          "problem_id": "D",
+          "elapsed_ms": 6300000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s5",
+          "problem_id": "D",
+          "elapsed_ms": 7680000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s6",
+          "problem_id": "E",
+          "elapsed_ms": 9720000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s7",
+          "problem_id": "E",
+          "elapsed_ms": 10380000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s8",
+          "problem_id": "E",
+          "elapsed_ms": 11040000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s9",
+          "problem_id": "F",
+          "elapsed_ms": 13680000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw1-s10",
+          "problem_id": "F",
+          "elapsed_ms": 15840000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "a71e84b2-2c91-4d30-9f12-10485e6a9c02",
+      "agent_id": "codex-qwen3-med-fast",
+      "agent_name": "Qwen3-Coder 480B · Medium (Fast)",
+      "agent_revision": "a561db675b9de91371dbf390f2bd4cf8a12e14f32a324cc5290290c0f8a7b521",
+      "harness": {
+        "kind": "codex",
+        "version": "0.170.0"
+      },
+      "model": {
+        "requested": "qwen3-coder-480b",
+        "observed": [
+          "qwen3-coder-480b-a35b-instruct"
+        ],
+        "family": "qwen3-coder-480b",
+        "vendor": "qwen",
+        "reasoning_effort": "medium",
+        "speed_tier": "fast",
+        "service_tier": "fast"
+      },
+      "score": 5,
+      "telemetry": {
+        "model_turns": 81,
+        "model_wait_ms": 3890000,
+        "total_input_tokens": 1210000,
+        "total_output_tokens": 142000,
+        "wall_ms": 16200000
+      },
+      "submissions": [
+        {
+          "id": "qw2-s1",
+          "problem_id": "A",
+          "elapsed_ms": 780000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s2",
+          "problem_id": "B",
+          "elapsed_ms": 2040000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s3",
+          "problem_id": "C",
+          "elapsed_ms": 3840000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s4",
+          "problem_id": "C",
+          "elapsed_ms": 4620000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s5",
+          "problem_id": "D",
+          "elapsed_ms": 7080000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s6",
+          "problem_id": "D",
+          "elapsed_ms": 8160000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s7",
+          "problem_id": "E",
+          "elapsed_ms": 10860000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s8",
+          "problem_id": "E",
+          "elapsed_ms": 12240000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "qw2-s9",
+          "problem_id": "F",
+          "elapsed_ms": 15540000,
+          "verdict": "TLE",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "b82f95c3-3d02-4e41-8a23-21596f7b0d01",
+      "agent_id": "builtin-grok3-med-fast",
+      "agent_name": "Grok-3 Thinking · Medium (Fast)",
+      "agent_revision": "2ffaee531ec68ab17d44a4042d178a53a45c591632a7e2fde1cde6a3bce80fd0",
+      "harness": {
+        "kind": "builtin-responses",
+        "version": "0.2.0"
+      },
+      "model": {
+        "requested": "grok-3-thinking",
+        "observed": [
+          "grok-3-thinking-2026-01"
+        ],
+        "family": "grok-3-thinking",
+        "vendor": "xai",
+        "reasoning_effort": "medium",
+        "speed_tier": "fast",
+        "service_tier": "fast"
+      },
+      "score": 4,
+      "telemetry": {
+        "model_turns": 74,
+        "model_wait_ms": 3420000,
+        "total_input_tokens": 980000,
+        "total_output_tokens": 118000,
+        "wall_ms": 15800000
+      },
+      "submissions": [
+        {
+          "id": "gk1-s1",
+          "problem_id": "A",
+          "elapsed_ms": 1080000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s2",
+          "problem_id": "B",
+          "elapsed_ms": 2340000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s3",
+          "problem_id": "B",
+          "elapsed_ms": 2760000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s4",
+          "problem_id": "C",
+          "elapsed_ms": 5640000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s5",
+          "problem_id": "D",
+          "elapsed_ms": 7560000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s6",
+          "problem_id": "D",
+          "elapsed_ms": 8040000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s7",
+          "problem_id": "D",
+          "elapsed_ms": 8640000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "gk1-s8",
+          "problem_id": "E",
+          "elapsed_ms": 12720000,
+          "verdict": "RE",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "c93a06d4-4e13-4f52-9b34-32607a8c1e01",
+      "agent_id": "builtin-llama4-high-std",
+      "agent_name": "Llama-4 Maverick · High",
+      "agent_revision": "bdc734e463c641fe4651c6ae832d098fc77cb5795fdfc56aa96c8b543e5ba2c0",
+      "harness": {
+        "kind": "builtin-responses",
+        "version": "0.2.0"
+      },
+      "model": {
+        "requested": "llama-4-maverick",
+        "observed": [
+          "llama-4-maverick-17b-128e"
+        ],
+        "family": "llama-4-maverick",
+        "vendor": "meta",
+        "reasoning_effort": "high",
+        "speed_tier": "standard"
+      },
+      "score": 4,
+      "telemetry": {
+        "model_turns": 79,
+        "model_wait_ms": 4820000,
+        "total_input_tokens": 1090000,
+        "total_output_tokens": 131000,
+        "wall_ms": 17200000
+      },
+      "submissions": [
+        {
+          "id": "lm1-s1",
+          "problem_id": "A",
+          "elapsed_ms": 1260000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s2",
+          "problem_id": "B",
+          "elapsed_ms": 3480000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s3",
+          "problem_id": "C",
+          "elapsed_ms": 5340000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s4",
+          "problem_id": "C",
+          "elapsed_ms": 5820000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s5",
+          "problem_id": "C",
+          "elapsed_ms": 6300000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s6",
+          "problem_id": "D",
+          "elapsed_ms": 8460000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s7",
+          "problem_id": "D",
+          "elapsed_ms": 9420000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s8",
+          "problem_id": "E",
+          "elapsed_ms": 13740000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "lm1-s9",
+          "problem_id": "E",
+          "elapsed_ms": 16080000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        }
+      ]
+    },
+    {
+      "contest_id": "icpc-asia-regional-2025",
+      "contest_title": "2025 ICPC Asia Regional Archive",
+      "data_version": 2,
+      "contest_revision": "3bb05a8ec104a2a38dd4e8ecc6a79d4b2075cfc190ed0b10f9dbaa2b5375557d",
+      "protocol_id": "codex-pdf-pages-mcp",
+      "protocol_version": 1,
+      "protocol_sha256": "961d56c169e6a5491fbf763dc1c9744d93fccc934a44cd055f68a49b1d7cc5ac",
+      "protocol_preset": "icpc-5h",
+      "scoring_mode": "icpc",
+      "points_known": true,
+      "max_score": 10,
+      "total_problems": 10,
+      "run_id": "da4b17e5-5f24-4063-ac45-43718b9d2f01",
+      "agent_id": "builtin-mistral-med-std",
+      "agent_name": "Mistral Large 2.1 · Medium",
+      "agent_revision": "6b769c4a2454b666dd323465448534daa47061f260abbb222c1a1282dcb0ddf6",
+      "harness": {
+        "kind": "builtin-responses",
+        "version": "0.2.0"
+      },
+      "model": {
+        "requested": "mistral-large-2.1",
+        "observed": [
+          "mistral-large-2411"
+        ],
+        "family": "mistral-large-2.1",
+        "vendor": "mistral",
+        "reasoning_effort": "medium",
+        "speed_tier": "standard"
+      },
+      "score": 3,
+      "telemetry": {
+        "model_turns": 62,
+        "model_wait_ms": 4120000,
+        "total_input_tokens": 860000,
+        "total_output_tokens": 96000,
+        "wall_ms": 16400000
+      },
+      "submissions": [
+        {
+          "id": "ms1-s1",
+          "problem_id": "A",
+          "elapsed_ms": 1440000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s2",
+          "problem_id": "B",
+          "elapsed_ms": 3360000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s3",
+          "problem_id": "B",
+          "elapsed_ms": 4140000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s4",
+          "problem_id": "C",
+          "elapsed_ms": 6720000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s5",
+          "problem_id": "C",
+          "elapsed_ms": 7980000,
+          "verdict": "AC",
+          "language": "cpp20",
+          "score": 1,
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s6",
+          "problem_id": "D",
+          "elapsed_ms": 11100000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s7",
+          "problem_id": "D",
+          "elapsed_ms": 12840000,
+          "verdict": "WA",
+          "language": "cpp20",
+          "max_points": 1
+        },
+        {
+          "id": "ms1-s8",
+          "problem_id": "D",
+          "elapsed_ms": 14880000,
+          "verdict": "WA",
+          "language": "cpp20",
           "max_points": 1
         }
       ]

@@ -5,7 +5,7 @@
   "generated_at": "2026-04-01T00:00:00.000Z",
   "contests": {
     "icpc-asia-regional-2025": {
-      "subtitle": "5 小时整场 ICPC 区域赛 · 10 题（A–J）· 罚时制",
+      "subtitle": "5 小时整场 · 10 题（A–J）",
       "duration_ms": 18000000,
       "problem_ids": [
         "A",
@@ -22,7 +22,7 @@
       "source_note": "完整含图 PDF 题面 + 受控无外网容器沙盒"
     },
     "cf-round-2050-div2": {
-      "subtitle": "2 小时 Codeforces Div. 2 · 6 题（A–F）· 动态衰减积分",
+      "subtitle": "2 小时整场 · 6 题（A–F）",
       "duration_ms": 7200000,
       "problem_ids": [
         "A",
@@ -35,7 +35,7 @@
       "source_note": "逐题分值权重已知（points_known=true）"
     },
     "ioi-practice-2025": {
-      "subtitle": "5 小时 IOI 选拔练习赛 · 4 题（P1–P4）· 子任务部分分",
+      "subtitle": "5 小时整场 · 4 题（P1–P4）",
       "duration_ms": 18000000,
       "problem_ids": [
         "P1",

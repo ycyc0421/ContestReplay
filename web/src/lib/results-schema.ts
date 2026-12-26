@@ -475,8 +475,79 @@ export function normalizeBundle(
   });
 }
 
+export type DuplicateConflictKind =
+  | 'within_import_identical'
+  | 'within_import_conflict'
+  | 'collides_with_official_identical'
+  | 'collides_with_official_conflict';
+
+export interface DuplicateRunConflict {
+  run_id: string;
+  kind: DuplicateConflictKind;
+  kept_source: ResultSource;
+  existing_agent_name: string;
+  dropped_agent_name: string;
+  contest_id: string;
+  summary: string;
+}
+
+export function computeResultFingerprint(result: NormalizedResult): string {
+  return JSON.stringify({
+    contest_id: result.contest_id,
+    data_version: result.data_version,
+    contest_revision: result.contest_revision,
+    protocol_id: result.protocol_id,
+    protocol_version: result.protocol_version,
+    protocol_sha256: result.protocol_sha256,
+    environment: resolveNormalizedEnvironment(result),
+    agent_id: result.agent_id,
+    agent_revision: result.agent_revision,
+    harness: result.harness,
+    model: {
+      requested: result.model.requested,
+      vendor: result.model.vendor ?? null,
+      reasoning_effort: result.model.reasoning_effort ?? null,
+      speed_tier: result.model.speed_tier,
+    },
+    score: result.score,
+    max_score: result.max_score,
+    submissions: result.submissions.map(s => [s.id, s.problem_id, s.elapsed_ms, s.verdict, s.score ?? null, s.max_points ?? null]),
+  });
+}
+
+export function detectWithinBundleDuplicates(results: readonly NormalizedResult[]): DuplicateRunConflict[] {
+  const seen = new Map<string, { result: NormalizedResult; fp: string }>();
+  const conflicts: DuplicateRunConflict[] = [];
+  for (const run of results) {
+    const fp = computeResultFingerprint(run);
+    const prev = seen.get(run.run_id);
+    if (!prev) {
+      seen.set(run.run_id, { result: run, fp });
+      continue;
+    }
+    const identical = prev.fp === fp;
+    conflicts.push({
+      run_id: run.run_id,
+      kind: identical ? 'within_import_identical' : 'within_import_conflict',
+      kept_source: prev.result.source,
+      existing_agent_name: prev.result.agent_name,
+      dropped_agent_name: run.agent_name,
+      contest_id: run.contest_id,
+      summary: identical
+        ? `导入文件内存在内容一致的重复 run_id（${run.run_id.slice(0, 8)}），已自动去重保留首条记录。`
+        : `导入文件内存在内容冲突的重复 run_id（${run.run_id.slice(0, 8)}）：「${run.agent_name}」与已加载的「${prev.result.agent_name}」数据不一致，已忽略冲突条目。`,
+    });
+  }
+  return conflicts;
+}
+
 export type ParseBundleResult =
-  | { ok: true; schema_version: 1 | 2 | 3 | 4; results: NormalizedResult[] }
+  | {
+      ok: true;
+      schema_version: 1 | 2 | 3 | 4;
+      results: NormalizedResult[];
+      duplicateConflicts: DuplicateRunConflict[];
+    }
   | { ok: false; error: string; details?: string[] };
 
 function formatZodError(err: z.ZodError): { error: string; details: string[] } {
@@ -506,10 +577,13 @@ export function parseResultsBundle(
     const formatted = formatZodError(parsed.error);
     return { ok: false, error: formatted.error, details: formatted.details };
   }
+  const normalized = normalizeBundle(parsed.data, source);
+  const duplicateConflicts = detectWithinBundleDuplicates(normalized);
   return {
     ok: true,
     schema_version: parsed.data.schema_version,
-    results: normalizeBundle(parsed.data, source),
+    results: normalized,
+    duplicateConflicts,
   };
 }
 

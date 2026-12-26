@@ -1,16 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import type { NormalizedResult } from './results-schema';
+import type { EnvironmentFingerprintV1, NormalizedResult } from './results-schema';
 import {
   extractContestBaselines,
   scoreResult,
   verifyRunConsistency,
 } from './scoring';
-import { buildLeaderboard } from './leaderboard';
+import { buildLeaderboard, inspectImportedResults } from './leaderboard';
 import { buildGhostRaceTimeline } from './ghost-race';
 
 const DIGEST_1 = '1'.repeat(64);
 const DIGEST_2 = '2'.repeat(64);
-const DIGEST_3 = '3'.repeat(64);
+const REV_GPT_FAST = '3'.repeat(64);
+const REV_GPT_STD = '4'.repeat(64);
+const REV_CLAUDE_STD = '5'.repeat(64);
+const REV_IMPORT_SELF = '6'.repeat(64);
+const REV_IMPORT_LEGACY = '7'.repeat(64);
 const DIGEST_DIFF = '9'.repeat(64);
 
 function makeRun(overrides: Partial<NormalizedResult> & { run_id: string; agent_id: string }): NormalizedResult {
@@ -28,7 +32,7 @@ function makeRun(overrides: Partial<NormalizedResult> & { run_id: string; agent_
     scoring_mode: 'icpc',
     points_known: true,
     agent_name: overrides.agent_name ?? overrides.agent_id,
-    agent_revision: DIGEST_3,
+    agent_revision: REV_GPT_FAST,
     harness: { kind: 'codex', version: '0.170.0' },
     model: {
       requested: 'gpt-5.3-codex',
@@ -47,34 +51,45 @@ function makeRun(overrides: Partial<NormalizedResult> & { run_id: string; agent_
   };
 }
 
-describe('multi-scoring engine (ICPC / IOI / Codeforces)', () => {
-  it('calculates ICPC solved count and penalty minutes while excluding non-penalized verdicts', () => {
+describe('multi-scoring engine (ICPC / IOI / Codeforces) & per-problem breakdown', () => {
+  it('calculates ICPC solved count, penalty minutes, non-penalized exclusions, and annotated submission timeline', () => {
     const run = makeRun({
       run_id: '10000000-0000-4000-8000-000000000001',
       agent_id: 'icpc-a',
       submissions: [
         // Problem A: CE (not penalized) -> WA (+20) -> AC at 15m -> 15 + 20 = 35 min
-        { id: 's1', problem_id: 'A', elapsed_ms: 5 * 60_000, verdict: 'CE' },
-        { id: 's2', problem_id: 'A', elapsed_ms: 10 * 60_000, verdict: 'WA' },
-        { id: 's3', problem_id: 'A', elapsed_ms: 15 * 60_000 + 45_000, verdict: 'AC' },
+        { id: 's1', problem_id: 'A', elapsed_ms: 5 * 60_000, verdict: 'CE', language: 'cpp20' },
+        { id: 's2', problem_id: 'A', elapsed_ms: 10 * 60_000, verdict: 'WA', language: 'cpp20' },
+        { id: 's3', problem_id: 'A', elapsed_ms: 15 * 60_000 + 45_000, verdict: 'AC', language: 'cpp20' },
         // Post-AC submission should be ignored
-        { id: 's4', problem_id: 'A', elapsed_ms: 20 * 60_000, verdict: 'WA' },
+        { id: 's4', problem_id: 'A', elapsed_ms: 20 * 60_000, verdict: 'WA', language: 'cpp20' },
         // Problem B: invalid_submission & SKIPPED (not penalized) -> AC at 40m -> 40 min
         { id: 's5', problem_id: 'B', elapsed_ms: 30 * 60_000, verdict: 'invalid_submission' },
         { id: 's6', problem_id: 'B', elapsed_ms: 35 * 60_000, verdict: 'SKIPPED' },
         { id: 's7', problem_id: 'B', elapsed_ms: 40 * 60_000, verdict: 'accepted' },
-        // Problem C: unsolved WA should NOT add penalty
+        // Problem C: unsolved TLE should NOT add penalty
         { id: 's8', problem_id: 'C', elapsed_ms: 50 * 60_000, verdict: 'TLE' },
       ],
     });
 
     const scored = scoreResult(run, 'icpc');
+    expect(scored.scoring_unavailable).toBeUndefined();
     expect(scored.solved).toBe(2);
     expect(scored.primary).toBe(2);
     expect(scored.penalty_minutes).toBe(75);
     expect(scored.per_problem.A?.attempts_before_ac).toBe(1);
+    expect(scored.per_problem.A?.non_penalized_before_ac).toBe(1);
+    expect(scored.per_problem.A?.penalty_minutes).toBe(35);
+    expect(scored.per_problem.A?.submissions.map(s => s.note)).toEqual([
+      '不计罚时',
+      '+20 min',
+      '首过计 15m',
+      'AC 后忽略',
+    ]);
     expect(scored.per_problem.B?.attempts_before_ac).toBe(0);
+    expect(scored.per_problem.B?.non_penalized_before_ac).toBe(2);
     expect(scored.per_problem.C?.solved).toBe(false);
+    expect(scored.per_problem.C?.last_verdict).toBe('TLE');
   });
 
   it('calculates IOI best per-problem score sum and last improvement time', () => {
@@ -97,6 +112,8 @@ describe('multi-scoring engine (ICPC / IOI / Codeforces)', () => {
     expect(scored.primary).toBe(170);
     expect(scored.solved).toBe(1);
     expect(scored.tie_break_ms).toBe(50 * 60_000);
+    expect(scored.per_problem.P2?.points).toBe(70);
+    expect(scored.per_problem.P2?.max_points).toBe(100);
     expect(scored.scoring_unavailable).toBeUndefined();
   });
 
@@ -107,9 +124,7 @@ describe('multi-scoring engine (ICPC / IOI / Codeforces)', () => {
       scoring_mode: 'cf',
       points_known: true,
       submissions: [
-        // 500 * (1 - 10/250) = 480
         { id: 's1', problem_id: 'A', elapsed_ms: 10 * 60_000, verdict: 'AC', max_points: 500 },
-        // 1000 * (1 - 25/250) - 50*1 = 900 - 50 = 850
         { id: 's2', problem_id: 'B', elapsed_ms: 20 * 60_000, verdict: 'WA', max_points: 1000 },
         { id: 's3', problem_id: 'B', elapsed_ms: 25 * 60_000, verdict: 'AC', max_points: 1000 },
       ],
@@ -118,7 +133,8 @@ describe('multi-scoring engine (ICPC / IOI / Codeforces)', () => {
     const scored = scoreResult(cfRun, 'cf');
     expect(scored.primary).toBe(1330);
     expect(scored.solved).toBe(2);
-    expect(scored.scoring_unavailable).toBeUndefined();
+    expect(scored.per_problem.B?.cf_base_points).toBe(1000);
+    expect(scored.per_problem.B?.cf_wrong_deduction).toBe(50);
 
     const unknownPts = makeRun({
       run_id: '10000000-0000-4000-8000-000000000004',
@@ -133,12 +149,30 @@ describe('multi-scoring engine (ICPC / IOI / Codeforces)', () => {
   });
 });
 
-describe('consistency verification, Policy A+C grouping, and Standard/Fast track filtering', () => {
+describe('Policy A two-layer merging (Repeat Aggregation + School/Team Rank), First Blood, and Duplicate Conflicts', () => {
   const officialRuns: NormalizedResult[] = [
+    // Repeat Run #2 (worse penalty) inserted BEFORE Best Run #1 to prove best-first sorting!
+    makeRun({
+      run_id: '20000000-0000-4000-8000-000000000012',
+      agent_id: 'gpt-high-fast',
+      agent_name: 'GPT-5.3 · High (Fast)',
+      agent_revision: REV_GPT_FAST,
+      model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'], vendor: 'openai', reasoning_effort: 'high', speed_tier: 'fast' },
+      modelFamily: { key: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+      score: 4,
+      submissions: [
+        { id: 'r2-1', problem_id: 'A', elapsed_ms: 8 * 60_000, verdict: 'AC' },
+        { id: 'r2-2', problem_id: 'B', elapsed_ms: 18 * 60_000, verdict: 'AC' },
+        { id: 'r2-3', problem_id: 'C', elapsed_ms: 28 * 60_000, verdict: 'AC' },
+        { id: 'r2-4', problem_id: 'D', elapsed_ms: 48 * 60_000, verdict: 'AC' },
+      ],
+    }),
+    // Repeat Run #1 (Best Run)
     makeRun({
       run_id: '20000000-0000-4000-8000-000000000001',
       agent_id: 'gpt-high-fast',
       agent_name: 'GPT-5.3 · High (Fast)',
+      agent_revision: REV_GPT_FAST,
       model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'], vendor: 'openai', reasoning_effort: 'high', speed_tier: 'fast' },
       modelFamily: { key: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
       score: 4,
@@ -149,10 +183,12 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
         { id: 'a4', problem_id: 'D', elapsed_ms: 35 * 60_000, verdict: 'AC' },
       ],
     }),
+    // Distinct config for same model family (Standard)
     makeRun({
       run_id: '20000000-0000-4000-8000-000000000002',
       agent_id: 'gpt-high-std',
       agent_name: 'GPT-5.3 · High (Std)',
+      agent_revision: REV_GPT_STD,
       model: { requested: 'gpt-5.3-codex', observed: ['gpt-5.3-codex'], vendor: 'openai', reasoning_effort: 'high', speed_tier: 'standard' },
       modelFamily: { key: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
       score: 3,
@@ -162,17 +198,19 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
         { id: 'b3', problem_id: 'C', elapsed_ms: 30 * 60_000, verdict: 'AC' },
       ],
     }),
+    // Claude ties First Blood on Problem A at 5 min!
     makeRun({
       run_id: '20000000-0000-4000-8000-000000000003',
       agent_id: 'claude-high-std',
       agent_name: 'Claude 4.5 · High',
+      agent_revision: REV_CLAUDE_STD,
       model: { requested: 'claude-sonnet-4-5', observed: ['claude-sonnet-4-5'], vendor: 'anthropic', reasoning_effort: 'high', speed_tier: 'standard' },
       modelFamily: { key: 'claude-sonnet-4-5', label: 'claude-sonnet-4-5' },
       score: 3,
       submissions: [
-        { id: 'c1', problem_id: 'A', elapsed_ms: 10 * 60_000, verdict: 'AC' },
+        { id: 'c1', problem_id: 'A', elapsed_ms: 5 * 60_000, verdict: 'AC' },
         { id: 'c2', problem_id: 'B', elapsed_ms: 22 * 60_000, verdict: 'AC' },
-        { id: 'c3', problem_id: 'C', elapsed_ms: 40 * 60_000, verdict: 'AC' },
+        { id: 'c3', problem_id: 'C', elapsed_ms: 15 * 60_000, verdict: 'AC' },
       ],
     }),
   ];
@@ -182,6 +220,7 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     source: 'imported',
     agent_id: 'my-self-run',
     agent_name: '我的自跑 Codex',
+    agent_revision: REV_IMPORT_SELF,
     score: 3,
     submissions: [
       { id: 'm1', problem_id: 'A', elapsed_ms: 6 * 60_000, verdict: 'AC' },
@@ -195,6 +234,7 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     source: 'imported',
     agent_id: 'legacy-mismatched',
     agent_name: '旧协议自跑',
+    agent_revision: REV_IMPORT_LEGACY,
     data_version: 1,
     protocol_sha256: DIGEST_DIFF,
     contest_revision: DIGEST_DIFF,
@@ -272,8 +312,8 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     expect(diffProtocolVersion.reasons.map(r => r.code)).toEqual(['protocol_mismatch']);
   });
 
-  it('implements Policy C grouped view with lossless expandable variants and Policy A flat view', () => {
-    const grouped = buildLeaderboard(officialRuns, [], baselines, {
+  it('aggregates repeat runs under Layer 1 (Best Run default) and ranks School Rank vs Team Rank cleanly', () => {
+    const schoolRank = buildLeaderboard(officialRuns, [], baselines, {
       contestId: 'icpc-2025',
       viewMode: 'grouped',
       speedTrack: 'all',
@@ -282,14 +322,28 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
       harness: 'all',
       search: '',
       includeInconsistentImports: false,
+      knownProblemIds: ['A', 'B', 'C', 'D', 'E'],
     });
 
-    expect(grouped.rows).toHaveLength(2);
-    expect(grouped.rows[0]?.groupLabel).toBe('gpt-5.3-codex');
-    expect(grouped.rows[0]?.result.agent_id).toBe('gpt-high-fast');
-    expect(grouped.rows[0]?.variants.map(v => v.result.agent_id)).toEqual(['gpt-high-fast', 'gpt-high-std']);
+    // 2 model families: gpt-5.3-codex (2 configs, top config has 2 repeat runs) + claude-sonnet-4-5
+    expect(schoolRank.rows).toHaveLength(2);
+    expect(schoolRank.rows[0]?.groupLabel).toBe('gpt-5.3-codex');
+    expect(schoolRank.rows[0]?.result.agent_id).toBe('gpt-high-fast');
+    expect(schoolRank.totalFilteredConfigs).toBe(3);
+    expect(schoolRank.totalFilteredRuns).toBe(4);
+    expect(schoolRank.rows[0]?.result.run_id).toBe('20000000-0000-4000-8000-000000000001'); // Best Run!
+    expect(schoolRank.rows[0]?.runs).toHaveLength(2);
+    expect(schoolRank.rows[0]?.runs[1]?.result.run_id).toBe('20000000-0000-4000-8000-000000000012');
+    expect(schoolRank.rows[0]?.variants.map(v => v.result.agent_id)).toEqual(['gpt-high-fast', 'gpt-high-std']);
 
-    const flat = buildLeaderboard(officialRuns, [], baselines, {
+    // First Blood: A is tied at 5m between GPT-5.3 and Claude; C belongs to Claude (15m); B/D belong to GPT-5.3
+    expect(schoolRank.firstBloodByProblem.A?.run_ids).toHaveLength(2);
+    expect(schoolRank.firstBloodByProblem.B?.run_ids).toEqual(['20000000-0000-4000-8000-000000000001']);
+    expect(schoolRank.firstBloodByProblem.C?.run_ids).toEqual(['20000000-0000-4000-8000-000000000003']);
+    expect(schoolRank.firstBloodByProblem.E).toBeUndefined();
+
+    // Team Rank (flat): 3 distinct configs (NOT 4 runs — Layer 1 repeat aggregation is always-on!)
+    const teamRank = buildLeaderboard(officialRuns, [], baselines, {
       contestId: 'icpc-2025',
       viewMode: 'flat',
       speedTrack: 'all',
@@ -299,11 +353,12 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
       search: '',
       includeInconsistentImports: false,
     });
-    expect(flat.rows).toHaveLength(3);
-    expect(flat.rows.map(r => r.result.agent_id)).toEqual(['gpt-high-fast', 'gpt-high-std', 'claude-high-std']);
+    expect(teamRank.rows).toHaveLength(3);
+    expect(teamRank.rows[0]?.runs).toHaveLength(2);
+    expect(teamRank.rows.map(r => r.result.agent_id)).toEqual(['gpt-high-fast', 'claude-high-std', 'gpt-high-std']);
   });
 
-  it('filters Standard vs Fast/Ultrafast tracks and isolates mismatched imports by default', () => {
+  it('re-selects Standard representative in School Rank when filtering Standard track and isolates mismatched imports', () => {
     const standardOnly = buildLeaderboard(officialRuns, [consistentImport, mismatchedImport], baselines, {
       contestId: 'icpc-2025',
       viewMode: 'grouped',
@@ -315,36 +370,120 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
       includeInconsistentImports: false,
     });
 
-    // Fast run excluded; consistent self-run beats official standard runs on penalty; mismatched 5/5 run is isolated!
     expect(standardOnly.rows.map(r => r.result.agent_id)).toEqual([
+      'claude-high-std',
       'my-self-run',
       'gpt-high-std',
-      'claude-high-std',
     ]);
     expect(standardOnly.mismatchedContestImports).toHaveLength(1);
     expect(standardOnly.rows.some(r => r.result.agent_id === 'legacy-mismatched')).toBe(false);
+  });
 
-    // When opt-in preview is enabled, mismatched run appears at bottom with rank: null
-    const withPreview = buildLeaderboard(officialRuns, [consistentImport, mismatchedImport], baselines, {
+  const vmFingerprint: EnvironmentFingerprintV1 = {
+    schema_version: 1,
+    backend: 'vexelos-vm',
+    backend_version: '0.1.0',
+    kernel_sha: `sha256:${DIGEST_1}`,
+    image_or_rootfs_sha: `sha256:${DIGEST_2}`,
+    abi_profile: 'vexelos-x86_64-musl-abi-v1',
+    topology: 'vm_1to1',
+    harness_version: '0.170.0',
+    toolchain_version: 'musl-1.2.5',
+    resource_limits: { memory: '4g', cpus: '2', pids: 256, workspace: '512m' },
+    protocol_fingerprint: DIGEST_2,
+    fingerprint_sha256: REV_IMPORT_SELF,
+  };
+
+  it('detects v4 topology conflicts within imports and against official runs', () => {
+    const original = makeRun({
+      ...consistentImport,
+      schema_version: 4,
+      environment_fingerprint: vmFingerprint,
+    });
+    const changed = makeRun({
+      ...original,
+      environment_fingerprint: { ...vmFingerprint, topology: 'shared_vm_multi_domain' },
+    });
+    const official = makeRun({ ...original, source: 'official' });
+    expect(inspectImportedResults([original, changed], [], baselines).conflicts)
+      .toMatchObject([{ kind: 'within_import_conflict' }]);
+    expect(inspectImportedResults([changed], [official], extractContestBaselines([official])).conflicts)
+      .toMatchObject([{ kind: 'collides_with_official_conflict' }]);
+  });
+
+  it('isolates v4 environment mismatches and aggregates only matching repeats in preview', () => {
+    const imports = [
+      vmFingerprint,
+      vmFingerprint,
+      { ...vmFingerprint, kernel_sha: `sha256:${DIGEST_DIFF}` },
+      { ...vmFingerprint, abi_profile: 'other-abi' },
+      { ...vmFingerprint, topology: 'shared_vm_multi_domain' as const },
+    ].map((fingerprint, index) => makeRun({
+      ...consistentImport,
+      schema_version: 4,
+      run_id: `40000000-0000-4000-8000-00000000000${index}`,
+      environment_fingerprint: fingerprint,
+    }));
+    const query = {
       contestId: 'icpc-2025',
       viewMode: 'flat',
-      speedTrack: 'standard',
+      speedTrack: 'all',
       scoringMode: 'auto',
       vendor: 'all',
       harness: 'all',
       search: '',
-      includeInconsistentImports: true,
-    });
-    const mismatchedRow = withPreview.rows.find(r => r.result.agent_id === 'legacy-mismatched');
-    expect(mismatchedRow?.rank).toBeNull();
-    expect(mismatchedRow?.isUnranked).toBe(true);
-    expect(withPreview.rows[withPreview.rows.length - 1]?.result.agent_id).toBe('legacy-mismatched');
+      includeInconsistentImports: false,
+    } as const;
+    const isolated = buildLeaderboard(officialRuns, imports, baselines, query);
+    expect(isolated.mismatchedContestImports).toHaveLength(imports.length);
+    for (const item of isolated.mismatchedContestImports) {
+      expect(item.consistency.reasons.map(reason => reason.code)).toEqual(['environment_mismatch']);
+    }
+    expect(isolated.rows.every(row => row.result.source === 'official')).toBe(true);
+
+    const preview = buildLeaderboard(officialRuns, imports, baselines, { ...query, includeInconsistentImports: true });
+    const entries = preview.rows.filter(row => row.result.source === 'imported');
+    expect(entries.map(row => row.runs.length).sort()).toEqual([1, 1, 1, 2]);
+    expect(entries.every(row => row.isUnranked && row.rank === null)).toBe(true);
+    expect(preview.rows.at(-1)?.isUnranked).toBe(true);
   });
 
-  it('builds synchronized client-side Ghost Racing timeline comparing official and imported runs', () => {
+  it('explicitly distinguishes identical vs conflicting duplicate run_ids (within import and colliding with official)', () => {
+    const collidingIdentical: NormalizedResult = { ...officialRuns[1]!, source: 'imported' };
+    const collidingConflict: NormalizedResult = {
+      ...officialRuns[2]!,
+      source: 'imported',
+      agent_name: 'Tampered Official Run',
+      score: 10,
+    };
+    const withinIdentical: NormalizedResult = { ...consistentImport };
+    const withinConflict: NormalizedResult = {
+      ...consistentImport,
+      agent_name: 'Conflicting Self Run',
+      score: 5,
+    };
+
+    const inspected = inspectImportedResults(
+      [consistentImport, withinIdentical, withinConflict, collidingIdentical, collidingConflict],
+      officialRuns,
+      baselines,
+    );
+
+    // Only the first unique non-colliding imported run survives
+    expect(inspected.items).toHaveLength(1);
+    expect(inspected.items[0]?.result.run_id).toBe(consistentImport.run_id);
+    expect(inspected.conflicts.map(c => c.kind)).toEqual([
+      'within_import_identical',
+      'within_import_conflict',
+      'collides_with_official_identical',
+      'collides_with_official_conflict',
+    ]);
+  });
+
+  it('builds synchronized client-side Ghost Racing timeline with vendor metadata', () => {
     const timeline = buildGhostRaceTimeline(
       [
-        { result: officialRuns[1]!, unranked: false },
+        { result: officialRuns[2]!, unranked: false },
         { result: consistentImport, unranked: false },
       ],
       'icpc',
@@ -352,10 +491,11 @@ describe('consistency verification, Policy A+C grouping, and Standard/Fast track
     );
     expect(timeline).not.toBeNull();
     expect(timeline!.participants).toHaveLength(2);
-    expect(timeline!.milestones.length).toBe(6);
+    expect(timeline!.participants[0]?.model_vendor).toBe('openai');
     const finalSample = timeline!.samples[timeline!.samples.length - 1]!;
     expect(finalSample.standings[0]?.agent_id).toBe('my-self-run');
     expect(finalSample.standings[0]?.rank).toBe(1);
+    expect(timeline!.milestones).toHaveLength(6);
     expect(finalSample.standings[1]?.agent_id).toBe('gpt-high-std');
     expect(finalSample.standings[1]?.rank).toBe(2);
   });

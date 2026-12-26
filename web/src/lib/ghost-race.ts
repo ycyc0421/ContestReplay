@@ -27,6 +27,8 @@ export interface GhostRaceParticipant {
   agent_id: string;
   agent_name: string;
   model_requested: string;
+  model_family_key: string;
+  model_vendor?: string;
   reasoning_effort?: string;
   speed_tier: SpeedTier;
   harness_kind: string;
@@ -48,6 +50,9 @@ export interface GhostRaceStanding {
   run_id: string;
   agent_id: string;
   agent_name: string;
+  model_requested: string;
+  model_family_key: string;
+  model_vendor?: string;
   source: ResultSource;
   speed_tier: SpeedTier;
   reasoning_effort?: string;
@@ -192,6 +197,8 @@ export function buildGhostRaceTimeline(
       agent_id: result.agent_id,
       agent_name: result.agent_name,
       model_requested: result.model.requested,
+      model_family_key: result.modelFamily.key,
+      ...(result.model.vendor ? { model_vendor: result.model.vendor } : {}),
       ...(result.model.reasoning_effort ? { reasoning_effort: result.model.reasoning_effort } : {}),
       speed_tier: result.model.speed_tier,
       harness_kind: result.harness.kind,
@@ -284,6 +291,9 @@ export function buildGhostRaceTimeline(
         run_id: item.result.run_id,
         agent_id: item.result.agent_id,
         agent_name: item.result.agent_name,
+        model_requested: item.result.model.requested,
+        model_family_key: item.result.modelFamily.key,
+        ...(item.result.model.vendor ? { model_vendor: item.result.model.vendor } : {}),
         source: item.result.source,
         speed_tier: item.result.model.speed_tier,
         ...(item.result.model.reasoning_effort ? { reasoning_effort: item.result.model.reasoning_effort } : {}),
