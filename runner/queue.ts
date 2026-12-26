@@ -363,11 +363,11 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
     // A running job left by a previous lock owner was interrupted, not queued.
     // Reconcile and confirm sandbox cleanup before allowing any new job to launch in this workspace.
     const staleBatches = await listBatches(root);
-    const staleJobs: Array<{ batch: Batch; job: Batch['jobs'][number] }> = [];
+    const staleJobs: Array<{ batch: Batch; index: number; job: Batch['jobs'][number] }> = [];
     for (const stale of staleBatches) {
-      for (const job of stale.jobs) {
+      for (const [index, job] of stale.jobs.entries()) {
         if (job.status === 'running' && job.run_id) {
-          staleJobs.push({ batch: stale, job });
+          staleJobs.push({ batch: stale, job, index });
         }
       }
     }
@@ -377,8 +377,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
           await options.recover(job.run_id!);
         }
       } else {
-        for (const { batch, job } of staleJobs) {
-          const spec = batch.plan.jobs[batch.jobs.indexOf(job)]!.execution;
+        for (const { batch, job, index } of staleJobs) {
+          const spec = batch.plan.jobs[index]!.execution;
           await recoverExecution(root, job.run_id!, spec, signal, options.executor);
         }
       }
@@ -643,16 +643,23 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
             if (cleanupFailed) {
               // Immediately close admissions BEFORE awaiting monitor so no sibling can launch another job.
               stopDispatching = true;
-              fatalCleanupError ??= new Error(`Could not confirm cleanup for ${runId}; resume the batch after Docker is healthy`);
+              fatalCleanupError ??= new Error(`Could not confirm cleanup for ${runId}; resume the batch after sandbox recovery`);
               nextStatus = 'running';
               nextReason = result.reason;
             } else {
               nextStatus = result.status;
               nextReason = result.reason;
             }
-          } catch {
-            nextStatus = 'void';
-            nextReason = 'runner_error';
+          } catch (error) {
+            if (error instanceof SandboxCleanupError) {
+              stopDispatching = true;
+              cleanupFailed = true;
+              fatalCleanupError ??= error;
+              nextReason = 'sandbox_cleanup_failed';
+            } else {
+              nextStatus = 'void';
+              nextReason = 'runner_error';
+            }
           } finally {
             done = true;
             await monitor;

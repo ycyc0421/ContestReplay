@@ -693,7 +693,7 @@ export function attachHostBroker(
             ok: false,
             error: {
               code: 'model_request_failed',
-              message: err instanceof Error ? err.message : 'Model inference failed',
+              message: 'Model inference failed',
               retryable: false,
             },
           });
@@ -787,7 +787,7 @@ export function attachHostBroker(
               ok: false,
               error: {
                 code: isUnconfirmed ? 'submission_unconfirmed' : 'judge_error',
-                message: err instanceof Error ? err.message : 'Remote submission could not be confirmed',
+                message: 'Remote submission could not be confirmed',
                 retryable: false,
               },
             });
@@ -852,7 +852,7 @@ export function attachHostBroker(
                 ok: false,
                 error: {
                   code: isUnconfirmed ? 'submission_unconfirmed' : 'judge_error',
-                  message: err instanceof Error ? err.message : 'Remote submission could not be confirmed',
+                  message: 'Remote submission could not be confirmed',
                   retryable: false,
                 },
               });

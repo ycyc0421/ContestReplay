@@ -59,6 +59,8 @@ const transitions: Record<LifecycleState, LifecycleState[]> = {
 /** One writer per run under the workspace dispatch lock. Batch state owns admission. */
 export class Supervisor {
   readonly now = () => performance.now();
+  readonly deadline = new AbortController();
+  private timer?: NodeJS.Timeout;
   readonly executor: ExecutorV1;
   readonly execution: ExecutionSpec;
   private state: LifecycleState = 'queued';
@@ -74,14 +76,21 @@ export class Supervisor {
   }
 
   transition = (state: LifecycleState, handle?: ExecutionHandle) => {
-    if (handle && handle.run_id !== this.runId) throw new Error('Lease run mismatch');
+    if (handle && (handle.run_id !== this.runId || (this.handle && canonical(this.handle) !== canonical(handle)))) {
+      throw new Error('Lease identity mismatch');
+    }
     if (state === this.state && (!handle || this.handle === handle)) return;
     if (state !== this.state && !transitions[this.state].includes(state)) throw new Error('Invalid execution transition');
     const lease = leaseSchema.parse({
       schema_version: 1, run_id: this.runId, state, execution: this.execution,
       handle: handle ?? this.handle, updated_at: new Date().toISOString(),
     });
-    persist(this.directory, lease);
+    try {
+      persist(this.directory, lease);
+    } catch (error) {
+      if (state === 'cleanup_pending') throw new SandboxCleanupError(error);
+      throw error;
+    }
     this.handle = handle ?? this.handle;
     if (this.state !== state) {
       this.state = state;
@@ -89,8 +98,19 @@ export class Supervisor {
     }
   };
 
+  startBudget(limitMs: number, elapsed: () => number) {
+    if (this.state !== 'running' || this.timer) throw new Error('Contest clock already started or outside running state');
+    this.timer = setTimeout(() => this.deadline.abort(), Math.max(0, limitMs - elapsed()));
+  }
+
+  stopBudget() {
+    clearTimeout(this.timer);
+  }
+
   cancel(handle: ExecutionHandle, reason: string) {
-    if (handle.run_id !== this.runId) throw new Error('Cancellation run mismatch');
+    if (handle.run_id !== this.runId || (this.handle && canonical(this.handle) !== canonical(handle))) {
+      throw new Error('Cancellation identity mismatch');
+    }
     return this.cancellation ??= this.executor.cancel(handle, reason, 2000);
   }
 }
@@ -105,7 +125,7 @@ export async function recoverExecution(root: string, runId: string, execution: E
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SandboxCleanupError(error);
   }
-  const expected = execution ?? { backend: 'docker' };
+  const expected = executionSpecSchema.parse(execution ?? { backend: 'docker' });
   if (lease && (lease.run_id !== runId || canonical(lease.execution) !== canonical(expected) ||
       (lease.handle && lease.handle.run_id !== runId))) {
     throw new SandboxCleanupError(new Error('Lease identity mismatch'));

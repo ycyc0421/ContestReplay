@@ -4,7 +4,6 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writ
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { once } from 'node:events';
-import { performance } from 'node:perf_hooks';
 import { finished } from 'node:stream/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -191,7 +190,7 @@ export async function runBench(inputs: Inputs, opts: {
   const effectiveProtocolDigest = protocolDigestForPreset(presetName);
   const scoringMode = resolveScoringMode(inputs.contest.rules);
   const sandboxResources = inputs.profile.harness === 'codex' ? preset.sandbox : resources;
-  const runWallStartPerf = performance.now();
+  const runWallStartPerf = supervisor.now();
   await mkdir(resolve(opts.out), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
   const effectivePointsKnown = inputs.contest.judge.kind !== 'local'
@@ -231,7 +230,7 @@ export async function runBench(inputs: Inputs, opts: {
       : {}),
     sandbox: { runtime: execution.backend, image: opts.image, resources: sandboxResources },
     model: {
-      model: inputs.profile.model, api: inputs.profile.api, base_url: inputs.profile.base_url,
+      model: inputs.profile.model, api: vm ? 'chat/completions' : inputs.profile.api, base_url: inputs.profile.base_url,
       vendor: inputs.vendor, model_family_id: inputs.profile.model_family_id,
       speed_tier: inputs.speedTier,
       ...(inputs.profile.harness === 'codex'
@@ -269,6 +268,7 @@ export async function runBench(inputs: Inputs, opts: {
   };
   let elapsed = () => 0;
   let seq = 0;
+  let initializedBroker = false;
   let hostModelTurns = 0;
   const hostResponseDurations = new Map<number, number>();
   const hostTimingDurations = new Map<number, number>();
@@ -287,6 +287,7 @@ export async function runBench(inputs: Inputs, opts: {
     if (updated) hostTurnTokens.set(turnKey, prev);
   };
   const event: EventSink = entry => {
+    if (entry.type === 'broker_session_init') initializedBroker = true;
     if (entry.type === 'model_request') hostModelTurns++;
     if (entry.type === 'model_response') {
       const turnKey = typeof entry.turn === 'number' ? entry.turn : hostModelTurns || hostResponseDurations.size + 1;
@@ -307,7 +308,7 @@ export async function runBench(inputs: Inputs, opts: {
     log.write(credentialJson({ schema_version: 1, seq: ++seq, elapsed_ms: elapsed(), ...entry }, opts.key) + '\n');
   };
   const cleanup = new AbortController();
-  const deadline = new AbortController();
+  const deadline = supervisor.deadline;
   const stopped = AbortSignal.any([opts.signal, cleanup.signal, deadline.signal]);
   const stoppedPromise = interrupt(stopped);
   void stoppedPromise.catch(() => {});
@@ -325,7 +326,6 @@ export async function runBench(inputs: Inputs, opts: {
   let executionStartPerf: number | null = null;
   let executionEndPerf: number | null = null;
   let settleMs: number | null = null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let client: Client | undefined;
   let mcp: ReturnType<typeof createMcp> | undefined;
   let contest: ReturnType<typeof createContest> | undefined;
@@ -418,7 +418,7 @@ export async function runBench(inputs: Inputs, opts: {
         contestMatch = bound.match;
         elapsed = bound.match.elapsed;
         started = true;
-        timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
+        supervisor.startBudget(limits.time_limit_ms, elapsed);
         event({ type: 'run_started', started_at: new Date().toISOString() });
       };
       startedExec = await executor.start(handle, {
@@ -440,12 +440,12 @@ export async function runBench(inputs: Inputs, opts: {
         await waitForGraceExit(startedExec.exited, opts.signal);
       }
       await supervisor.cancel(handle, reason);
-      const exitCode = await startedExec.exited;
+      await startedExec.exited;
       await bound.drainReadable();
       if (bound.hasProtocolError()) throw new RunFailure('sandbox_protocol_error');
       if (opts.signal.aborted) throw new RunFailure('interrupted');
-      if (outcome.status === 'completed' && exitCode !== 0 && !['time_limit', 'turn_limit', 'finish'].includes(reason)) {
-        throw new RunFailure('sandbox_exited');
+      if (!initializedBroker && outcome.status === 'completed' && reason !== 'time_limit') {
+        throw new RunFailure('sandbox_protocol_error');
       }
       status = outcome.status;
     } else if (inputs.profile.harness === 'codex') {
@@ -504,18 +504,18 @@ export async function runBench(inputs: Inputs, opts: {
         on_stdout: stdout,
         on_stderr: stderr,
       }, opts.signal);
-      executionStartPerf = performance.now();
+      executionStartPerf = supervisor.now();
       transitionLifecycle('running', handle);
       elapsed = session().elapsed;
       started = true;
-      timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
+      supervisor.startBudget(limits.time_limit_ms, elapsed);
       event({ type: 'run_started', started_at: new Date().toISOString() });
       const form = judge ? `Submit programming solutions with problem_id, language (one of ${Object.keys(inputs.contest.judge.kind !== 'local' ? inputs.contest.judge.languages : {}).join(', ')}), and source.` :
         'Submit final answers with problem_id and answer.';
       const task = `You are competing in a timed contest. The attached images are all pages of the complete problem PDF, in order. The original is /inputs/problems.pdf. Optional contest materials are read-only in /inputs/attachments. Use the contest MCP tools: submit, status, finish. ${form} Only submissions are scored. No external resources. Work independently; call finish when done.`;
       startedExec.input?.end(task);
       const end = await wait(Promise.race([terminal, startedExec.exited.then(code => code === 0 ? 'agent_ended' : 'sandbox_exited')]));
-      executionEndPerf = performance.now();
+      executionEndPerf = supervisor.now();
       // Immediately lock out further submissions and model inference before waiting for session flush.
       contestMatch?.close();
       closeChannels.stopInference();
@@ -552,10 +552,10 @@ export async function runBench(inputs: Inputs, opts: {
     if (workerReady.done || !ready.safeParse(workerReady.value).success) throw new RunFailure('sandbox_start_failed');
     contest = createContest(inputs.judge, event, { timeLimitMs: limits.time_limit_ms, maxSubmissions: limits.max_submissions }, supervisor.now);
     elapsed = contest.elapsed;
-    executionStartPerf = performance.now();
+    executionStartPerf = supervisor.now();
     transitionLifecycle('running', handle);
     started = true;
-    timer = setTimeout(() => deadline.abort(), limits.time_limit_ms);
+    supervisor.startBudget(limits.time_limit_ms, elapsed);
     event({ type: 'run_started', started_at: new Date().toISOString() });
     mcp = createMcp(contest);
     const [local, remote] = InMemoryTransport.createLinkedPair();
@@ -579,7 +579,7 @@ export async function runBench(inputs: Inputs, opts: {
       const apiTimeout = AbortSignal.timeout(preset.requestTimeoutMs);
       const requestSignal = AbortSignal.any([stopped, apiTimeout]);
       const requestEnd = interrupt(requestSignal);
-      const turnStart = performance.now();
+      const turnStart = supervisor.now();
       let result: Awaited<ReturnType<Infer>>;
       try {
         result = await Promise.race([opts.infer(history, requestSignal), requestEnd]);
@@ -588,7 +588,7 @@ export async function runBench(inputs: Inputs, opts: {
         if (stopped.aborted) stopped.throwIfAborted();
         throw new RunFailure(apiTimeout.aborted ? 'model_timeout' : 'model_request_failed');
       }
-      const durationMs = Math.max(0, Math.round(performance.now() - turnStart));
+      const durationMs = Math.max(0, Math.round(supervisor.now() - turnStart));
       event({ type: 'model_response', turn, model: result.model || null, request_id: result.requestId ?? null,
         response_id: result.responseId ?? null, usage: result.usage ?? null, status: result.status ?? null,
         incomplete_reason: result.incompleteReason ?? null, duration_ms: durationMs, output: result.output });
@@ -628,9 +628,9 @@ export async function runBench(inputs: Inputs, opts: {
           call.name === 'status' ? statusArgs.safeParse(args && typeof args === 'object' && 'submission_id' in args && args.submission_id === null ? {} : args) : undefined;
         let output: unknown = { verdict: 'invalid_submission' };
         if (checked?.success) {
-          const toolStart = performance.now();
+          const toolStart = supervisor.now();
           const reply = await wait(client.callTool({ name: call.name, arguments: checked.data }));
-          hostToolLatenciesMs.push(Math.max(0, Math.round(performance.now() - toolStart)));
+          hostToolLatenciesMs.push(Math.max(0, Math.round(supervisor.now() - toolStart)));
           if (reply.isError || !reply.structuredContent) throw new RunFailure('mcp_tool_failed');
           output = reply.structuredContent;
         } else {
@@ -644,7 +644,7 @@ export async function runBench(inputs: Inputs, opts: {
       if (contest.finished()) { reason = 'finish'; break; }
     }
     const exitCode = await Promise.race([wait(startedExec.exited), interrupt(AbortSignal.timeout(5_000))]);
-    executionEndPerf = performance.now();
+    executionEndPerf = supervisor.now();
     if (exitCode !== 0) throw new RunFailure('sandbox_exited');
     transitionLifecycle('settling', handle);
     status = 'completed';
@@ -652,6 +652,7 @@ export async function runBench(inputs: Inputs, opts: {
   } catch (error) {
     if (error instanceof SandboxCleanupError) {
       reason = 'sandbox_cleanup_failed';
+      if (vm) backendFailure = vexelFailureReason(error.cause);
       transitionLifecycle('cleanup_pending', handle);
     }
     else if (opts.signal.aborted) {
@@ -662,7 +663,7 @@ export async function runBench(inputs: Inputs, opts: {
     }
     else if (vm) {
       reason = error instanceof RunFailure ? error.message : vexelFailureReason(error);
-      backendFailure = reason;
+      if (reason.startsWith('sandbox_')) backendFailure = reason;
     }
     else if (deadline.signal.aborted && started) {
       status = 'completed';
@@ -681,9 +682,9 @@ export async function runBench(inputs: Inputs, opts: {
     contestMatch?.close();
     closeChannels?.stopInference();
     cleanup.abort();
-    if (timer) clearTimeout(timer);
+    supervisor.stopBudget();
     if (executionEndPerf === null && executionStartPerf !== null) {
-      executionEndPerf = performance.now();
+      executionEndPerf = supervisor.now();
     }
     let collected: ExecutorCollectResult | undefined;
     let collectThrew = false;
@@ -697,8 +698,11 @@ export async function runBench(inputs: Inputs, opts: {
     }
     if (vm && handle && !collected?.telemetry.receipt.present) {
       status = 'void';
-      if (!backendFailure && reason !== 'interrupted') reason = 'sandbox_exited';
-      backendFailure = reason;
+      if (reason !== 'interrupted') reason = collected?.fault_reason ?? backendFailure ?? 'sandbox_exited';
+      backendFailure = collected?.fault_reason ?? reason;
+    } else if (vm && status === 'completed' && !collected?.cancelled && collected?.exit_code !== 0) {
+      status = 'void';
+      reason = 'sandbox_exited';
     }
     let sandboxCleanupFailed = reason === 'sandbox_cleanup_failed';
     if (prepareAttempted && !sandboxCleanupFailed) {
@@ -715,8 +719,9 @@ export async function runBench(inputs: Inputs, opts: {
         if (!destroyed?.confirmed) {
           throw new SandboxCleanupError(new Error('Executor did not confirm sandbox destruction'));
         }
-      } catch {
-        if (vm && status === 'void') backendFailure ??= reason;
+      } catch (error) {
+        if (vm) backendFailure ??= status === 'void' ? reason :
+          vexelFailureReason(error instanceof SandboxCleanupError ? error.cause : error);
         status = 'void';
         reason = 'sandbox_cleanup_failed';
         sandboxCleanupFailed = true;
@@ -735,7 +740,7 @@ export async function runBench(inputs: Inputs, opts: {
     catch { status = 'void'; if (reason !== 'sandbox_cleanup_failed') reason = 'staging_cleanup_failed'; }
     if (contestMatch) {
       if (status === 'completed') {
-        const settleStartPerf = performance.now();
+        const settleStartPerf = supervisor.now();
         if (!contestMatch.failed() && contestMatch.hasPending()) event({ type: 'settling' });
         const explicitSettlementMs =
           inputs.contest.judge.kind !== 'local' ? inputs.contest.judge.settlement_ms : undefined;
@@ -746,7 +751,7 @@ export async function runBench(inputs: Inputs, opts: {
         const settlementMs = explicitSettlementMs ?? Math.max(preset.settlementMs, judgeSettlementMs);
         try { await contestMatch.settle(AbortSignal.any([opts.signal, AbortSignal.timeout(settlementMs)])); }
         catch { status = 'void'; reason = opts.signal.aborted ? 'interrupted' : contestMatch.failed() ? 'judge_error' : 'judge_unsettled'; }
-        settleMs = Math.max(0, Math.round(performance.now() - settleStartPerf));
+        settleMs = Math.max(0, Math.round(supervisor.now() - settleStartPerf));
       }
       if (!broker) await contestMatch.dispose();
     }
@@ -770,7 +775,7 @@ export async function runBench(inputs: Inputs, opts: {
       if (t.out !== undefined) { totalOutputTokens += t.out; hasOutputTokens = true; }
     }
     const hostMeasurements: HostTelemetryMeasurements = {
-      wall_ms: Math.max(0, Math.round(performance.now() - runWallStartPerf)),
+      wall_ms: Math.max(0, Math.round(supervisor.now() - runWallStartPerf)),
       prepare_ms: prepareMs,
       execution_ms: executionStartPerf !== null && executionEndPerf !== null
         ? Math.max(0, Math.round(executionEndPerf - executionStartPerf))

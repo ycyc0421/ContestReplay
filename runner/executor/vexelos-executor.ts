@@ -7,7 +7,7 @@ import {
   type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec, type StartedExecution,
 } from './types.js';
 import { buildCrashTelemetryProjection, type TelemetryProjectionV1 } from './telemetry.js';
-import { projectVexelReceiptSnapshotToTelemetry, VxCrProtocolError } from './vexelos-codec.js';
+import { projectVexelReceiptSnapshotToTelemetry, RECEIPT_FLAG_ABORTED, RECEIPT_FLAG_EXITED, VxCrProtocolError } from './vexelos-codec.js';
 import { connectVxCrUnixSocket, VxCrRequestError, type VxCrTransport } from './vexelos-transport.js';
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -33,26 +33,29 @@ interface Session {
   handle: ExecutionHandle;
   connection: Connection;
   events: ExecutionEvents;
+  ready: boolean;
   started?: Promise<StartedExecution>;
   cancelled?: Promise<void>;
   destroying?: Promise<void>;
   telemetry?: TelemetryProjectionV1;
+  aborted?: boolean;
   fault?: Error;
 }
 
 function pages(size: string) {
   const parts = /^([1-9]\d*)([kmgt]?)$/i.exec(size);
   if (!parts) throw new Error('Invalid VexelOS memory limit');
-  const bytes = Number(parts[1]) * 1024 ** ' kmgt'.indexOf(parts[2]!.toLowerCase() || ' ');
+  const units: Record<string, number> = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
+  const bytes = Number(parts[1]) * units[parts[2]!.toLowerCase()]!;
   return z.uint32().positive().parse(bytes / 4096);
 }
 
 export class VexelOsExecutor implements ExecutorV1 {
   readonly config: VexelConfig;
   private readonly sessions = new Map<string, Session>();
-  private readonly destroyed = new WeakSet<ExecutionHandle>();
+  private readonly destroyed = new WeakMap<ExecutionHandle, string>();
   private connecting?: Promise<Connection>;
-  private preparing = new Set<string>();
+  private readonly preparing = new Set<string>();
 
   constructor(config: z.input<typeof vexelConfigSchema>) {
     this.config = vexelConfigSchema.parse(config);
@@ -145,6 +148,7 @@ export class VexelOsExecutor implements ExecutorV1 {
       if (session_quota_pages > pages(limits.memory) || (tool_quota_pages ?? 0) > session_quota_pages) {
         throw new Error('VexelOS quota exceeds parent');
       }
+      signal.throwIfAborted();
       const connection = await (this.connecting ??= this.connect(signal));
       const { hello, transport } = connection;
       signal.throwIfAborted();
@@ -176,8 +180,11 @@ export class VexelOsExecutor implements ExecutorV1 {
         transport.close();
         throw new SandboxCleanupError(error);
       }
+      // Move the reservation to the live domain before staging (count it only once).
+      this.preparing.delete(spec.run_id);
       const events = new ExecutionEvents();
-      this.sessions.set(spec.run_id, { handle, connection, events });
+      const session: Session = { handle, connection, events, ready: false };
+      this.sessions.set(spec.run_id, session);
       events.emit({ type: 'state_changed', state: 'preparing' });
       try {
         spec.on_allocated?.(handle);
@@ -190,6 +197,7 @@ export class VexelOsExecutor implements ExecutorV1 {
         await this.destroy(handle);
         throw error;
       }
+      session.ready = true;
       return { handle, fingerprint, prepare_ms: Math.round(performance.now() - begin) };
     } finally {
       this.preparing.delete(spec.run_id);
@@ -209,7 +217,9 @@ export class VexelOsExecutor implements ExecutorV1 {
   async start(handle: ExecutionHandle, spec: ExecutorStartSpec, signal: AbortSignal) {
     signal.throwIfAborted();
     const session = this.session(handle);
-    if (session.cancelled || session.destroying || session.fault) throw new Error('Session unavailable');
+    if (!session.ready) throw new Error('Preparation incomplete');
+    if (session.fault) throw session.fault;
+    if (session.cancelled || session.destroying) throw new Error('Session unavailable');
     return session.started ??= this.launch(session, spec);
   }
 
@@ -232,7 +242,8 @@ export class VexelOsExecutor implements ExecutorV1 {
       if (!snapshot || !('session_domain_id' in result)) throw new VxCrProtocolError('Missing terminal receipt');
       const { receipt } = snapshot;
       const exit_code = Number(receipt.exit_code);
-      if (!Number.isSafeInteger(exit_code) || result.orphans_reaped !== receipt.orphans_reaped ||
+      const terminalFlag = 'aborted' in result ? RECEIPT_FLAG_ABORTED : RECEIPT_FLAG_EXITED;
+      if (!(receipt.flags & terminalFlag) || !Number.isSafeInteger(exit_code) || result.orphans_reaped !== receipt.orphans_reaped ||
           ('exit_code' in result && (result.exit_code !== exit_code || result.flags !== receipt.flags ||
             result.sec_denies !== receipt.sec_denies || result.clock_khz !== snapshot.clock_khz))) {
         throw new VxCrProtocolError('Inconsistent terminal receipt');
@@ -244,6 +255,7 @@ export class VexelOsExecutor implements ExecutorV1 {
       if ('oom_scope' in result && result.oom_scope !== telemetry.resources.oom_scope.value) {
         throw new VxCrProtocolError('Inconsistent OOM scope');
       }
+      session.aborted = 'aborted' in result;
       session.telemetry = telemetry;
       events.emit({ type: 'receipt_snapshot', telemetry });
       events.emit({ type: 'exited', exit_code, oom_killed: telemetry.resources.oom_killed.value });
@@ -278,17 +290,19 @@ export class VexelOsExecutor implements ExecutorV1 {
     const telemetry = session.fault || !session.telemetry ? buildCrashTelemetryProjection({
       ...handle, domain_id: handle.session_domain_id, session_id: handle.session_domain_id,
     }) : session.telemetry;
-    return { handle, telemetry, exit_code: telemetry.resources.exit_code.value, oom_killed: telemetry.resources.oom_killed.value };
+    return { handle, telemetry, cancelled: session.aborted, fault_reason: session.fault && vexelFailureReason(session.fault),
+      exit_code: telemetry.resources.exit_code.value, oom_killed: telemetry.resources.oom_killed.value };
   }
 
   async destroy(handle: ExecutionHandle) {
-    if (this.destroyed.has(handle)) return { handle, confirmed: true, destroyed_at: new Date().toISOString() };
+    const destroyed_at = this.destroyed.get(handle);
+    if (destroyed_at) return { handle, confirmed: true, destroyed_at };
     const session = this.session(handle);
     session.destroying ??= (async () => {
       const { transport } = session.connection;
       try {
         await destroyDomain(transport, BigInt(handle.session_domain_id));
-        this.destroyed.add(handle);
+        this.destroyed.set(handle, new Date().toISOString());
         session.events.emit({ type: 'state_changed', state: 'terminal' });
       } catch (cause) {
         session.events.emit({ type: 'state_changed', state: 'cleanup_pending' });
@@ -300,7 +314,7 @@ export class VexelOsExecutor implements ExecutorV1 {
       }
     })();
     await session.destroying;
-    return { handle, confirmed: true, destroyed_at: new Date().toISOString() };
+    return { handle, confirmed: true, destroyed_at: this.destroyed.get(handle)! };
   }
 
   async reconcile(spec: ReconcileSpec, signal: AbortSignal) {
@@ -319,15 +333,24 @@ export class VexelOsExecutor implements ExecutorV1 {
         connection = await (active ?? this.connect(signal));
         const { hello, transport } = connection;
         if (hello.boot_id !== handle.sandbox_instance_id) throw new Error('Boot mismatch');
+        if (!/^[1-9]\d*$/.test(handle.session_domain_id)) throw new Error('Invalid domain ID');
         const id = BigInt(handle.session_domain_id);
+        for (const live of this.sessions.values()) {
+          if (live.handle.session_domain_id === handle.session_domain_id || live.handle.run_id === run_id) {
+            this.session(handle);
+          }
+        }
         const query = await transport.querySession(id);
+        signal.throwIfAborted();
         if (spec.mode === 'workspace' && query.state !== 'not_found') {
           if (this.sessions.has(run_id)) await this.destroy(handle);
           else await destroyDomain(transport, id);
         }
         const cleaned = spec.mode === 'workspace' || query.state === 'not_found';
-        results.push({ run_id, handle, status: !cleaned && query.state === 'alive' ? 'alive' as const : 'stopped' as const, cleaned });
+        const status = !cleaned && query.state === 'alive' ? 'alive' as const : 'stopped' as const;
+        results.push({ run_id, handle, status, cleaned });
       } catch {
+        signal.throwIfAborted();
         results.push({ run_id, handle, status: 'uncertain' as const });
       } finally {
         if (!active) connection?.transport.close();
@@ -338,7 +361,7 @@ export class VexelOsExecutor implements ExecutorV1 {
 }
 
 export function vexelFailureReason(error: unknown) {
-  if (error instanceof Error && /timeout/i.test(error.message)) return 'sandbox_timeout';
+  if (!(error instanceof VxCrRequestError) && error instanceof Error && /timeout/i.test(error.message)) return 'sandbox_timeout';
   if (error instanceof VxCrProtocolError && !/stream (ended|closed)/.test(error.message)) return 'sandbox_protocol_error';
   return 'sandbox_exited';
 }

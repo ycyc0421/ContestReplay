@@ -203,6 +203,7 @@ class SessionBridge implements VxCrSessionBridge {
   }
 
   finish(result: Completion) {
+    if (this.state === 'finished' && 'exit_code' in result) throw new VxCrProtocolError('Duplicate SESSION_EXITED');
     if (this.state !== 'open') return;
     this.state = 'finished';
     this.brokerStream.end();
@@ -280,7 +281,9 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
 
   private fail(reason: unknown) {
     if (this.failure) return;
-    const error = reason instanceof Error ? reason : new VxCrProtocolError(String(reason));
+    const error = reason instanceof z.ZodError || reason instanceof SyntaxError || reason instanceof TypeError
+      ? new VxCrProtocolError('Malformed VXCR message')
+      : reason instanceof Error ? reason : new VxCrProtocolError('VXCR transport failure');
     this.failure = error;
     for (const reject of this.pendingWrites) reject(error);
     this.pendingWrites.clear();
@@ -487,7 +490,12 @@ export class VxCrTransport extends EventEmitter<{ fault: [Error] }> {
       payload => this.enqueue(id, () => this.enqueue('tx', async () => {
         // A cancellation can finish while the broker is preparing its response.
         if (!bridge.brokerStream.writableEnded && !bridge.brokerStream.destroyed) {
-          await this.send(M.BROKER_IPC_MSG, id, payload);
+          const timer = setTimeout(() => this.fail(new VxCrProtocolError('Broker write timeout')), this.opts.rpcTimeoutMs ?? 60_000);
+          try {
+            await this.send(M.BROKER_IPC_MSG, id, payload);
+          } finally {
+            clearTimeout(timer);
+          }
         }
       })),
       opts, opts.m1MockAgent ? new M1MockAgentAdapter() : undefined,

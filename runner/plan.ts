@@ -198,7 +198,10 @@ export async function makePlan(
     assertHarnessProtocolCompatible(input.profile);
     const { harness, model_family_id } = input.profile;
     let image: string | undefined = images.get(harness);
-    if (!image) { image = spec.execution?.backend === 'vexelos-vm' ? spec.execution.rootfs_sha : await getImage(imageFor(harness)); images.set(harness, image); }
+    if (!image) {
+      image = spec.execution?.backend === 'vexelos-vm' ? spec.execution.rootfs_sha : await getImage(imageFor(harness));
+      images.set(harness, image);
+    }
     agents.push({
       input,
       entry: {
@@ -670,12 +673,12 @@ export async function executeJob(
   const key = await modelKey(inputs, opts.store);
   opts.signal.throwIfAborted();
   const preset = protocolForPreset(resolveProtocolPreset(inputs.contest.rules));
-  const infer = inputs.profile.harness === 'builtin-responses'
+  const infer = job.execution?.backend !== 'vexelos-vm' && inputs.profile.harness === 'builtin-responses'
     ? createInference(key, inputs.profile, { requestTimeoutMs: preset.requestTimeoutMs, maxOutputTokens: preset.maxOutputTokens })
     : undefined;
   return runBench(inputs, {
     ...opts,
-    execution: job.execution,
+    execution: job.execution ?? { backend: 'docker' },
     image: job.image,
     infer,
     key,

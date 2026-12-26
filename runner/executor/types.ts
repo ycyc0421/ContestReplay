@@ -226,6 +226,8 @@ export type ExecutorCancelReason =
   | (string & {});
 
 export interface ExecutorCollectResult {
+  readonly cancelled?: boolean;
+  readonly fault_reason?: string;
   readonly handle: ExecutionHandle;
   readonly exit_code: number | null;
   readonly oom_killed: boolean | null;
