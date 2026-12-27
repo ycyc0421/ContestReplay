@@ -70,8 +70,9 @@ test('streaming protocols preserve tool arguments and cumulative usage across pl
     ['responses', [{ type: 'response.completed', response: { status: 'completed', model, usage,
       output: [{ type: 'function_call', call_id: tool.id, ...tool.function }] } }]],
     ['chat-completions', [
+      { choices: [], prompt_filter_results: [] },
       { model, choices: [{ delta: { tool_calls: [{ index: 0, id: tool.id, function: { name: 'submit', arguments: '{"answer":' } }] } }] },
-      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '7}' } }] }, finish_reason: 'tool_calls' }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: tool.id, function: { name: 'submit', arguments: '7}' } }] }, finish_reason: 'tool_calls' }] },
       { choices: [], usage },
     ]],
     ['anthropic-messages', [
@@ -138,7 +139,14 @@ test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatc
   const player = createReplayModel({ tape: recorder.snapshot() });
   const readable = new PassThrough();
   const writable = new PassThrough();
-  const broker = attachHostBroker({ readable, writable }, { inputs, signal, runId: 'test', event() {}, infer: relay(player) });
+  const prompts = { system: [{ type: 'text', text: 'rules' }], instructions: 'solve' };
+  const broker = attachHostBroker({ readable, writable }, { inputs, signal, runId: 'test', event() {}, infer: async (req, signal) => {
+    if (req.turn === 1) {
+      assert.deepEqual(req.system, prompts.system);
+      assert.equal(req.instructions, prompts.instructions);
+    }
+    return relay(player)(req, signal);
+  } });
   let seq = 0;
   const send = async (op, params) => {
     await new Promise(resolve => setImmediate(resolve));
@@ -151,7 +159,7 @@ test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatc
   };
   try {
     assert.ok((await send('session.init', { agent_name: 'demo', agent_version: '1' })).ok);
-    const reply = await send('model.infer', { messages });
+    const reply = await send('model.infer', { messages, ...prompts });
     assert.equal(reply.result.text, 'answer');
     assert.equal(reply.result.turn, 1);
     assert.equal(broker.stats().total_input_tokens, 12);
@@ -159,4 +167,117 @@ test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatc
     assert.equal((await send('model.infer', { messages })).error.code, 'model_request_failed');
     assert.deepEqual(await broker.terminal, { status: 'void', reason: 'model_request_failed' });
   } finally { readable.end(); await broker.close(); }
+});
+
+const post = { method: 'POST', body: JSON.stringify({ model, messages, stream: true }) };
+const endpoint = 'https://mock.invalid/chat/completions';
+
+test('last playback chunk commits before immediate abort and cancel', async () => {
+  const chunk = Buffer.from(await sse([{ type: 'response.completed', response: { status: 'completed' } }]).text()).toString('base64');
+  const turn = { digest: replayDigest(request), route: '/responses', stream: true,
+    chunks: [chunk], delay_ms: 0, content_type: 'text/event-stream' };
+  const player = createReplayModel({ tape: { version: 1, turns: [turn, turn] } });
+  for (let i = 0; i < 2; i++) {
+    const ac = new AbortController();
+    const reader = (await player.fetchImpl('https://mock.invalid/responses', {
+      method: 'POST', body: JSON.stringify({ model, input: messages, stream: true }), signal: ac.signal,
+    })).body.getReader();
+    assert.equal((await reader.read()).done, false);
+    ac.abort();
+    await reader.cancel();
+  }
+  player.assertComplete();
+});
+
+test('recording releases rejected bodies and marks interrupted reads immediately', async () => {
+  for (const mode of ['status', 'type', 'cancel', 'error']) {
+    let cancelled = false;
+    let source;
+    const body = new ReadableStream({
+      start(controller) { source = controller; controller.enqueue(Buffer.from('partial')); },
+      cancel() { cancelled = true; },
+    });
+    const recorder = createReplayModel({ record: async () => new Response(body, {
+      status: mode === 'status' ? 500 : 200,
+      headers: { 'content-type': mode === 'type' ? 'text/plain' : 'application/json' },
+    }) });
+    const pending = recorder.fetchImpl(endpoint, post);
+    if (mode === 'status' || mode === 'type') await assert.rejects(pending);
+    else {
+      const reader = (await pending).body.getReader();
+      await reader.read();
+      if (mode === 'cancel') await reader.cancel();
+      else {
+        source.error(new Error('broken'));
+        await assert.rejects(reader.read());
+      }
+    }
+    assert.equal(cancelled, mode !== 'error');
+    assert.equal(recorder.firstMismatch.turn, 1);
+    assert.throws(() => recorder.snapshot());
+  }
+});
+
+test('deadline cancels a stalled custom SSE body', { timeout: 2000 }, async () => {
+  let cancelled = false;
+  const ac = new AbortController();
+  const body = new ReadableStream({ cancel() { cancelled = true; } });
+  const pending = relay({ fetchImpl: async () => new Response(body, {
+    headers: { 'content-type': 'text/event-stream' },
+  }) })({ ...request, stream: true }, ac.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  ac.abort();
+  await assert.rejects(pending);
+  assert.ok(cancelled);
+});
+
+test('provider prompts survive broker wire normalization and mixed-case SSE recording', async () => {
+  for (const [api, prompt, response] of [
+    ['responses', { instructions: 'solve' }, sse([{ type: 'response.completed', response: {
+      status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+    } }])],
+    ['anthropic-messages', { system: [{ type: 'text', text: 'rules' }] },
+      Response.json({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' })],
+  ]) {
+    const stream = api === 'responses';
+    response.headers.set('content-type', stream ? 'Text/Event-Stream ; charset=utf-8' : 'Application/JSON ; charset=utf-8');
+    const recorder = createReplayModel({ record: async () => response });
+    assert.equal((await relay(recorder, api)({ ...request, ...prompt, stream }, signal)).text, 'ok');
+    assert.equal(recorder.snapshot().turns[0].digest, replayDigest({ ...request, ...prompt }));
+  }
+});
+
+test('socket completion follows route, status and finish reason across large chunks', async () => {
+  const large = JSON.stringify({ object: 'response', status: 'completed', output: ['x'.repeat(1000100)] });
+  const split = new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(Buffer.from(large.slice(0, -5)));
+    controller.enqueue(Buffer.from(large.slice(-5)));
+    controller.close();
+  } }), { headers: { 'content-type': 'application/json' } });
+  for (const [api, response, valid] of [
+    ['chat-completions', chat('ok'), true],
+    ['chat-completions', sse([{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]), true],
+    ['chat-completions', Response.json({ object: 'chat.completion', choices: [] }), false],
+    ['responses', split, true],
+    ['responses', Response.json({ object: 'response', status: 'failed' }), false],
+    ['responses', Response.json({ object: 'response', status: 'incomplete' }), false],
+  ]) {
+    const root = await mkdtemp(join(tmpdir(), 'cr-gate-'));
+    const dir = join(root, 'channels');
+    const faults = [];
+    const close = await serveContestChannels({ dir, signal, key: '', fetchImpl: async () => response,
+      profile: { model, harness: 'codex', api, base_url: 'https://mock.invalid/v1' },
+      contest: { close() {} }, event() {}, fault: reason => faults.push(reason), finish() {} });
+    try {
+      const path = api === 'responses' ? '/v1/responses' : '/v1/chat/completions';
+      const client = httpRequest({ socketPath: join(dir, 'model.sock'), method: 'POST', path });
+      const received = once(client, 'response');
+      client.end(JSON.stringify(api === 'responses' ? { model, input: messages } : { model, messages }));
+      const [res] = await received;
+      assert.equal(res.statusCode, 200);
+      res.resume();
+      await once(res, 'end');
+    } finally { await close(); await rm(root, { recursive: true }); }
+    assert.deepEqual(faults, valid ? [] : ['model_request_failed']);
+  }
 });

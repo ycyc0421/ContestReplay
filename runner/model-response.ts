@@ -20,7 +20,7 @@ export async function decodeModelResponse(response: Response, route: '/responses
   let complete = false;
   let usage: z.infer<typeof usageSchema> | undefined;
   const calls = new Map<number, { id: string; name: string; args: string }>();
-  const streaming = response.headers.get('content-type')?.includes('text/event-stream');
+  const streaming = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() === 'text/event-stream';
   const observe = (value: Record<string, unknown>) => {
     if (value.model !== undefined && value.model !== model) throw new Error('Unexpected model');
     if (value.id !== undefined) responseId = nonempty.parse(value.id);
@@ -51,7 +51,7 @@ export async function decodeModelResponse(response: Response, route: '/responses
     } else if (route === '/chat/completions') {
       observe(event);
       const [choice] = object.array().max(1).parse(event.choices);
-      if (!choice && streaming && event.usage) return;
+      if (!choice && streaming) return;
       if (!choice || complete) throw new Error('Invalid choice');
       const message = object.parse(streaming ? choice.delta : choice.message);
       if (message.content != null) text += string.parse(message.content);
@@ -59,8 +59,10 @@ export async function decodeModelResponse(response: Response, route: '/responses
         const key = streaming ? count.parse(tool.index) : index;
         const call = calls.get(key) ?? { id: '', name: '', args: '' };
         const fn = object.parse(tool.function);
-        call.id += string.parse(tool.id ?? '');
-        call.name += string.parse(fn.name ?? '');
+        const id = string.parse(tool.id ?? '');
+        const name = string.parse(fn.name ?? '');
+        if (id !== call.id) call.id += id;
+        if (name !== call.name) call.name += name;
         call.args += string.parse(fn.arguments ?? '');
         calls.set(key, call);
       });
@@ -86,7 +88,17 @@ export async function decodeModelResponse(response: Response, route: '/responses
     } else if (event.type === 'message_stop') complete = true;
   };
   if (streaming) {
-    for await (const event of Stream.fromSSEResponse(response, new AbortController())) consume(event);
+    signal.throwIfAborted();
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      // The SDK reads the body directly, including for custom fetch implementations.
+      const body = response.body?.pipeThrough(new TransformStream(), { signal: controller.signal });
+      for await (const event of Stream.fromSSEResponse(new Response(body), controller)) consume(event);
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
   } else consume(await response.json());
   signal.throwIfAborted();
   if (!complete || !reason || (!text && !calls.size)) throw new Error('Incomplete inference');

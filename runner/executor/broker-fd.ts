@@ -193,6 +193,8 @@ const sessionInitParamsSchema = z.object({
 }).strip();
 
 const modelInferParamsSchema = z.strictObject({
+  system: z.union([z.string(), z.array(z.record(z.string(), z.unknown()))]).optional(),
+  instructions: z.string().optional(),
   tools: z.array(z.unknown()).max(256).optional(),
   stream: z.boolean().optional(),
   messages: z.array(z.unknown()).min(1).max(1024),
@@ -237,6 +239,8 @@ export interface BrokerModelInferRequest {
   turn: number;
   model: string;
   messages: unknown[];
+  system?: string | Record<string, unknown>[];
+  instructions?: string;
   locked_max_output_tokens: number;
   locked_temperature?: number;
   locked_reasoning_effort?: string;
@@ -291,6 +295,8 @@ export function createBrokerRelayInfer(opts: {
       model: opts.model,
       ...(route === '/responses' ? { input: req.messages, max_output_tokens: req.locked_max_output_tokens }
         : { messages: req.messages, max_tokens: req.locked_max_output_tokens }),
+      ...(route === '/messages' && { system: req.system }),
+      ...(route === '/responses' && { instructions: req.instructions }),
       ...(req.tools && { tools: req.tools }),
       ...(req.stream && { stream: true }),
       ...(req.stream && route === '/chat/completions' && { stream_options: { include_usage: true } }),
@@ -675,6 +681,8 @@ export function attachHostBroker(
               turn,
               model: profile.model,
               messages: parsed.data.messages,
+              system: parsed.data.system,
+              instructions: parsed.data.instructions,
               ...(parsed.data.tools && { tools: parsed.data.tools }),
               ...(parsed.data.stream && { stream: true }),
               // Host enforces locked parameters regardless of guest-requested overrides.

@@ -33,9 +33,14 @@ export function createReplayModel(source: { tape: ReplayTape } | { record: typeo
     if (failure) throw new Error('Replay session failed');
     const expected = tape.turns[cursor];
     let actual: string | null = null;
-    const fail = () => {
+    const markFailed = () => {
+      busy = false;
       failure ??= Object.freeze({ turn: cursor + 1, expected: expected?.digest ?? null, actual });
-      throw new Error(`Model replay failed at turn ${failure.turn}`);
+      return failure;
+    };
+    const fail = () => {
+      const mismatch = markFailed();
+      throw new Error(`Model replay failed at turn ${mismatch.turn}`);
     };
     if (busy) return fail();
     busy = true;
@@ -58,37 +63,60 @@ export function createReplayModel(source: { tape: ReplayTape } | { record: typeo
             if (failure || signal.aborted) return fail();
             const chunk = expected.chunks[index++];
             if (chunk !== undefined) controller.enqueue(Buffer.from(chunk, 'base64'));
-            else { controller.close(); cursor++; busy = false; }
+            if (index >= expected.chunks.length) {
+              controller.close();
+              cursor++;
+              busy = false;
+            }
           },
-          cancel: fail,
-        }), { headers: { 'content-type': expected.content_type } });
+          cancel() { markFailed(); },
+        }, { highWaterMark: 0 }), { headers: { 'content-type': expected.content_type } });
       }
       const start = performance.now();
       const response = await source.record(input, init);
-      if (!response.ok || !response.body) return fail();
+      const mediaType = turnSchema.shape.content_type.safeParse(
+        response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase(),
+      );
+      if (!response.ok || !response.body || !mediaType.success) {
+        void response.body?.cancel().catch(() => {});
+        return fail();
+      }
       const entry = {
         route, digest: actual, stream: streaming, delay_ms: Math.round(performance.now() - start),
-        content_type: turnSchema.shape.content_type.parse(response.headers.get('content-type')?.split(';')[0]),
+        content_type: mediaType.data,
         chunks: [] as string[],
       };
       const key = request.headers.get('authorization')?.replace(/^Bearer /i, '') || request.headers.get('x-api-key');
       const redactor = redactCredentialStream(key ?? undefined, bytes => {
         if (bytes.length) entry.chunks.push(bytes.toString('base64'));
       });
-      const stream = response.body.pipeThrough(new TransformStream({
-        transform(chunk, controller) {
-          if (failure || signal.aborted) return fail();
-          redactor.push(Buffer.from(chunk));
-          controller.enqueue(chunk);
+      const reader = response.body.getReader();
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (failure || signal.aborted) throw new Error('Recording interrupted');
+            if (!done) {
+              redactor.push(Buffer.from(value));
+              controller.enqueue(value);
+              return;
+            }
+            redactor.end();
+            if (!entry.chunks.length) throw new Error('Empty recording');
+            controller.close();
+            tape.turns.push(entry);
+            cursor++;
+            busy = false;
+          } catch {
+            void reader.cancel().catch(() => {});
+            return fail();
+          }
         },
-        flush() {
-          redactor.end();
-          if (failure || signal.aborted || !entry.chunks.length) return fail();
-          tape.turns.push(entry);
-          cursor++;
-          busy = false;
+        cancel(reason) {
+          markFailed();
+          return reader.cancel(reason);
         },
-      }));
+      });
       return new Response(stream, { headers: response.headers, status: response.status });
     } catch { return fail(); }
   };

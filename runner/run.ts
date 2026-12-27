@@ -723,13 +723,6 @@ export async function runBench(inputs: Inputs, opts: {
       status = 'void';
       reason = 'sandbox_exited';
     }
-    if (status === 'completed' && opts.replayModel) {
-      try { opts.replayModel.assertComplete(); }
-      catch { status = 'void'; reason = 'model_request_failed'; }
-    }
-    if (opts.replayModel?.firstMismatch) {
-      event({ type: 'model_replay_mismatch', ...opts.replayModel.firstMismatch });
-    }
     let sandboxCleanupFailed = reason === 'sandbox_cleanup_failed';
     if (prepareAttempted && !sandboxCleanupFailed) {
       const destroyHandle: ExecutionHandle = handle ?? {
@@ -755,6 +748,13 @@ export async function runBench(inputs: Inputs, opts: {
     }
     try { await closeChannels?.(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
+    if (status === 'completed' && opts.replayModel) {
+      try { opts.replayModel.assertComplete(); }
+      catch { status = 'void'; reason = 'model_request_failed'; }
+    }
+    if (opts.replayModel?.firstMismatch) {
+      event({ type: 'model_replay_mismatch', ...opts.replayModel.firstMismatch });
+    }
     try { await client?.close(); await mcp?.close(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'mcp_cleanup_failed'; }
     if (isCodex && sandboxCleanupFailed) {
