@@ -134,15 +134,20 @@ export function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: 
   if (api === 'anthropic-messages' || subpath === '/messages') headers['x-api-key'] = key;
   return headers;
 }
-function inspectNestedFilesAndImages(obj: unknown, depth = 0) {
+const stringArgument = z.strictObject({ type: z.literal('string'), description: z.string().optional() });
+type InspectionContext = 'data' | 'tools' | 'schema' | 'properties';
+function inspectNestedFilesAndImages(obj: unknown, depth = 0, context: InspectionContext = 'data') {
   if (depth > 30) throw new Error('Request nesting exceeds limit');
   if (!obj || typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
-    for (const item of obj) inspectNestedFilesAndImages(item, depth + 1);
+    for (const item of obj) inspectNestedFilesAndImages(item, depth + 1, context);
     return;
   }
   const rec = obj as Record<string, unknown>;
   for (const [key, value] of Object.entries(rec)) {
+    // Codex declares these string arguments in nested tool schemas.
+    if (context === 'properties' && (key === 'audio_url' || key === 'image_url') &&
+        stringArgument.safeParse(value).success) continue;
     if (['file_url', 'file_id', 'document_url', 'audio_url', 'video_url'].includes(key)) {
       throw new Error('Remote files are not allowed');
     }
@@ -162,7 +167,11 @@ function inspectNestedFilesAndImages(obj: unknown, depth = 0) {
         throw new Error('Remote files are not allowed');
       }
     }
-    inspectNestedFilesAndImages(value, depth + 1);
+    let child: InspectionContext = context;
+    if (context === 'tools' && key === 'parameters') child = 'schema';
+    if (context === 'schema' && key === 'properties') child = 'properties';
+    if (context === 'properties') child = 'schema';
+    inspectNestedFilesAndImages(value, depth + 1, child);
   }
 }
 function validateResponsesTools(toolsRaw: unknown) {
@@ -187,7 +196,7 @@ export function checkModelRequest(body: Record<string, unknown>, model: string) 
   validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
   inspectNestedFilesAndImages(body.system);
-  inspectNestedFilesAndImages(body.tools);
+  inspectNestedFilesAndImages(body.tools, 0, 'tools');
   return { ...body, store: false };
 }
 export function checkResponsesCompactRequest(body: Record<string, unknown>, model: string) {
@@ -201,7 +210,7 @@ export function checkResponsesCompactRequest(body: Record<string, unknown>, mode
   if (body.tools !== undefined) validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
   inspectNestedFilesAndImages(body.system);
-  inspectNestedFilesAndImages(body.tools);
+  inspectNestedFilesAndImages(body.tools, 0, 'tools');
   const sanitized = { ...body };
   delete sanitized.store;
   delete sanitized.service_tier;

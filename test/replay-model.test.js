@@ -385,6 +385,27 @@ test('Responses and compact inspect guest system blocks and nested tools before 
   assert.equal(forwarded, false);
 });
 
+test('Responses accepts Codex media argument declarations only inside tool schemas', () => {
+  const declaration = { type: 'string', description: 'Media input' };
+  const parameters = properties => ({
+    type: 'object', properties: { items: { type: 'array', items: { type: 'object', properties } } },
+  });
+  const body = properties => ({ model, input: messages, tools: [
+    { type: 'function', name: 'send_input', parameters: parameters(properties) },
+  ] });
+  for (const check of [checkModelRequest, checkResponsesCompactRequest]) {
+    const valid = body({ audio_url: declaration, image_url: declaration });
+    assert.deepEqual(check(valid, model).tools, valid.tools);
+    for (const key of ['audio_url', 'image_url']) {
+      const url = 'https://example.invalid/media';
+      assert.throws(() => check(body({ [key]: url }), model), /Remote files/);
+      assert.throws(() => check(body({ [key]: { ...declaration, url } }), model), /Remote files/);
+      const system = [parameters({ [key]: declaration })];
+      assert.throws(() => check({ ...valid, system }, model), /Remote files/);
+    }
+  }
+});
+
 test('broker cancels non-success HTTP bodies before reporting failure', async () => {
   let cancelled = false;
   const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 503 });
