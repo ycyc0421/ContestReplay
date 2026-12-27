@@ -318,6 +318,7 @@ export type BatchComposerEvent =
   | { type: 'SET_VIEW'; view: MatrixView }
   | { type: 'SET_REPEATS'; repeats: number }
   | { type: 'SET_CONCURRENCY'; concurrency: number }
+  | { type: 'EXECUTION_CHANGED' }
   | { type: 'SET_CHUNK_SIZE'; chunkSize: number | null }
   | { type: 'TOGGLE_AGENT'; path: string }
   | { type: 'TOGGLE_CONTEST'; path: string }
@@ -392,6 +393,9 @@ export function batchComposerReducer(
 
     case 'SET_CONCURRENCY':
       return { ...state, concurrency: event.concurrency };
+
+    case 'EXECUTION_CHANGED':
+      return invalidateSelection(state);
 
     case 'SET_CHUNK_SIZE':
       if (event.chunkSize === state.chunkSize) return state;

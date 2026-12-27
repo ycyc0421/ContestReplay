@@ -72,15 +72,14 @@ import {
 import { uploadMaterial } from './materials.js';
 import { checkPdfLimits } from './pdf-synth.js';
 import { assertCompatible, assertHarnessProtocolCompatible, checkOjReadiness } from './plan.js';
-import { protocolDigest, protocolPresetNames, protocolPresets, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
+import { protocolPresetNames, protocolPresets, resolveProtocolPreset, resolveScoringMode } from './protocol.js';
 import { listBatches } from './queue.js';
 import { documentFormat, formatSchema, parseDocumentText, serializeDocument } from './serialization.js';
 import {
   agentMigratePreviewResponseSchema,
-  capabilitiesSchema,
+  capabilitiesSchema, executionConfigSchema,
   contestPreviewResponseSchema,
   contestPreviewSchema,
-  coverageResponseSchema,
   effectiveConfigSchema,
   ojAccountProbeRequestSchema,
   ojAccountProbeResponseSchema,
@@ -138,6 +137,7 @@ const contestPreviewRequest = z.strictObject({
 });
 
 const preflightRequest = z.strictObject({
+  execution: executionConfigSchema.optional(),
   agents: z.array(z.string().min(1).max(4096)).max(1000).optional(),
   contests: z.array(z.string().min(1).max(4096)).max(5000).optional(),
   cells: z.array(z.strictObject({
@@ -1847,7 +1847,7 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
         loadedAgents.set(relPath, loaded);
         agentId = loaded.agent.agent_id;
         harnessKindVal = loaded.profile.harness;
-        requiredHarnesses.add(loaded.profile.harness);
+        if (input.execution?.backend !== 'vexelos-vm') requiredHarnesses.add(loaded.profile.harness);
         try {
           assertHarnessProtocolCompatible(loaded.profile);
         } catch (err) {
@@ -1965,7 +1965,7 @@ export async function configRoute(path: string, req: IncomingMessage, opts: Stud
         continue;
       }
       try {
-        assertCompatible(a.profile.harness, c.contest, a.agent.agent_id);
+        if (input.execution?.backend !== 'vexelos-vm') assertCompatible(a.profile.harness, c.contest, a.agent.agent_id);
         compatibilityChecks.push({ agent: pair.agent, contest: pair.contest, compatible: true });
       } catch (err) {
         compatibilityChecks.push({

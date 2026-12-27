@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { toast } from 'sonner';
-import type { CatalogAgent, CatalogContest } from '@studio-api';
+import { executionConfigSchema, type CatalogAgent, type CatalogContest } from '@studio-api';
 import { studioApi } from '@/lib/api';
 import { cn, formatCatalogIssue, judgeKindLabels } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
@@ -1097,6 +1097,7 @@ export const MAX_SERVER_MATRIX_CELLS = MAX_CHUNKED_PLAN_CELLS;
 export function deriveCatalogCompatibility(
   agent: CatalogAgent,
   contest: CatalogContest,
+  docker = true,
 ): { agent: string; contest: string; compatible: boolean; reason?: string } {
   if (!agent.valid) {
     return { agent: agent.path, contest: contest.path, compatible: false, reason: agent.issues[0] ?? 'Agent 配置无效' };
@@ -1104,7 +1105,7 @@ export function deriveCatalogCompatibility(
   if (!contest.valid) {
     return { agent: agent.path, contest: contest.path, compatible: false, reason: contest.issues[0] ?? 'Contest 配置无效' };
   }
-  if (agent.harness === 'builtin-responses' && (contest.judge_kind !== 'local' || (contest.attachment_count ?? 0) > 0)) {
+  if (docker && agent.harness === 'builtin-responses' && (contest.judge_kind !== 'local' || (contest.attachment_count ?? 0) > 0)) {
     return {
       agent: agent.path,
       contest: contest.path,
@@ -1118,11 +1119,12 @@ export function deriveCatalogCompatibility(
 function buildCatalogCompatibilityMap(
   selectedAgents: readonly CatalogAgent[],
   selectedContests: readonly CatalogContest[],
+  docker: boolean,
 ) {
   const map = new Map<string, { agent: string; contest: string; compatible: boolean; reason?: string }>();
   for (const agent of selectedAgents) {
     for (const contest of selectedContests) {
-      map.set(cellKey(agent.path, contest.path), deriveCatalogCompatibility(agent, contest));
+      map.set(cellKey(agent.path, contest.path), deriveCatalogCompatibility(agent, contest, docker));
     }
   }
   return map;
@@ -1132,6 +1134,21 @@ export function NewBatchPage() {
   const search = useSearch({ strict: false }) as { addAgent?: string; addContest?: string };
   const location = useLocation();
   const [composer, dispatch] = useReducer(batchComposerReducer, undefined, () => createInitialBatchComposerState(readDraft()));
+  const [backend, setBackend] = useState('docker');
+  const [vmJson, setVmJson] = useState(() => JSON.stringify({
+    kernel_sha: 'sha256:', rootfs_sha: 'sha256:', backend_version: '', harness_version: '',
+    bin_path: '/bin/agent', managed: { rootfs_path: '', kernel_path: '' },
+  }, null, 2));
+  const execution = useMemo(() => {
+    if (backend === 'docker') return executionConfigSchema.parse({ backend });
+    try {
+      const config = JSON.parse(vmJson);
+      const parsed = executionConfigSchema.safeParse({ ...config, backend: 'vexelos-vm', topology: backend });
+      return parsed.data;
+    } catch {
+      return undefined;
+    }
+  }, [backend, vmJson]);
   const [rerunBanner, setRerunBanner] = useState<RerunBannerState | null>(null);
   const [agentSearch, setAgentSearch] = useState('');
   const [contestSearch, setContestSearch] = useState('');
@@ -1163,9 +1180,10 @@ export function NewBatchPage() {
   const exceedsServerMatrixLimit = agentPaths.length * contestPaths.length > MAX_SERVER_MATRIX_CELLS;
   const exceedsChunkedPlanLimit = selectedCells.size > MAX_CHUNKED_PLAN_CELLS;
 
+  const matrixBackend = backend === 'docker' ? 'docker' : 'vexelos-vm';
   const matrix = useQuery({
-    queryKey: queryKeys.matrix(agentPaths, contestPaths),
-    queryFn: () => studioApi.matrix(agentPaths, contestPaths),
+    queryKey: [...queryKeys.matrix(agentPaths, contestPaths), matrixBackend],
+    queryFn: () => studioApi.matrix(agentPaths, contestPaths, matrixBackend),
     enabled:
       composer.stage !== 'catalog' &&
       agentPaths.length > 0 &&
@@ -1206,10 +1224,10 @@ export function NewBatchPage() {
       return new Map<string, { agent: string; contest: string; compatible: boolean; reason?: string }>();
     }
     if (exceedsServerMatrixLimit) {
-      return buildCatalogCompatibilityMap(selectedAgentEntries, selectedContestEntries);
+      return buildCatalogCompatibilityMap(selectedAgentEntries, selectedContestEntries, matrixBackend === 'docker');
     }
     return new Map(matrix.data?.cells.map(cell => [cellKey(cell.agent, cell.contest), cell]));
-  }, [composer.stage, exceedsServerMatrixLimit, selectedAgentEntries, selectedContestEntries, matrix.data]);
+  }, [composer.stage, exceedsServerMatrixLimit, selectedAgentEntries, selectedContestEntries, matrix.data, matrixBackend]);
 
   useEffect(() => {
     if (!agentsQuery.isFetchedAfterMount || agentsQuery.isFetching || !agentsQuery.isSuccess) return;
@@ -1449,7 +1467,7 @@ export function NewBatchPage() {
       const pairs = composer.stage === 'review' ? reviewPairs : buildSelectedPairs();
       const result = await studioApi.planCells(
         pairs.map(cell => ({ ...cell, ...(composer.repeats > 1 ? { repeats: composer.repeats } : {}) })),
-        vars.chunkSize ?? undefined,
+        vars.chunkSize ?? undefined, execution,
       );
       return { gen: vars.gen, result };
     },
@@ -1459,7 +1477,7 @@ export function NewBatchPage() {
   const preflightCheck = useMutation({
     mutationFn: async (gen: number) => {
       const pairs = composer.stage === 'review' ? reviewPairs : buildSelectedPairs();
-      const report = await studioApi.preflight(pairs);
+      const report = await studioApi.preflight(pairs, execution);
       return { gen, report };
     },
     onSuccess: ({ gen, report }) => dispatch({ type: 'SET_PREFLIGHT', preflight: report, gen }),
@@ -1858,6 +1876,31 @@ export function NewBatchPage() {
       </>}
 
       {composer.stage === 'matrix' && (
+        <Card className="space-y-3 p-4 text-sm">
+          <label className="flex items-center gap-3">执行后端
+            <select aria-label="执行后端" className="rounded border bg-background p-2" value={backend} onChange={event => {
+              setBackend(event.target.value);
+              dispatch({ type: 'EXECUTION_CHANGED' });
+            }}>
+              <option value="docker">Docker · container_1to1</option>
+              <option value="vm_1to1">VexelOS · vm_1to1</option>
+              <option value="shared_vm_multi_domain">VexelOS · shared_vm_multi_domain</option>
+            </select>
+          </label>
+          {backend !== 'docker' && <>
+            <label className="block">VexelOS 配置（JSON，使用 managed 或 socket_path，后端与拓扑以上方选择为准）
+              <textarea rows={10} className="mt-2 w-full rounded border bg-background p-2 font-mono text-xs"
+                value={vmJson} onChange={event => {
+                  setVmJson(event.target.value);
+                  dispatch({ type: 'EXECUTION_CHANGED' });
+                }} />
+            </label>
+            {!execution && <p role="alert" className="text-xs text-danger">请检查 JSON、SHA-256 摘要、版本、绝对路径与超时配置。</p>}
+          </>}
+        </Card>
+      )}
+
+      {composer.stage === 'matrix' && (
         <Card className="overflow-hidden">
           <div className="flex flex-col gap-3 border-b px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -2146,6 +2189,15 @@ export function NewBatchPage() {
                         {job.speed_tier && job.speed_tier !== 'standard' && <Badge className="px-1.5 py-0.5 text-[9px]">{job.speed_tier}</Badge>}
                         {job.repeat_total && job.repeat_total > 1 && <Badge className="px-1.5 py-0.5 text-[9px]">{job.repeat_index}/{job.repeat_total}</Badge>}
                       </div>
+                      <details className="mt-1 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">锁定环境 · {job.execution?.backend ?? 'docker'} · {job.execution?.backend === 'vexelos-vm' ? job.execution.topology : 'container_1to1'}</summary>
+                        <pre className="whitespace-pre-wrap break-all">{JSON.stringify({
+                          ...job.execution,
+                          image_or_rootfs_sha: job.image,
+                          protocol_fingerprint: job.protocol_sha256,
+                          abi_profile: job.execution?.backend === 'vexelos-vm' ? '启动时确认' : 'linux-x86_64-oci-v1',
+                        }, null, 2)}</pre>
+                      </details>
                       <div className="mt-1 font-mono text-[10px] text-muted-foreground">rev {job.agent_revision.slice(0, 12)}</div>
                     </div>
                     <div className="min-w-0">
@@ -2311,7 +2363,7 @@ export function NewBatchPage() {
           <div className="flex items-center gap-2">
             {composer.stage !== 'catalog' && <Button variant="ghost" onClick={() => dispatch({ type: 'SET_STAGE', stage: composer.stage === 'review' ? 'matrix' : 'catalog' })}><ArrowLeft className="size-4" />{composer.stage === 'review' ? '返回矩阵' : '修改配置'}</Button>}
             {composer.stage === 'catalog' && <Button disabled={!selectedAgents.size || !selectedContests.size} onClick={() => dispatch({ type: 'SET_STAGE', stage: 'matrix' })}>调整矩阵<ArrowRight className="size-4" /></Button>}
-            {composer.stage === 'matrix' && <Button disabled={!ready} loading={preview.isPending} onClick={goReview}>核对执行计划<ArrowRight className="size-4" /></Button>}
+            {composer.stage === 'matrix' && <Button disabled={!ready || !execution} loading={preview.isPending} onClick={goReview}>核对执行计划<ArrowRight className="size-4" /></Button>}
             {composer.stage === 'review' && (
               <Button disabled={!planValid || batches.data?.busy} loading={start.isPending} onClick={() => start.mutate()}>
                 {isChunkedPlan ? `确认并启动 ${planChunkCount} 个分片批次` : '确认并启动批次'}

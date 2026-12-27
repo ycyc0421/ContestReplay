@@ -28,7 +28,7 @@ import { speedTierSchema } from './harnesses.js';
 import { OjAccounts, ojPlatformSchema } from './oj-accounts.js';
 import { checkPdfLimits } from './pdf-synth.js';
 import { specSchema } from './plan.js';
-import { protocolDigest, protocolPresetNames, protocolPresets, resolveProtocolPreset } from './protocol.js';
+import { protocolPresetNames, protocolPresets, resolveProtocolPreset } from './protocol.js';
 import { documentFormat, formatSchema, parseDocumentText, serializeDocument } from './serialization.js';
 import { toBatchSpec, WorkspaceIndex } from './sqlite-index.js';
 

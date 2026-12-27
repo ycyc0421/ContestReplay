@@ -370,6 +370,7 @@ export async function contestCatalog(base: string, excludedRoot?: string): Promi
 export async function evaluateMatrix(raw: unknown, base: string, store: Connections, excludedRoot?: string) {
   const input = z
     .strictObject({
+      backend: z.enum(['docker', 'vexelos-vm']).default('docker'),
       agents: z.array(z.string().min(1)).min(1).max(1000),
       contests: z.array(z.string().min(1)).min(1).max(5000),
     })
@@ -427,7 +428,7 @@ export async function evaluateMatrix(raw: unknown, base: string, store: Connecti
     const a = agents.get(agent)!;
     for (const contest of input.contests) {
       try {
-        assertCompatible(a.harness, contests.get(contest)!, a.agentId);
+        if (input.backend === 'docker') assertCompatible(a.harness, contests.get(contest)!, a.agentId);
         cells.push({ agent, contest, compatible: true });
       } catch (error) {
         cells.push({ agent, contest, compatible: false, reason: sanitizeStudioIssue(error, sensitivePaths) });

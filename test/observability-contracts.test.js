@@ -12,7 +12,7 @@ import { makePlan } from '../dist/plan.js';
 import { dispatch, enqueue } from '../dist/queue.js';
 import { resultsSchema } from '../dist/results.js';
 import { startStudio } from '../dist/studio.js';
-import { batchesResponseSchema, runReplaySchema } from '../dist/studio-contract.js';
+import { batchesResponseSchema, planResponseSchema, runReplaySchema } from '../dist/studio-contract.js';
 
 const digest = 'b'.repeat(64);
 const execution = {
@@ -48,6 +48,37 @@ test('invalid execution locks exit 3 even in plain text, before planning', async
   assert.equal(mismatch.status, 3);
   assert.equal(JSON.parse(mismatch.stdout).code, 'validation_error');
   assert.match(mismatch.stdout, /disagree/);
+});
+
+test('Studio plan preview locks the selected backend and image for sparse cells', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'cr-studio-preview-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const image = 'sha256:' + 'c'.repeat(64);
+  let inspections = 0;
+  const studio = await startStudio(root, 0, {
+    base: resolve('examples/demo'),
+    getImage: async () => {
+      inspections++;
+      return image;
+    },
+  });
+  context.after(() => studio.close());
+  for (const config of [{ backend: 'docker' }, execution, { ...execution, topology: 'shared_vm_multi_domain' }]) {
+    const response = await fetch(studio.url + '/api/plan', {
+      method: 'POST',
+      headers: { origin: new URL(studio.url).origin, 'x-cr-studio': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        schema_version: 2, cells: [{ agent: 'agent.json', contest: 'contest.json' }], execution: config,
+      }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const { jobs: [job] } = planResponseSchema.parse(body);
+    assert.deepEqual(job.execution, executionSpecSchema.parse(config));
+    assert.equal(job.image, config.rootfs_sha ?? image);
+    assert.match(job.protocol_sha256, /^[a-f0-9]{64}$/);
+  }
+  assert.equal(inspections, 1);
 });
 
 test('Studio GET batches and replay preserve VexelOS timeouts and fingerprint', async context => {
