@@ -9,7 +9,7 @@ import { finished } from 'node:stream/promises';
 import { z } from 'zod';
 import { checkChatOrMessagesRequest, checkModelRequest, forwardHeaders, resolveRelayTarget } from '../codex.js';
 import { responsesServiceTier } from '../harnesses.js';
-import { decodeModelResponse } from '../model-response.js';
+import { decodeModelResponse, UnexpectedModelError } from '../model-response.js';
 import { agentRevision, type Inputs } from '../config.js';
 import type { EventSink } from '../contest.js';
 import { credentialJson, redactCredentialStream } from '../credential-redaction.js';
@@ -288,15 +288,15 @@ export function createBrokerRelayInfer(opts: {
   return async (req, signal) => {
     const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     reqSignal.throwIfAborted();
-    if (req.model !== opts.model) throw new Error('Unexpected model');
+    if (req.model !== opts.model) throw new UnexpectedModelError();
     const tier = responsesServiceTier(req.locked_service_tier);
     if (route === '/messages' && (tier || req.locked_reasoning_effort)) throw new Error('Unsupported model settings');
     const body: Record<string, unknown> = {
       model: opts.model,
       ...(route === '/responses' ? { input: req.messages, max_output_tokens: req.locked_max_output_tokens }
         : { messages: req.messages, max_tokens: req.locked_max_output_tokens }),
-      ...(route === '/messages' && { system: req.system }),
-      ...(route === '/responses' && { instructions: req.instructions }),
+      system: req.system,
+      instructions: req.instructions,
       ...(req.tools && { tools: req.tools }),
       ...(req.stream && { stream: true }),
       ...(req.stream && route === '/chat/completions' && { stream_options: { include_usage: true } }),
@@ -700,14 +700,15 @@ export function attachHostBroker(
         } catch (err) {
           const durationMs = Math.max(0, Math.round(now() - turnStart));
           modelWaitMs += durationMs;
+          const code = err instanceof UnexpectedModelError ? err.code : 'model_request_failed';
           if (!opts.signal.aborted && !sessionAbort.signal.aborted && !closedForWork) {
-            endSession('void', 'model_request_failed');
+            endSession('void', code);
           }
           await sendResponse(reqId, op, {
             ok: false,
             error: {
-              code: 'model_request_failed',
-              message: 'Model inference failed',
+              code,
+              message: code === 'unexpected_model' ? 'Upstream returned unexpected model' : 'Model inference failed',
               retryable: false,
             },
           });

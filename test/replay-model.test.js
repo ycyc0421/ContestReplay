@@ -132,21 +132,11 @@ test('reflected credentials cannot enter a broker result or saved tape', async (
   assert.doesNotMatch(recorded, /host-only/);
 });
 
-test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatch', async () => {
+async function withBroker(infer, check) {
   const inputs = await loadInputs('examples/demo/contest.json', 'examples/demo/agent.json');
-  const recorder = createReplayModel({ record: async () => chat('answer') });
-  await relay(recorder)(request, signal);
-  const player = createReplayModel({ tape: recorder.snapshot() });
   const readable = new PassThrough();
   const writable = new PassThrough();
-  const prompts = { system: [{ type: 'text', text: 'rules' }], instructions: 'solve' };
-  const broker = attachHostBroker({ readable, writable }, { inputs, signal, runId: 'test', event() {}, infer: async (req, signal) => {
-    if (req.turn === 1) {
-      assert.deepEqual(req.system, prompts.system);
-      assert.equal(req.instructions, prompts.instructions);
-    }
-    return relay(player)(req, signal);
-  } });
+  const broker = attachHostBroker({ readable, writable }, { inputs, signal, runId: 'test', event() {}, infer });
   let seq = 0;
   const send = async (op, params) => {
     await new Promise(resolve => setImmediate(resolve));
@@ -159,6 +149,16 @@ test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatc
   };
   try {
     assert.ok((await send('session.init', { agent_name: 'demo', agent_version: '1' })).ok);
+    await check(send, broker);
+  } finally { readable.end(); await broker.close(); }
+}
+
+test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatch', async () => {
+  const prompts = { system: [{ type: 'text', text: 'rules' }], instructions: 'solve' };
+  const recorder = createReplayModel({ record: async () => chat('answer') });
+  await relay(recorder)({ ...request, ...prompts }, signal);
+  const player = createReplayModel({ tape: recorder.snapshot() });
+  await withBroker(relay(player), async (send, broker) => {
     const reply = await send('model.infer', { messages, ...prompts });
     assert.equal(reply.result.text, 'answer');
     assert.equal(reply.result.turn, 1);
@@ -166,7 +166,7 @@ test('broker-fd-v1 emits one response per turn, accounts usage and voids mismatc
     assert.equal(broker.stats().total_output_tokens, 3);
     assert.equal((await send('model.infer', { messages })).error.code, 'model_request_failed');
     assert.deepEqual(await broker.terminal, { status: 'void', reason: 'model_request_failed' });
-  } finally { readable.end(); await broker.close(); }
+  });
 });
 
 const post = { method: 'POST', body: JSON.stringify({ model, messages, stream: true }) };
@@ -262,22 +262,110 @@ test('socket completion follows route, status and finish reason across large chu
     ['responses', Response.json({ object: 'response', status: 'failed' }), false],
     ['responses', Response.json({ object: 'response', status: 'incomplete' }), false],
   ]) {
-    const root = await mkdtemp(join(tmpdir(), 'cr-gate-'));
-    const dir = join(root, 'channels');
-    const faults = [];
-    const close = await serveContestChannels({ dir, signal, key: '', fetchImpl: async () => response,
-      profile: { model, harness: 'codex', api, base_url: 'https://mock.invalid/v1' },
-      contest: { close() {} }, event() {}, fault: reason => faults.push(reason), finish() {} });
-    try {
-      const path = api === 'responses' ? '/v1/responses' : '/v1/chat/completions';
-      const client = httpRequest({ socketPath: join(dir, 'model.sock'), method: 'POST', path });
-      const received = once(client, 'response');
-      client.end(JSON.stringify(api === 'responses' ? { model, input: messages } : { model, messages }));
-      const [res] = await received;
-      assert.equal(res.statusCode, 200);
-      res.resume();
-      await once(res, 'end');
-    } finally { await close(); await rm(root, { recursive: true }); }
+    const faults = await socketTurn(api, async () => response);
     assert.deepEqual(faults, valid ? [] : ['model_request_failed']);
   }
+});
+
+async function socketTurn(api, fetchImpl, params = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'cr-gate-'));
+  const dir = join(root, 'channels');
+  const faults = [];
+  const close = await serveContestChannels({ dir, signal, key: '', fetchImpl,
+    profile: { model, harness: 'codex', api, base_url: 'https://mock.invalid/v1' },
+    contest: { close() {} }, event() {}, fault: reason => faults.push(reason), finish() {} });
+  try {
+    const path = api === 'responses' ? '/v1/responses' : api === 'anthropic-messages' ? '/v1/messages' : '/v1/chat/completions';
+    const client = httpRequest({ socketPath: join(dir, 'model.sock'), method: 'POST', path });
+    const received = once(client, 'response');
+    client.end(JSON.stringify({ model, ...(api === 'responses' ? { input: messages } : { messages }), ...params }));
+    const [res] = await received;
+    assert.equal(res.statusCode, 200);
+    res.resume();
+    await once(res, 'end');
+  } finally { await close(); await rm(root, { recursive: true }); }
+  return faults;
+}
+
+test('socket recordings replay through broker-fd-v1 with the same prompt digest', async () => {
+  const system = [{ type: 'text', text: 'rules' }];
+  for (const [api, params, response] of [
+    ['responses', { instructions: 'solve' }, Response.json({ model, status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] })],
+    ['anthropic-messages', { system }, Response.json({ model, type: 'message',
+      content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' })],
+    ['chat-completions', { system, instructions: 'solve' }, chat('ok')],
+  ]) {
+    const recorder = createReplayModel({ record: async () => response });
+    assert.deepEqual(await socketTurn(api, recorder.fetchImpl, params), []);
+    const tape = recorder.snapshot();
+    for (const key of Object.keys(params)) {
+      assert.notEqual(tape.turns[0].digest, replayDigest({ model, messages, ...params, [key]: 'changed' }));
+    }
+    const player = createReplayModel({ tape });
+    await withBroker(relay(player, api), async send => {
+      const reply = await send('model.infer', { messages, ...params });
+      assert.equal(reply.result.text, 'ok');
+    });
+    player.assertComplete();
+  }
+});
+
+test('Anthropic nullable usage deltas preserve known counts in recording and playback', async () => {
+  for (const output of [null, 3]) {
+    const events = [
+      { type: 'message_start', message: { model, usage: { input_tokens: 12, output_tokens: 1, cache_read_input_tokens: 4 } } },
+      { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: {
+        input_tokens: null, output_tokens: output, cache_read_input_tokens: null, cache_creation_input_tokens: null,
+      } },
+      { type: 'message_stop' },
+    ];
+    const recorder = createReplayModel({ record: async () => sse(events) });
+    const infer = session => relay(session, 'anthropic-messages')({ ...request, stream: true }, signal);
+    const result = await infer(recorder);
+    assert.deepEqual(result.usage, { input_tokens: 12, output_tokens: output ?? 1, cache_read_input_tokens: 4 });
+    const player = createReplayModel({ tape: recorder.snapshot() });
+    assert.deepEqual(await infer(player), result);
+    player.assertComplete();
+  }
+});
+
+test('Anthropic distinguishes explicitly unavailable counts from malformed usage', async () => {
+  const infer = usage => relay({ fetchImpl: async () => sse([
+    { type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage },
+    { type: 'message_stop' },
+  ]) }, 'anthropic-messages')({ ...request, stream: true }, signal);
+  assert.deepEqual((await infer({ input_tokens: null, output_tokens: 3 })).usage, { output_tokens: 3 });
+  await assert.rejects(infer({ output_tokens: 3 }), /Incomplete usage/);
+  await assert.rejects(infer({ input_tokens: null, output_tokens: -1 }));
+});
+
+test('unexpected_model survives broker error mapping and pinned Codex socket validation', async () => {
+  const wrong = { model: 'wrong', status: 'completed', output: [] };
+  assert.deepEqual(await socketTurn('responses', async () => Response.json(wrong)), ['unexpected_model']);
+  for (const [api, response] of [
+    ['responses', Response.json(wrong)],
+    ['anthropic-messages', sse([{ type: 'message_start', message: wrong }])],
+    ['chat-completions', Response.json({ model: 'wrong', choices: [] })],
+  ]) {
+    await withBroker(relay({ fetchImpl: async () => response }, api), async (send, broker) => {
+      const reply = await send('model.infer', { messages, stream: api === 'anthropic-messages' });
+      assert.equal(reply.error.code, 'unexpected_model');
+      assert.deepEqual(await broker.terminal, { status: 'void', reason: 'unexpected_model' });
+    });
+  }
+});
+
+test('recording completeness checks cannot poison an in-flight recording', async () => {
+  const recorder = createReplayModel({ record: async () => chat('ok') });
+  const response = await recorder.fetchImpl(endpoint, post);
+  recorder.assertComplete();
+  assert.equal(recorder.firstMismatch, undefined);
+  assert.throws(() => recorder.snapshot());
+  await response.json();
+  recorder.assertComplete();
+  assert.equal(recorder.snapshot().turns.length, 1);
+  assert.throws(() => createReplayModel({ tape: recorder.snapshot() }).assertComplete());
 });

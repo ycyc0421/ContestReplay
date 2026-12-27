@@ -748,7 +748,7 @@ export async function runBench(inputs: Inputs, opts: {
     }
     try { await closeChannels?.(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
-    if (status === 'completed' && opts.replayModel) {
+    if (status === 'completed' && opts.replayModel?.offline) {
       try { opts.replayModel.assertComplete(); }
       catch { status = 'void'; reason = 'model_request_failed'; }
     }

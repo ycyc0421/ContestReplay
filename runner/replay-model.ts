@@ -125,6 +125,7 @@ export function createReplayModel(source: { tape: ReplayTape } | { record: typeo
     offline: 'tape' in source,
     get firstMismatch() { return failure; },
     assertComplete() {
+      if ('record' in source) return;
       if (failure || busy || cursor !== tape.turns.length) {
         failure ??= Object.freeze({ turn: cursor + 1, expected: tape.turns[cursor]?.digest ?? null, actual: null });
         throw new Error('Incomplete model replay');

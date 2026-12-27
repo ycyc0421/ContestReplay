@@ -12,6 +12,12 @@ const usageSchema = z.object({
   cache_creation_input_tokens: count.optional(), cache_read_input_tokens: count.optional(),
 });
 
+export class UnexpectedModelError extends Error {
+  readonly code = 'unexpected_model';
+
+  constructor() { super('Unexpected model'); }
+}
+
 export async function decodeModelResponse(response: Response, route: '/responses' | '/messages' | '/chat/completions',
   model: string, signal: AbortSignal): Promise<BrokerModelInferResult> {
   let text = '';
@@ -19,12 +25,25 @@ export async function decodeModelResponse(response: Response, route: '/responses
   let responseId: string | null = null;
   let complete = false;
   let usage: z.infer<typeof usageSchema> | undefined;
+  let inputUnavailable = false;
+  let outputUnavailable = false;
   const calls = new Map<number, { id: string; name: string; args: string }>();
   const streaming = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() === 'text/event-stream';
   const observe = (value: Record<string, unknown>) => {
-    if (value.model !== undefined && value.model !== model) throw new Error('Unexpected model');
+    if (value.model !== undefined && value.model !== model) throw new UnexpectedModelError();
     if (value.id !== undefined) responseId = nonempty.parse(value.id);
-    if (value.usage != null) usage = { ...usage, ...usageSchema.parse(value.usage) };
+    if (value.usage != null) {
+      const counters = object.parse(value.usage);
+      if (route === '/messages' && streaming) {
+        // Null deltas leave earlier counts intact. Never substitute zero for unknown usage.
+        inputUnavailable ||= counters.input_tokens === null;
+        outputUnavailable ||= counters.output_tokens === null;
+        for (const key of Object.keys(counters)) {
+          if (counters[key] === null) delete counters[key];
+        }
+      }
+      usage = { ...usage, ...usageSchema.parse(counters) };
+    }
   };
   const block = (value: Record<string, unknown>, index: number) => {
     if (value.type === 'text' || value.type === 'output_text') text += string.parse(value.text);
@@ -102,8 +121,10 @@ export async function decodeModelResponse(response: Response, route: '/responses
   } else consume(await response.json());
   signal.throwIfAborted();
   if (!complete || !reason || (!text && !calls.size)) throw new Error('Incomplete inference');
-  if (usage && ((usage.input_tokens ?? usage.prompt_tokens) === undefined || (usage.output_tokens ?? usage.completion_tokens) === undefined)) {
-    throw new Error('Incomplete usage');
+  if (usage) {
+    const missingInput = (usage.input_tokens ?? usage.prompt_tokens) === undefined && !inputUnavailable;
+    const missingOutput = (usage.output_tokens ?? usage.completion_tokens) === undefined && !outputUnavailable;
+    if (missingInput || missingOutput) throw new Error('Incomplete usage');
   }
   const tool_calls = Array.from(calls.values(), call => {
     const args = call.args || (route === '/messages' ? '{}' : '');
