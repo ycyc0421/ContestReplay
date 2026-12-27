@@ -38,16 +38,32 @@ const sampleSchema = z.strictObject({
 });
 type Sample = z.infer<typeof sampleSchema>;
 
+export class ComparisonCellError extends Error {
+  readonly coordinate: string;
+
+  constructor({ group, concurrency, startup }: Cell) {
+    const coordinate = `${group}/${concurrency}/${startup}`;
+    super(`Comparison driver failure or sample mismatch: ${coordinate}`);
+    this.coordinate = coordinate;
+  }
+}
+
 export function driver(executable: string, signal?: AbortSignal) {
   return async (cell: Cell): Promise<unknown> => {
+    signal?.throwIfAborted();
+    const request = promisify(execFile)('taskset', ['-c', cell.controls.cpuset, executable, JSON.stringify(cell)], {
+      signal, env: { PATH: process.env.PATH }, maxBuffer: 8 << 20,
+    });
+    // Abort can reject execFile before the driver finishes its SIGTERM cleanup.
+    const closed = new Promise<void>(resolve => request.child.once('close', () => resolve()));
     try {
-      const { stdout } = await promisify(execFile)('taskset', ['-c', cell.controls.cpuset, executable, JSON.stringify(cell)], {
-        signal, env: { PATH: process.env.PATH }, maxBuffer: 8 << 20,
-      });
+      const { stdout } = await request;
       return JSON.parse(stdout);
     } catch {
       signal?.throwIfAborted();
-      throw new Error(`Comparison driver failed: ${cell.group}/${cell.concurrency}/${cell.startup}`);
+      throw new ComparisonCellError(cell);
+    } finally {
+      await closed;
     }
   };
 }
@@ -99,6 +115,10 @@ function flatten({ wall_ms, tool_ms, ...rest }: Metrics) {
 function difference(left: Metrics, right: Metrics) {
   const a = flatten(left);
   const b = flatten(right);
+  if (left.completed_domains !== right.completed_domains) {
+    a.oncpu_cycles = null;
+    a.runnable_wait_cycles = null;
+  }
   return Object.fromEntries(Object.entries(a).map(([key, value]) => {
     const baseline = b[key as keyof typeof b];
     return [key, value === null || baseline === null ? null : value - baseline];
@@ -121,9 +141,16 @@ export async function compare(input: unknown, execute: (cell: Cell) => Promise<u
       for (const group of order) {
         signal?.throwIfAborted();
         const cell = { group, concurrency, startup, controls };
-        const parsed = sampleSchema.safeParse(await execute(structuredClone(cell)));
+        let response: unknown;
+        try {
+          response = await execute(structuredClone(cell));
+        } catch {
+          signal?.throwIfAborted();
+          throw new ComparisonCellError(cell);
+        }
+        const parsed = sampleSchema.safeParse(response);
         signal?.throwIfAborted();
-        if (!parsed.success) throw new Error('Invalid comparison sample');
+        if (!parsed.success) throw new ComparisonCellError(cell);
         const sample = parsed.data;
         const env = sample.environment_fingerprint;
         const [backend, topology, host] = groups[group];
@@ -145,12 +172,12 @@ export async function compare(input: unknown, execute: (cell: Cell) => Promise<u
             (environments.has(group) && environments.get(group) !== identity) ||
             (fingerprints.has(key) && fingerprints.get(key) !== env.fingerprint_sha256) ||
             sample.domains.length !== concurrency || vmIds.size !== (group === 'C' ? concurrency : 1) ||
-            vmIds.has(null) !== (group === 'A')) throw new Error(`Comparison mismatch: ${key}/${startup}`);
+            vmIds.has(null) !== (group === 'A')) throw new ComparisonCellError(cell);
         paired.set(pair, conditions);
         fingerprints.set(key, env.fingerprint_sha256);
         environments.set(group, identity);
         for (const domain of sample.domains) {
-          if (runs.has(domain.run_id)) throw new Error('Duplicate comparison run');
+          if (runs.has(domain.run_id)) throw new ComparisonCellError(cell);
           runs.add(domain.run_id);
         }
         const series = `${group}/${startup}`;
@@ -171,6 +198,7 @@ export async function compare(input: unknown, execute: (cell: Cell) => Promise<u
 export function markdown(report: Awaited<ReturnType<typeof compare>>) {
   const lines = ['# Cross-backend comparison', '',
     'Cycles are sums over completed domains. Jain uses their on-CPU cycles. Missing values are shown as —.',
+    'Cycle totals are compared only for equal completed domain counts.',
     'Host metrics require a fully completed batch. Completion and void rates use all N domains.', '',
     '|Group|N|Start|Wall ms P50/P95|Tool ms P50/P95|CPU ms|Steal ms|Demand ms|On CPU cycles|Wait cycles|Jain|Peak B|Marginal B|Completed|Void|Affected|Fingerprint|',
     `|${'---|'.repeat(17)}`];

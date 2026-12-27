@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { compare, controlsSchema, driver, markdown } from './compare.js';
+import { compare, ComparisonCellError, controlsSchema, driver, markdown } from './compare.js';
 import { access, constants, lstat, mkdir, open, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -265,9 +265,10 @@ async function main(args: string[]) {
       });
       if (existing) throw conflict;
       const report = await abortable(async signal => {
-        const result = await compare(controls, driver(executable, signal), signal).catch(() => {
-          throw new CliError(signal.aborted ? 'Comparison cancelled' : 'Comparison driver or sample failed', 2,
-            signal.aborted ? 'cancelled' : 'run_failed');
+        const result = await compare(controls, driver(executable, signal), signal).catch(error => {
+          if (signal.aborted) throw new CliError('Comparison cancelled', 2, 'cancelled');
+          const location = error instanceof ComparisonCellError ? `: ${error.coordinate}` : '';
+          throw new CliError(`Comparison driver or sample failed${location}`, 2, 'run_failed');
         });
         const files = [
           ['comparison.json', JSON.stringify(result, null, 2) + '\n'],

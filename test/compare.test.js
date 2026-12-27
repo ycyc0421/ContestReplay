@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,6 +113,22 @@ test('paired differences follow group labels through rotation and propagate miss
   assert.match(markdown(report), /D-C\|8\|hot/);
 });
 
+test('unequal completion counts suppress both cycle totals but retain other differences', async () => {
+  const report = await compare(controls, cell => {
+    const sample = stub(cell);
+    if (cell.group === 'C' && cell.concurrency === 2) sample.domains[0].status = 'void';
+    return sample;
+  });
+  const rows = report.deltas.filter(row => row.pair === 'D-C' && row.concurrency === 2);
+  assert.equal(rows.length, 2);
+  for (const { metrics } of rows) {
+    assert.equal(metrics.oncpu_cycles, null);
+    assert.equal(metrics.runnable_wait_cycles, null);
+    assert.equal(metrics.completed_domains, 1);
+    assert.equal(metrics.wall_p50_ms, -1);
+  }
+});
+
 test('rejects contradictory status, missing KVM kernels and rehashed pair drift', async () => {
   for (const [group, patch] of [
     ['B', { kernel_sha: null }], ['C', { kernel_sha: null }], ['D', { kernel_sha: null }],
@@ -139,24 +156,45 @@ test('compare CLI validates, retries, cancels and preserves existing reports wit
   const file = join(dir, 'controls.json');
   const out = join(dir, 'report');
   const driver = join(dir, 'taskset');
+  const args = ['dist/cli.js', 'bench', 'compare', file, '--driver', driver, '--out', out, '--json'];
+  const options = { timeout: 45000, env: { ...process.env, PATH: dir } };
   const run = (status, code) => {
-    const result = spawnSync(process.execPath, ['dist/cli.js', 'bench', 'compare', file, '--driver', driver,
-      '--out', out, '--json'], { encoding: 'utf8', timeout: 45000, env: { ...process.env, PATH: dir } });
+    const result = spawnSync(process.execPath, args, { ...options, encoding: 'utf8' });
+    assert.equal(result.stderr, '');
     assert.equal(result.status, status, result.error?.message ?? result.stderr);
     const json = JSON.parse(result.stdout);
     assert.equal(json.code, code);
     return json;
   };
-  writeFileSync(driver, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  writeFileSync(driver, '#!/bin/sh\necho private-output\necho private-error >&2\nexit 1\n', { mode: 0o700 });
   writeFileSync(file, '{');
   run(3, 'validation_error');
   writeFileSync(file, JSON.stringify({ ...controls, cpuset: '7-0' }));
   run(3, 'validation_error');
   assert.equal(existsSync(out), false);
   writeFileSync(file, JSON.stringify(controls));
-  run(2, 'run_failed');
-  writeFileSync(driver, '#!/bin/sh\nkill -TERM "$PPID"\nexec /bin/sleep 60\n');
-  run(2, 'cancelled');
+  assert.equal(run(2, 'run_failed').error, 'Comparison driver or sample failed: A/1/cold');
+  writeFileSync(driver, `#!/bin/sh\necho '{"group":"private-output"}'\n`);
+  assert.equal(run(2, 'run_failed').error, 'Comparison driver or sample failed: A/1/cold');
+
+  const marker = driver + '.done';
+  writeFileSync(driver, `#!/bin/sh
+trap '/bin/sleep 0.3; echo done > "$0.done"; exit 0' TERM
+kill -TERM "$PPID"
+/bin/sleep 0.1
+exit 1
+`);
+  const child = spawn(process.execPath, args, options);
+  let output = '';
+  let cleanedBeforeReply;
+  child.stdout.on('data', chunk => {
+    cleanedBeforeReply ??= existsSync(marker);
+    output += chunk;
+  });
+  const [status] = await once(child, 'close');
+  assert.equal(status, 2);
+  assert.equal(JSON.parse(output).code, 'cancelled');
+  assert.equal(cleanedBeforeReply, true);
   assert.equal(existsSync(out), false);
   const { cells } = await compare(controls, stub);
   const cases = cells.map(({ group, concurrency, startup, metrics, anti_mixing_key, ...rest }) => {
