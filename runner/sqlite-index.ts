@@ -1589,7 +1589,8 @@ export class WorkspaceIndex {
       }
 
       try {
-        const source = revision ? storedBatch(root, batchId)?.batch
+        const stored = revision ? storedBatch(root, batchId) : undefined;
+        const source = revision ? stored?.batch
           : JSON.parse((await readBoundedNoFollow(filePath, MAX_BATCH_BYTES)).toString('utf8'));
         const parsed = batchFileSchema.safeParse(source);
         if (!parsed.success || parsed.data.id !== batchId) continue;
@@ -1645,7 +1646,7 @@ export class WorkspaceIndex {
           void_count: voidCount,
           queued_count: queued,
           running_count: running,
-          mtime_ms: info.mtimeMs,
+          mtime_ms: stored ? -stored.revision : info.mtimeMs,
           size: info.size,
           indexed_at: nowIso,
           runs: batchRuns,

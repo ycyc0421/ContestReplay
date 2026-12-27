@@ -12,7 +12,7 @@ function transaction<Result>(root: string, write: boolean, action: (database: Da
   if (!lstatSync(directory).isDirectory()) throw new Error('Invalid queue directory');
   for (const suffix of ['-wal', '-shm', '-journal']) {
     const info = lstatSync(path + suffix, { throwIfNoEntry: false });
-    if (info && (!info.isFile() || info.nlink !== 1)) throw new Error('Invalid queue sidecar');
+    if (info && (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.())) throw new Error('Invalid queue sidecar');
   }
   const descriptor = openSync(path, constants.O_NOFOLLOW | constants.O_NONBLOCK |
     (write ? constants.O_CREAT | constants.O_RDWR : constants.O_RDONLY), 0o600);
@@ -25,12 +25,15 @@ function transaction<Result>(root: string, write: boolean, action: (database: Da
   }
   const database = new DatabaseSync(path, { readOnly: !write });
   try {
-    database.exec('PRAGMA busy_timeout=5000');
+    database.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
     if (write) {
       if (database.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('WAL unavailable');
       database.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE');
     } else database.exec('BEGIN');
     const version = database.prepare('PRAGMA user_version').get()?.user_version;
+    if (version !== 1 && (version !== 0 || database.prepare('SELECT 1 FROM sqlite_schema').get())) {
+      throw new Error('Unsupported queue state version');
+    }
     if (version === 0 && write) database.exec(`
       CREATE TABLE batches(id TEXT PRIMARY KEY, header TEXT NOT NULL, concurrency INTEGER, revision INTEGER NOT NULL DEFAULT 1) STRICT;
       CREATE TABLE jobs(
@@ -43,9 +46,6 @@ function transaction<Result>(root: string, write: boolean, action: (database: Da
       ) STRICT;
       PRAGMA user_version=1;
     `);
-    else if (version !== 1 && (version !== 0 || database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table'").get())) {
-      throw new Error('Unsupported queue state version');
-    }
     const result = action(database);
     database.exec('COMMIT');
     return result;
@@ -77,16 +77,27 @@ export function storedBatch(root: string, id: string) {
   });
 }
 
-export function insertBatches(root: string, batches: readonly Batch[]) {
+function settleRun(database: DatabaseSync, runId: string) {
+  const settled = database.prepare("UPDATE runs SET phase='terminal' WHERE run_id=? AND (lease IS NULL OR phase='terminal')")
+    .run(runId);
+  if (!settled.changes) throw new Error('Execution cleanup not confirmed');
+}
+
+export function insertBatches(root: string, batches: readonly Batch[], legacy = false) {
   transaction(root, true, database => {
     const insert = database.prepare('INSERT INTO batches(id,header,concurrency) VALUES(?,?,?)');
     const add = database.prepare('INSERT INTO jobs VALUES(?,?,?,?)');
-    const admit = database.prepare('INSERT INTO runs VALUES(?,?,NULL)');
+    const admit = database.prepare('INSERT INTO runs VALUES(?,?,NULL)' +
+      (legacy ? ' ON CONFLICT(run_id) DO NOTHING' : ''));
     for (const { jobs, concurrency, ...header } of batches) {
       insert.run(header.id, JSON.stringify(header), concurrency ?? null);
       jobs.forEach((job, position) => {
         add.run(header.id, position, job.run_id ?? null, JSON.stringify(job));
-        if (job.run_id) admit.run(job.run_id, job.status === 'running' ? 'queued' : 'terminal');
+        if (!job.run_id) return;
+        const phase = job.status === 'running' ? 'queued' : 'terminal';
+        if (!admit.run(job.run_id, phase).changes && phase === 'terminal') {
+          settleRun(database, job.run_id);
+        }
       });
     }
   });
@@ -108,10 +119,7 @@ export function updateBatch(root: string, batch: Batch, revision: number) {
       if (prior.status === 'queued' && job.status === 'running' && job.run_id) {
         database.prepare("INSERT INTO runs VALUES(?,'queued',NULL)").run(job.run_id);
       } else if (prior.status === 'running' && prior.run_id === job.run_id && job.run_id && job.status !== 'queued') {
-        if (job.status !== 'running') {
-          const settled = database.prepare(`UPDATE runs SET phase='terminal' WHERE run_id=? AND (lease IS NULL OR phase='terminal')`).run(job.run_id);
-          if (!settled.changes) throw new Error('Execution cleanup not confirmed');
-        }
+        if (job.status !== 'running') settleRun(database, job.run_id);
       } else if (prior.status !== 'queued' || job.status !== 'cancelled' || job.run_id) {
         throw new Error('Invalid job transition');
       }
@@ -120,11 +128,17 @@ export function updateBatch(root: string, batch: Batch, revision: number) {
   });
 }
 
-export function storedLease(root: string, runId: string): Lease | undefined {
+export function storedRun(root: string, runId: string) {
   return read(root, undefined, database => {
-    const row = database.prepare('SELECT lease FROM runs WHERE run_id=?').get(runId);
-    return row?.lease ? JSON.parse(String(row.lease)) : undefined;
+    const row = database.prepare('SELECT phase,lease FROM runs WHERE run_id=?').get(runId);
+    if (!row) return;
+    const lease: Lease | undefined = row.lease ? JSON.parse(String(row.lease)) : undefined;
+    return { phase: row.phase, lease };
   });
+}
+
+export function storedLease(root: string, runId: string) {
+  return storedRun(root, runId)?.lease;
 }
 
 export function commitLease(root: string, previous: Lease | undefined, next: Lease) {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { commitLease, storedLease } from '../queue-state.js';
+import { commitLease, storedRun } from '../queue-state.js';
 import { z } from 'zod';
 import { agentRevision, sha256 } from '../config.js';
 import { canonical } from '../serialization.js';
@@ -46,14 +46,14 @@ const leaseSchema = z.strictObject({
 });
 export type Lease = z.infer<typeof leaseSchema>;
 
-function persist(directory: string, lease: Lease) {
+function persistMirror(directory: string, lease: Lease) {
   const tmp = join(directory, randomUUID() + '.tmp');
   try {
     writeFileSync(tmp, JSON.stringify(lease) + '\n', { mode: 0o600, flag: 'wx', flush: true });
     renameSync(tmp, join(directory, 'execution-lease.json'));
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
+  } catch {
+    // SQLite already owns the transition, even if the run directory disappeared.
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
   }
 }
 
@@ -98,17 +98,16 @@ export class Supervisor {
     });
     try {
       commitLease(dirname(this.directory), this.lease, lease);
-      this.lease = lease;
-      persist(this.directory, lease);
     } catch (error) {
       if (state === 'cleanup_pending') throw new SandboxCleanupError(error);
       throw error;
     }
+    const changed = this.state !== state;
+    this.lease = lease;
     this.handle = handle ?? this.handle;
-    if (this.state !== state) {
-      this.state = state;
-      this.notify?.(state, this.handle);
-    }
+    this.state = state;
+    persistMirror(this.directory, lease);
+    if (changed) this.notify?.(state, this.handle);
   };
 
   startBudget(limitMs: number, elapsed: () => number) {
@@ -128,12 +127,22 @@ export class Supervisor {
   }
 }
 
+function commitRecovery(root: string, previous: Lease | undefined, next: Lease) {
+  try {
+    commitLease(root, previous, next);
+  } catch (error) {
+    throw new SandboxCleanupError(error);
+  }
+}
+
 // Called only after acquiring the workspace lock. Never re-submit or resume guest work.
 export async function recoverExecution(root: string, runId: string, execution: ExecutionSpec | undefined,
-                                       signal: AbortSignal, injected?: ExecutorV1) {
+                                       signal: AbortSignal, injected?: ExecutorV1,
+                                       recover?: (id: string) => Promise<void>) {
   const directory = join(root, runId);
   let lease: Lease | undefined;
-  const stored = storedLease(root, runId);
+  const run = storedRun(root, runId);
+  const stored = run?.lease;
   try {
     lease = leaseSchema.parse(stored ?? JSON.parse(await readFile(join(directory, 'execution-lease.json'), 'utf8')));
   } catch (error) {
@@ -144,26 +153,33 @@ export async function recoverExecution(root: string, runId: string, execution: E
       (lease.handle && lease.handle.run_id !== runId))) {
     throw new SandboxCleanupError(new Error('Lease identity mismatch'));
   }
-  if (!stored && lease) commitLease(root, undefined, lease);
-  if (lease?.state === 'terminal') return;
-  if (expected.backend === 'vexelos-vm') {
-    // No lease means the previous owner never entered Prepare.
-    if (!lease) return;
-    if (!lease.handle) throw new SandboxCleanupError(new Error('Unknown VexelOS allocation'));
+  if (!stored && lease) {
+    if (lease.state === 'terminal' && run?.phase === 'terminal') return;
+    commitRecovery(root, undefined, lease);
   }
-  const executor = selectExecutor(expected, injected);
-  const result = await executor.reconcile({
-    mode: 'workspace', workspace_root: root, run_ids: [runId],
-    ...(lease?.handle ? { handles: [lease.handle] } : {}),
-  }, signal);
-  const record = result.results.find(r => r.run_id === runId);
-  if (!record || record.status === 'uncertain' || record.cleaned === false ||
-      (record.status === 'alive' && !record.cleaned)) {
-    throw new SandboxCleanupError(new Error('Unconfirmed cleanup for ' + runId));
+  if (lease?.state === 'terminal') return;
+  if (recover) {
+    await recover(runId);
+  } else {
+    if (expected.backend === 'vexelos-vm') {
+      // No lease means the previous owner never entered Prepare.
+      if (!lease) return;
+      if (!lease.handle) throw new SandboxCleanupError(new Error('Unknown VexelOS allocation'));
+    }
+    const executor = selectExecutor(expected, injected);
+    const result = await executor.reconcile({
+      mode: 'workspace', workspace_root: root, run_ids: [runId],
+      ...(lease?.handle ? { handles: [lease.handle] } : {}),
+    }, signal);
+    const record = result.results.find(r => r.run_id === runId);
+    if (!record || record.status === 'uncertain' || record.cleaned === false ||
+        (record.status === 'alive' && !record.cleaned)) {
+      throw new SandboxCleanupError(new Error('Unconfirmed cleanup for ' + runId));
+    }
   }
   if (lease) {
     const terminal: Lease = { ...lease, state: 'terminal', updated_at: new Date().toISOString() };
-    commitLease(root, lease, terminal);
-    persist(directory, terminal);
+    commitRecovery(root, lease, terminal);
+    persistMirror(directory, terminal);
   }
 }

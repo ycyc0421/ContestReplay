@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { dispatch, enqueue, getBatch, requestBatchStop } from '../dist/queue.js';
 import { insertBatches, storedBatch, storedLease, updateBatch } from '../dist/queue-state.js';
-import { Supervisor } from '../dist/executor/supervisor.js';
+import { Supervisor, recoverExecution } from '../dist/executor/supervisor.js';
+import { SandboxCleanupError } from '../dist/executor/types.js';
 import { WorkspaceIndex } from '../dist/sqlite-index.js';
 
 const digest = 'a'.repeat(64);
@@ -125,6 +126,11 @@ test('dispatch persists supervised completion and cancellation before admission'
   await requestBatchStop(root, stopped.id);
   await dispatch(root, stopped.id, context.signal, { preflight: assert.fail });
   assert.equal(storedBatch(root, stopped.id).batch.jobs[0].status, 'cancelled');
+  const saved = storedBatch(root, stopped.id);
+  assert.ok(saved.batch.jobs[0].finished_at);
+  assert.equal(saved.revision, 2);
+  await dispatch(root, stopped.id, context.signal);
+  assert.deepEqual(storedBatch(root, stopped.id), saved);
 });
 
 test('unknown state versions refuse reads and dispatch without overwriting data', async context => {
@@ -140,4 +146,117 @@ test('unknown state versions refuse reads and dispatch without overwriting data'
   const check = new DatabaseSync(path);
   assert.equal(check.prepare('SELECT count(*) AS count FROM batches').get().count, 1);
   check.close();
+});
+
+test('a rejected settlement leaves siblings and pending cancellation writable', { timeout: 5000 }, async context => {
+  const root = await workspace(context);
+  const jobsPlan = ['a', 'b', 'c'].map(agent_id => ({ ...plan.jobs[0], agent_id, agent_path: '/' + agent_id }));
+  const batch = await enqueue(root, { ...plan, jobs: jobsPlan });
+  const sibling = Promise.withResolvers();
+  let blocked;
+  await assert.rejects(dispatch(root, batch.id, context.signal, {
+    concurrency: 2,
+    preflight: async () => {},
+    execute: async (_, job, { runId, signal }) => {
+      if (!blocked) {
+        blocked = runId;
+        new Supervisor(join(root, runId), runId).transition('preparing');
+        await sibling.promise;
+      } else {
+        sibling.resolve();
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        await requestBatchStop(root, batch.id);
+      }
+      return { status: 'completed', reason: 'finish' };
+    },
+  }), /Execution cleanup not confirmed/);
+  const { jobs } = storedBatch(root, batch.id).batch;
+  assert.equal(jobs.find(job => job.run_id === blocked).status, 'running');
+  assert.deepEqual(jobs.map(job => job.status).sort(), ['cancelled', 'completed', 'running']);
+});
+
+test('legacy import preserves a live lease until custom recovery succeeds without a run directory', async context => {
+  const root = await workspace(context);
+  const id = randomUUID();
+  const runId = randomUUID();
+  const owner = new Supervisor(join(root, runId), runId);
+  owner.transition('preparing');
+  owner.transition('running');
+  owner.startBudget(1000, () => 0);
+  owner.stopBudget();
+  const path = join(root, '.batches', id + '.json');
+  const legacy = { schema_version: 1, id, created_at: new Date().toISOString(), plan,
+    jobs: [{ status: 'completed', run_id: runId }] };
+  await writeFile(path, JSON.stringify(legacy));
+  await assert.rejects(dispatch(root, id, context.signal), /cleanup not confirmed/);
+  assert.equal(storedBatch(root, id), undefined);
+  legacy.jobs[0].status = 'running';
+  await writeFile(path, JSON.stringify(legacy));
+  await assert.rejects(dispatch(root, id, context.signal, {
+    recover: async () => { throw new Error('retry'); },
+  }), /retry/);
+  assert.equal(storedLease(root, runId).state, 'running');
+  const recovered = await dispatch(root, id, context.signal, {
+    recover: async target => assert.equal(target, runId),
+  });
+  assert.equal(recovered.jobs[0].status, 'interrupted');
+  assert.equal(storedLease(root, runId).state, 'terminal');
+});
+
+test('a terminal mirror can be recovered twice after lease-free settlement', async context => {
+  const root = await workspace(context);
+  const batch = await enqueue(root, plan);
+  const runId = randomUUID();
+  batch.jobs[0] = { status: 'running', run_id: runId };
+  updateBatch(root, batch, 1);
+  batch.jobs[0].status = 'completed';
+  updateBatch(root, batch, 2);
+  await mkdir(join(root, runId));
+  const mirror = { schema_version: 1, run_id: runId, updated_at: new Date().toISOString(),
+    state: 'terminal', execution: { backend: 'docker' } };
+  const path = join(root, runId, 'execution-lease.json');
+  await writeFile(path, JSON.stringify(mirror));
+  await recoverExecution(root, runId, undefined, context.signal);
+  await recoverExecution(root, runId, undefined, context.signal);
+  await writeFile(path, JSON.stringify({ ...mirror, state: 'running' }));
+  await assert.rejects(recoverExecution(root, runId, undefined, context.signal), SandboxCleanupError);
+});
+
+test('queue refuses an unrelated unversioned database and foreign-owned sidecars', async context => {
+  const root = await workspace(context);
+  await mkdir(join(root, '.batches'));
+  const path = join(root, '.batches', 'state.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE unrelated(value TEXT)');
+  db.close();
+  await assert.rejects(enqueue(root, plan), /Unsupported queue state version/);
+  const check = new DatabaseSync(path);
+  assert.equal(check.prepare('PRAGMA user_version').get().user_version, 0);
+  assert.equal(check.prepare('SELECT count(*) AS n FROM sqlite_schema').get().n, 1);
+  check.close();
+  await writeFile(path + '-journal', '');
+  const uid = process.getuid();
+  context.mock.method(process, 'getuid', () => uid + 1);
+  await assert.rejects(enqueue(root, plan), /Invalid queue sidecar/);
+});
+
+test('index caches the revision read with the jobs when dispatch advances after enumeration', async context => {
+  const root = await workspace(context);
+  const batch = await enqueue(root, plan);
+  const index = new WorkspaceIndex(root);
+  context.after(() => index.close());
+  // Commit after the enumeration transaction closes, before the payload snapshot opens.
+  const close = DatabaseSync.prototype.close;
+  const hook = context.mock.method(DatabaseSync.prototype, 'close', function () {
+    const queue = this.location() === join(root, '.batches', 'state.sqlite');
+    close.call(this);
+    if (queue) {
+      hook.mock.restore();
+      batch.jobs[0] = { status: 'running', run_id: randomUUID() };
+      updateBatch(root, batch, 1);
+    }
+  });
+  assert.equal((await index.sync({ base: root })).batches_indexed, 1);
+  assert.equal(storedBatch(root, batch.id).revision, 2);
+  assert.equal((await index.sync({ base: root })).batches_reused, 1);
 });
