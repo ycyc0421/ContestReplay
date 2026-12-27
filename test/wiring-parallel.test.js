@@ -474,7 +474,7 @@ test('makePlan repeats expansion, verifyPlan OJ readiness, parallel dispatch con
   assert.equal(receivedHooks.find(h => h.event === 'batch.completed').body.completed, 3);
 });
 
-test('parallel dispatch handles per-run cancellation, batch stop, and sandbox_cleanup_failed cleanly', async t => {
+test('parallel dispatch handles per-run cancellation, batch stop, and sandbox_cleanup_failed cleanly', { timeout: 10000 }, async t => {
   const dir = await makeTempDir('cr-parallel-cancel-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const runsRoot = join(dir, 'runs');
@@ -525,17 +525,22 @@ test('parallel dispatch handles per-run cancellation, batch stop, and sandbox_cl
 
   // Verify sandbox_cleanup_failed halts new job launches and keeps failed job running for recovery
   const batch2 = await enqueue(runsRoot, plan, { concurrency: 2 });
+  // Exercise an already-active sibling. An immediate failure can close admission
+  // while the second worker is still checking for a stop file.
+  const siblingStarted = Promise.withResolvers();
   let launchedCount = 0;
   await assert.rejects(
-    dispatch(runsRoot, batch2.id, new AbortController().signal, {
+    dispatch(runsRoot, batch2.id, t.signal, {
       concurrency: 2,
       preflight: async () => {},
       execute: async (_plan, _job, opts) => {
         const n = ++launchedCount;
         if (n === 1) {
+          await siblingStarted.promise;
           return { runId: opts.runId, directory: join(opts.out, opts.runId), status: 'void', reason: 'sandbox_cleanup_failed' };
         }
-        await new Promise(r => setTimeout(r, 60));
+        siblingStarted.resolve();
+        await new Promise(resolve => setImmediate(resolve));
         return { runId: opts.runId, directory: join(opts.out, opts.runId), status: 'completed', reason: 'finish' };
       },
     }),
@@ -546,7 +551,7 @@ test('parallel dispatch handles per-run cancellation, batch stop, and sandbox_cl
   assert.equal(persisted2.jobs[0].status, 'running');
   assert.equal(persisted2.jobs[0].reason, 'sandbox_cleanup_failed');
   assert.equal(persisted2.jobs[1].status, 'completed');
-  assert.equal(persisted2.jobs[2].status, 'queued');
+  assert.deepEqual(persisted2.jobs.slice(2), [{ status: 'queued' }, { status: 'queued' }]);
 });
 
 test('review regressions: Hydro/QOJ revision canonicalization, partial scaling, legacy FAILED->void, OJ policy, settlement_ms, and repeat validation', async t => {
