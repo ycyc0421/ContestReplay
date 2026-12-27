@@ -268,7 +268,7 @@ test('plans repeated cells with parallel workers and preflight', async ({ page }
   // Preflight runs automatically upon entering Step 3 and displays local contests as 本地答案就绪
   await expect(page.getByText('Preflight 全部通过')).toBeVisible();
   await expect(page.getByText('本地答案就绪')).toBeVisible();
-  expect(preflightPayload).toEqual({ cells: [{ agent: agent.path, contest: contest.path }] });
+  expect(preflightPayload).toEqual({ cells: [{ agent: agent.path, contest: contest.path }], execution: { backend: 'docker' } });
   await page.getByRole('combobox', { name: '执行并发' }).click();
   await page.getByRole('option', { name: '4 路并行' }).click();
   await page.getByRole('button', { name: '重新运行 Preflight' }).click();
@@ -302,5 +302,5 @@ test('prunes deleted and invalid configs from sessionStorage batch draft before 
   await expect(page.getByText('1 Agents · 1 Contests')).toBeVisible();
   await page.getByRole('button', { name: '调整矩阵', exact: true }).click();
   await expect(page.getByText('1 个任务', { exact: true })).toBeVisible();
-  expect(matrixReq).toEqual({ agents: ['agents/agent-live.toml'], contests: ['contests/demo.json'] });
+  expect(matrixReq).toEqual({ agents: ['agents/agent-live.toml'], contests: ['contests/demo.json'], backend: 'docker' });
 });
