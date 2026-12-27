@@ -120,7 +120,7 @@ export function resolveRelayTarget(baseUrl: string, reqUrl: string, api?: string
   }
   return { target, subpath: normalizedSubpath };
 }
-function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: string, subpath: InferenceRoute): Record<string, string> {
+export function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: string, subpath: InferenceRoute): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [rawName, rawValue] of Object.entries(incoming)) {
     if (rawValue === undefined) continue;
@@ -442,6 +442,7 @@ function createSessionReceiver(opts: {
 export type ContestChannelsHandle = (() => Promise<void>) & { stopInference: () => void };
 
 export async function serveContestChannels(opts: { dir: string; profile: Antigravity; key: string; signal: AbortSignal;
+  fetchImpl?: typeof fetch;
   native?: NativeOverride; maxTurns?: number; requestTimeoutMs?: number; maxRequestBytes?: number;
   sessionArchive?: { dir: string; maxBytes?: number; onResult?: (result: SessionArchiveResult) => void };
   contest: Pick<ReturnType<typeof match>, 'submit' | 'status' | 'close'>; event: EventSink; finish: () => void; fault: (reason: string) => void }): Promise<ContestChannelsHandle> {
@@ -561,7 +562,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
       let ttftMs: number | undefined;
       let upstreamStatus: number | undefined;
       try {
-        const upstream = await fetch(resolved.target, {
+        const upstream = await (opts.fetchImpl ?? fetch)(resolved.target, {
           method, headers, body: new Uint8Array(outgoingBody),
           redirect: 'error', signal: requestSignal,
         });
@@ -601,6 +602,9 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
               const choices = Array.isArray(record.choices) ? record.choices as Record<string, unknown>[] : [];
               if (choices.some(c => c && typeof c.finish_reason === 'string' && c.finish_reason)) completed = true;
               if (record.usage) event({ type: 'model_usage', turn, usage: record.usage });
+            } else if (record.type === 'message' && record.stop_reason) {
+              completed = true;
+              if (record.usage) event({ type: 'model_usage', turn, usage: record.usage });
             } else if (record.type === 'message_start') {
               if (value.usage) event({ type: 'model_usage', turn, usage: value.usage });
             } else if (record.type === 'message_delta') {
@@ -634,6 +638,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
           reader.once('end', () => observe(line + decoder.decode()));
         }
         await pipeline(reader, res, { signal: requestSignal });
+        if (opts.fetchImpl && !completed && !inferenceSignal.aborted) opts.fault('model_request_failed');
         event({ type: 'model_timing', turn, method, path: resolved.subpath, status: upstream.status, ttft_ms: ttftMs ?? headersMs, duration_ms: Math.max(0, Math.round(performance.now() - startedAt)) });
       } catch {
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));

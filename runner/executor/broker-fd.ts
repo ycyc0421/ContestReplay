@@ -7,6 +7,9 @@ import { performance } from 'node:perf_hooks';
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { z } from 'zod';
+import { checkChatOrMessagesRequest, checkModelRequest, forwardHeaders, resolveRelayTarget } from '../codex.js';
+import { responsesServiceTier } from '../harnesses.js';
+import { decodeModelResponse } from '../model-response.js';
 import { agentRevision, type Inputs } from '../config.js';
 import type { EventSink } from '../contest.js';
 import { credentialJson, redactCredentialStream } from '../credential-redaction.js';
@@ -190,6 +193,8 @@ const sessionInitParamsSchema = z.object({
 }).strip();
 
 const modelInferParamsSchema = z.strictObject({
+  tools: z.array(z.unknown()).max(256).optional(),
+  stream: z.boolean().optional(),
   messages: z.array(z.unknown()).min(1).max(1024),
   max_output_tokens: z.number().int().positive().max(1_000_000).optional(),
   temperature: z.number().finite().min(0).max(2).optional(),
@@ -227,6 +232,8 @@ const diagEventParamsSchema = z.strictObject({
 // --- Model Inference Callback & Host-Credentialed Relay ---
 
 export interface BrokerModelInferRequest {
+  tools?: unknown[];
+  stream?: boolean;
   turn: number;
   model: string;
   messages: unknown[];
@@ -237,6 +244,7 @@ export interface BrokerModelInferRequest {
 }
 
 export interface BrokerModelInferResult {
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[];
   model: string;
   text: string;
   finish_reason: string;
@@ -261,53 +269,49 @@ export type BrokerModelInfer = (
  * Credentials stay strictly on the host and are never serialized to guest frames or logs.
  */
 export function createBrokerRelayInfer(opts: {
+  api?: string;
   baseUrl: string;
   apiKey: string;
   model: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): BrokerModelInfer {
-  const base = opts.baseUrl.replace(/\/+$/, '');
+  const api = opts.api ?? 'chat-completions';
+  const route = api === 'responses' ? '/responses' : api === 'anthropic-messages' ? '/messages' : '/chat/completions';
+  const { target } = resolveRelayTarget(opts.baseUrl, route, api);
   const fetchFn = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? protocol.requestTimeoutMs;
   return async (req, signal) => {
     const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    reqSignal.throwIfAborted();
+    if (req.model !== opts.model) throw new Error('Unexpected model');
+    const tier = responsesServiceTier(req.locked_service_tier);
+    if (route === '/messages' && (tier || req.locked_reasoning_effort)) throw new Error('Unsupported model settings');
     const body: Record<string, unknown> = {
       model: opts.model,
-      messages: req.messages,
-      max_tokens: req.locked_max_output_tokens,
+      ...(route === '/responses' ? { input: req.messages, max_output_tokens: req.locked_max_output_tokens }
+        : { messages: req.messages, max_tokens: req.locked_max_output_tokens }),
+      ...(req.tools && { tools: req.tools }),
+      ...(req.stream && { stream: true }),
+      ...(req.stream && route === '/chat/completions' && { stream_options: { include_usage: true } }),
       ...(req.locked_temperature !== undefined ? { temperature: req.locked_temperature } : {}),
-      ...(req.locked_reasoning_effort !== undefined ? { reasoning_effort: req.locked_reasoning_effort } : {}),
-      ...(req.locked_service_tier !== undefined ? { service_tier: req.locked_service_tier } : {}),
+      ...(req.locked_reasoning_effort && (route === '/responses' ? { reasoning: { effort: req.locked_reasoning_effort } } : { reasoning_effort: req.locked_reasoning_effort })),
     };
-    const response = await fetchFn(`${base}/chat/completions`, {
+    const checked = route === '/responses' ? checkModelRequest(body, opts.model) : checkChatOrMessagesRequest(body, opts.model, route);
+    if (tier) Object.assign(checked, { service_tier: tier });
+    const response = await fetchFn(target, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${opts.apiKey}`,
-      },
-      body: JSON.stringify(body),
+      headers: forwardHeaders(route === '/messages' ? { 'anthropic-version': '2023-06-01' } : {}, opts.apiKey, api, route),
+      body: JSON.stringify(checked),
       redirect: 'error',
       signal: reqSignal,
     });
     if (!response.ok) {
       throw new Error(`Upstream model relay returned HTTP ${response.status}`);
     }
-    const payload = (await response.json()) as {
-      id?: string;
-      model?: string;
-      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
-      usage?: BrokerModelInferResult['usage'];
-    };
-    const choice = payload.choices?.[0];
-    return {
-      model: payload.model ?? opts.model,
-      text: typeof choice?.message?.content === 'string' ? choice.message.content : '',
-      finish_reason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : 'stop',
-      usage: payload.usage,
-      request_id: response.headers.get('x-request-id'),
-      response_id: payload.id ?? null,
-    };
+    const result = await decodeModelResponse(response, route, opts.model, reqSignal);
+    if (credentialJson(result, opts.apiKey) !== JSON.stringify(result)) throw new Error('Unsafe model response');
+    return result;
   };
 }
 
@@ -671,6 +675,8 @@ export function attachHostBroker(
               turn,
               model: profile.model,
               messages: parsed.data.messages,
+              ...(parsed.data.tools && { tools: parsed.data.tools }),
+              ...(parsed.data.stream && { stream: true }),
               // Host enforces locked parameters regardless of guest-requested overrides.
               locked_max_output_tokens: maxOutputTokens,
               ...(profile.harness === 'builtin-responses' ? { locked_temperature: profile.temperature } : {}),
@@ -739,6 +745,7 @@ export function attachHostBroker(
             model: inferResult.model || profile.model,
             text: inferResult.text,
             finish_reason: inferResult.finish_reason,
+            ...(inferResult.tool_calls && { tool_calls: inferResult.tool_calls }),
             ...(inferResult.usage ? { usage: inferResult.usage } : {}),
             duration_ms: durationMs,
           },
