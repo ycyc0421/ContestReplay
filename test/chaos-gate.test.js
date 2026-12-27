@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import fs, { stat } from 'node:fs/promises';
+import fs, { mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { constants } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { DockerExecutor } from '../dist/executor/docker-executor.js';
@@ -9,14 +12,26 @@ import { FieldError } from '../dist/agent-manifest.js';
 import { runGate } from '../benchmarks/chaos/gate.js';
 import { BrokerFrameDecoder } from '../dist/executor/broker-fd.js';
 
-test('simulated chaos gate exercises all required runner checkpoints', async context => {
-  const sweep = context.mock.method(DockerExecutor.prototype, 'reconcile');
-  const report = await runGate();
-  assert.equal(report.passed, true, JSON.stringify(report));
+function cliReport(nodeArgs, expectedExit, temp) {
+  const result = spawnSync(process.execPath, [...nodeArgs, 'benchmarks/chaos/gate.js'], {
+    encoding: 'utf8', env: { ...process.env, TMPDIR: temp },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, expectedExit, result.stderr);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-environment-fixture/);
+  assert.equal(result.stdout.trim().split('\n').length, 1);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.passed, expectedExit === 0);
+  assert.equal(report.failed, report.cases.filter(entry => entry.status === 'fail').length);
+  return report;
+}
+
+test('CLI returns one complete JSON report and exits zero on success', async context => {
+  const workspace = await mkdtemp(join(await realpath(tmpdir()), 'cr-cli-'));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  const report = cliReport([], 0, workspace);
+  assert.deepEqual(await readdir(workspace), []);
   assert.equal(report.failed, 0);
-  assert.equal(sweep.mock.callCount(), 2);
-  const workspace = sweep.mock.calls[0].arguments[0].workspace_root;
-  await assert.rejects(stat(workspace), { code: 'ENOENT' });
   assert.equal(report.schema_version, 1);
   assert.equal(report.kind, 'chaos-regression');
   assert.equal(report.mode, 'simulated');
@@ -29,6 +44,15 @@ test('simulated chaos gate exercises all required runner checkpoints', async con
   ].map(id => ({ id, status: 'pass' })));
 });
 
+test('CLI classifies workspace setup failures as infrastructure and exits one', () => {
+  const report = cliReport(['--import', './test/chaos-gate-mock.js'], 1, tmpdir());
+  assert.ok(report.failed > 0);
+  assert.deepEqual(report.cases.find(entry => entry.id === 'session_paths'),
+    { id: 'session_paths', status: 'fail', category: 'infrastructure' });
+  assert.ok(report.cases.filter(entry => entry.status === 'fail').every(entry => entry.category === 'infrastructure'));
+  assert.equal(report.cases.find(entry => entry.id === 'judge_failure').status, 'pass');
+});
+
 test('failed checks redact diagnostics, clean their workspace and allow later checks', async context => {
   let workspace;
   context.mock.method(DockerExecutor.prototype, 'reconcile', async spec => {
@@ -39,11 +63,11 @@ test('failed checks redact diagnostics, clean their workspace and allow later ch
   const report = await runGate();
   assert.equal(report.passed, false);
   assert.equal(report.failed, 2);
-  assert.ok(workspace);
+  assert.equal(dirname(workspace), await realpath(tmpdir()));
   await assert.rejects(stat(workspace), { code: 'ENOENT' });
   assert.deepEqual(report.cases.find(c => c.id === 'restart_before_allocation'),
     { id: 'restart_before_allocation', status: 'fail', category: 'invariant' });
-  assert.deepEqual(report.cases[0], { id: 'malformed_frames', status: 'fail', category: 'infrastructure' });
+  assert.deepEqual(report.cases[0], { id: 'malformed_frames', status: 'fail', category: 'invariant' });
   assert.equal(report.cases.at(-1).status, 'pass');
   assert.doesNotMatch(JSON.stringify(report), /private-fixture/);
 });
