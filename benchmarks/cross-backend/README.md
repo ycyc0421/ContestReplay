@@ -12,4 +12,17 @@ stdout 只写一个 JSON，包含实测的上述四字段以及以下字段（�
 
 - `host`：A `linux`，B `linux-kvm`，C/D `vexelos-kvm`；`environment_fingerprint` 为该批统一的 EnvironmentFingerprintV1，A/B 使用 Docker，C 独占 VM，D 共享 VM。不可跨组混算；同组只允许不同 N 调整资源限制。
 - `host_cpu_ms`、`host_cpu_steal_ms`、`peak_memory_bytes` 为整批宿主实测值，VM 只计一次。未知填 null；CPU 需求估计为实际 CPU 加被抢占时间，不是实际消耗。边际内存为同组同启动条件相邻两档峰值差除以域数差。
-- `domains` 每项含唯一 `run_id`、`vm_id`（A null，B/D 同机，C 各异）、`status`（completed/void）、`fault_affected` 布尔值、`wall_ms`、`tool_ms` 数组、可空 `oncpu_cycles`、`runnable_wait_cycles`。耗时按最近秩，工具按单次调用汇总；Jain 使用所有域 oncpu，缺失或全零不计算。禁止用 guest TSC 代替宿主 CPU。
+- `domains` 每项含唯一 `run_id`、`vm_id`（A null，B/D 同机，C 各异）、`status`（completed/void）、`fault_affected` 布尔值、`wall_ms`、`tool_ms` 数组、可空 `oncpu_cycles`、`runnable_wait_cycles`。耗时按最近秩，工具按单次调用汇总；Jain 使用有效域 oncpu，缺失或全零不计算。禁止用 guest TSC 代替宿主 CPU。
+
+## 报告 v2
+
+- 每个 cell 保留原始域和宿主读数。防混键增加 group、host。B/C/D 必须提供非空的 Guest kernel_sha。每个 N 和启动方式内，A/B 允许内核不同，C/D 允许拓扑不同；各对其余指纹输入（含镜像、资源限制、工具链）须一致。
+- completed 且 fault_affected=true 为矛盾样本，整次拒绝。void 可以未受故障波及。完成率和作废率分母为 N，affected_domains 只计明确标记的域。wall、tool 和 cycles 只取有效完成域。无有效域或无工具调用时对应统计为 null。含作废域的整批 CPU、steal、需求和峰值统计为 null，相邻档任一峰值缺失则边际值也缺失。
+- oncpu_cycles 为实际运行周期，runnable_wait_cycles 为可运行但等待调度的周期，分别对有效域求和，任一有效域缺该项则该项为 null。Jain = (Σoncpu)² / (有效域数 × Σoncpu²)。驱动须统一计数频率、范围和采样窗口，无法提供可比周期时填 null。周期不折算为宿主毫秒。
+- deltas 按相同 N 和启动方式列出 B-A、D-C、D-B 共 24 项，按左减右计算各指标（含分位数之差，率为 0–1 比例之差）。任一侧缺失则差值为 null，Markdown 显示 —。
+
+## CLI 失败与重试
+
+仅接收一个控制文件，driver 须为可执行文件，cpuset 范围须升序。默认输出 runs/cross-backend。输入及目录冲突检查通过后才执行驱动，全部样本通过后独占创建报告目录。SIGINT/SIGTERM 传给取消逻辑，终止当前驱动，驱动负责清理其子任务。驱动失败或取消后可原路径重试。已有目录始终拒绝覆盖。
+
+退出码 0 表示成功，3 对应输入错误 validation_error 或目录冲突 conflict，2 对应驱动或回报失败 run_failed、取消 cancelled，1 对应其他 I/O 错误。--json 失败时输出含 ok=false、code、error 的对象。

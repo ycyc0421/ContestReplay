@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { compare, driver, markdown } from './compare.js';
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { compare, controlsSchema, driver, markdown } from './compare.js';
+import { access, constants, lstat, mkdir, open, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ConnectionError, Connections, createConnectionSchema, rotateConnectionSchema } from './connections.js';
@@ -245,15 +245,57 @@ async function main(args: string[]) {
     }
     if (group === 'bench' && command === 'compare') {
       const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { driver: str, out: str, json: bool } });
-      if (!values.driver || values.out === '') throw new CliError(usage, 3, 'validation_error');
-      const controls = await readJson(position(positionals)!);
-      const out = values.out ?? 'runs/cross-backend';
-      await mkdir(dirname(out), { recursive: true });
-      await mkdir(out, { mode: 0o700 });
+      const file = position(positionals)!;
+      if (!file.trim() || !values.driver?.trim() || values.out?.trim() === '') throw new CliError(usage, 3, 'validation_error');
       const executable = resolve(values.driver);
-      const report = await compare(controls, driver(executable));
-      await writeFile(join(out, 'comparison.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-      await writeFile(join(out, 'comparison.md'), markdown(report), { flag: 'wx', mode: 0o600 });
+      const controls = await readJson(file).catch(() => {
+        throw new CliError('Cannot read comparison controls JSON', 3, 'validation_error');
+      });
+      if (!controlsSchema.safeParse(controls).success) throw new CliError('Invalid comparison controls', 3, 'validation_error');
+      try {
+        if (!(await stat(executable)).isFile()) throw new Error();
+        await access(executable, constants.X_OK);
+      } catch {
+        throw new CliError('Expected an executable comparison driver', 3, 'validation_error');
+      }
+      const out = resolve(values.out ?? 'runs/cross-backend');
+      const conflict = new CliError('Comparison output already exists', 3, 'conflict');
+      const existing = await lstat(out).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (existing) throw conflict;
+      const report = await abortable(async signal => {
+        const result = await compare(controls, driver(executable, signal), signal).catch(() => {
+          throw new CliError(signal.aborted ? 'Comparison cancelled' : 'Comparison driver or sample failed', 2,
+            signal.aborted ? 'cancelled' : 'run_failed');
+        });
+        const files = [
+          ['comparison.json', JSON.stringify(result, null, 2) + '\n'],
+          ['comparison.md', markdown(result)],
+        ] as const;
+        await mkdir(dirname(out), { recursive: true });
+        await mkdir(out, { mode: 0o700 }).catch(error => {
+          if (error.code === 'EEXIST') throw conflict;
+          throw error;
+        });
+        const created: string[] = [];
+        try {
+          for (const [name, content] of files) {
+            const path = join(out, name);
+            const handle = await open(path, 'wx', 0o600);
+            created.push(path);
+            try { await handle.writeFile(content, { signal }); }
+            finally { await handle.close(); }
+          }
+          signal.throwIfAborted();
+        } catch (error) {
+          await Promise.allSettled(created.map(path => unlink(path)));
+          await rmdir(out).catch(() => {});
+          if (signal.aborted) throw new CliError('Comparison cancelled', 2, 'cancelled');
+          throw error;
+        }
+        return result;
+      });
       if (values.json) print(report);
       else console.log(`${report.cells.length} cells → ${out}`);
       return 0;
