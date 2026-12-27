@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { ArrowUpRight, BarChart3, Check, Flag, Grid3X3, Plus, Trophy, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { RankedResultsResponse } from '@studio-api';
+import { environmentAntiMixingKey, type RankedResultsResponse } from '@studio-api';
 import { studioApi } from '@/lib/api';
 import { cn, formatDuration, formatNumber, shortId } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
@@ -23,7 +23,15 @@ type Result = RankedRow['result'];
 type RaceEntry = { result: Result };
 
 const compatibilityKey = (result: Result) =>
-  JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256]);
+  JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256,
+    environmentAntiMixingKey(result.environment_fingerprint)]);
+
+function environmentLabel(result: Result): string {
+  const env = result.environment_fingerprint;
+  if (!env || env.backend === 'docker') return 'Docker';
+  if (env.backend === 'local-mock') return 'Local mock';
+  return `VexelOS${env.topology ? ` · ${env.topology}` : ''}${env.workspace_exec === true ? ' · workspace_exec' : ''}`;
+}
 
 export function secondaryHeaderFor(mode: string): string {
   switch (mode) {
@@ -111,7 +119,7 @@ export function ResultsPage() {
     if (selected.size >= 8) { toast.error('一次竞速最多选择 8 个运行'); return; }
     const first = entries.find(item => selected.has(item.result.run_id));
     if (first && compatibilityKey(first.result) !== compatibilityKey(entry.result)) {
-      toast.error('只能选择同一 Contest、数据版本与评测协议的运行', { description: '不同 Revision 的 Agent 可以比较，不同比赛输入不能混入同一竞速。' });
+      toast.error('只能选择同一 Contest、数据版本、评测协议与执行环境的运行', { description: '不同 Revision 的 Agent 可以比较，不同比赛输入或执行环境不能混入同一竞速。' });
       return;
     }
     setSelected(previous => new Set(previous).add(entry.result.run_id));
@@ -185,6 +193,7 @@ export function ResultsPage() {
                         <p className="mt-1 font-mono text-[10px] text-muted-foreground">
                           {first.contest_id} · 数据 v{first.data_version} · {first.protocol_preset ?? first.protocol_id} ({shortId(first.protocol_sha256)})
                         </p>
+                        <div className="mt-2"><Badge>{environmentLabel(first)}</Badge></div>
                       </div>
                       <Badge>{mode.toUpperCase()}</Badge>
                     </div>

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { executorBackends, type ExecutorBackend } from './types.js';
+import { executorBackends, type ExecutorBackend } from './environment.js';
 
 export const metricStatuses = ['ok', 'absent', 'unknown', 'unavailable_crash'] as const;
 export type MetricStatus = (typeof metricStatuses)[number];

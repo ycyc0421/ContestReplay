@@ -217,6 +217,12 @@ describe('Wave 6 Scale Virtualized Catalog, Chunked Review UI & Batch Chunk Badg
       cells: agents.flatMap(a => contests.map(c => ({ agent: a.path, contest: c.path, compatible: true }))),
     });
 
+    const execution = {
+      backend: 'vexelos-vm', topology: 'shared_vm_multi_domain', session_memory: '128m',
+      kernel_sha: 'sha256:' + digest, rootfs_sha: 'sha256:' + digest,
+      harness_version: '1', backend_version: '1', bin_path: '/bin/agent',
+      managed: { kernel_path: '/kernel', rootfs_path: '/rootfs', accel: 'kvm' },
+    } as const;
     const chunkedResponse: PlanResponse = {
       token: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
       chunked: true,
@@ -226,6 +232,7 @@ describe('Wave 6 Scale Virtualized Catalog, Chunked Review UI & Batch Chunk Badg
       total_jobs: 8,
       jobs: [
         {
+          execution, image: execution.rootfs_sha,
           agent_id: 'agent-001',
           agent_name: 'Scale Agent 001',
           agent_revision: digest,
@@ -275,7 +282,14 @@ describe('Wave 6 Scale Virtualized Catalog, Chunked Review UI & Batch Chunk Badg
     fireEvent.click(screen.getByRole('button', { name: '调整矩阵' }));
     const reviewBtn = await screen.findByRole('button', { name: /核对执行计划/ });
     await waitFor(() => expect(reviewBtn).not.toBeDisabled());
+    fireEvent.change(await screen.findByLabelText('执行后端'), { target: { value: execution.topology } });
+    expect(reviewBtn).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/VexelOS 配置/), { target: { value: JSON.stringify(execution) } });
+    await waitFor(() => expect(reviewBtn).not.toBeDisabled());
     fireEvent.click(reviewBtn);
+    expect(await screen.findByText(/锁定环境 · vexelos-vm · shared_vm_multi_domain/)).toBeInTheDocument();
+    expect(planSpy.mock.calls[0]?.[2]).toEqual(execution);
+    expect(screen.getByText(/"kernel_path":/)).toHaveTextContent('/kernel');
 
     const summary = await screen.findByTestId('chunked-plan-summary');
     expect(within(summary).getByText('将自动拆分为 3 个分片批次依次执行')).toBeInTheDocument();

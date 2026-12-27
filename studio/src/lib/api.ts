@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  batchesResponseSchema, cancelResponseSchema, chunkedBatchesResponseSchema, coverageRerunPlanResponseSchema,
+  type ExecutionConfig, batchesResponseSchema, cancelResponseSchema, chunkedBatchesResponseSchema, coverageRerunPlanResponseSchema,
   idResponseSchema, logsResponseSchema, schemaExportResponseSchema,
   connectionResponseSchema as connectionSchema, materialResponseSchema as materialSchema, effectiveConfigSchema,
   orphanMaterialsResponseSchema, deleteMaterialsResponseSchema,
@@ -63,15 +63,16 @@ export const studioApi = {
       contests,
       ...(chunkSize !== undefined ? { chunk_size: chunkSize } : {}),
     }),
-  planCells: (cells: { agent: string; contest: string; repeats?: number }[], chunkSize?: number) =>
+  planCells: (cells: { agent: string; contest: string; repeats?: number }[], chunkSize?: number, execution?: ExecutionConfig) =>
     api('/api/plan', planResponseSchema, {
       schema_version: 2,
-      cells,
+      cells, execution,
       ...(chunkSize !== undefined ? { chunk_size: chunkSize } : {}),
     }),
   catalogAgents: () => api('/api/catalog/agents', z.strictObject({ agents: z.array(catalogAgentSchema) })),
   catalogContests: () => api('/api/catalog/contests', z.strictObject({ contests: z.array(catalogContestSchema) })),
-  matrix: (agents: string[], contests: string[]) => api('/api/matrix', matrixResponseSchema, { agents, contests }),
+  matrix: (agents: string[], contests: string[], backend?: ExecutionConfig['backend']) =>
+    api('/api/matrix', matrixResponseSchema, { agents, contests, backend }),
   startBatch: (token: string, concurrency?: number) =>
     api('/api/batches', chunkedBatchesResponseSchema, { token, ...(concurrency ? { concurrency } : {}) }),
   startChunkedBatch: (
@@ -114,7 +115,8 @@ export const studioApi = {
     return api(`/api/results/ranked${suffix}`, rankedResultsResponseSchema);
   },
   coverage: () => api('/api/coverage', coverageResponseSchema),
-  preflight: (cells: { agent: string; contest: string }[]) => api('/api/preflight', preflightReportSchema, { cells }),
+  preflight: (cells: { agent: string; contest: string }[], execution?: ExecutionConfig) =>
+    api('/api/preflight', preflightReportSchema, { cells, execution }),
   saveAgent: (file: string, config: unknown) => api('/api/config/agent', pathResponseSchema, { file, config }),
   saveContest: (file: string, config: unknown) => api('/api/config/contest', pathResponseSchema, { file, config }),
   importCodeforces: (file: string, config: unknown) => api('/api/config/codeforces', pathResponseSchema, { file, config }),

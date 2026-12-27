@@ -36,6 +36,9 @@ import { inspectPdf, synthesizeTextContestPdf, synthProblemSchema, type PdfInfo 
 import { cellSchema, chunkedSpecSchema, chunkSizeSchema, planSchema, specSchema } from './plan.js';
 import { protocolPresetNames, protocolPresets, resolveProtocolPreset, scoringModes } from './protocol.js';
 import { resultSchema, resultsSchema } from './results.js';
+import { environmentFingerprintV1Schema } from './executor/types.js';
+import { telemetryProjectionV1Schema } from './executor/telemetry.js';
+import { executionSpecSchema } from './executor/supervisor.js';
 import {
   canonical,
   documentFormat,
@@ -289,6 +292,9 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
     coverage_rerun: toInputJsonSchema(coverageRerunRequestSchema),
     result: toInputJsonSchema(resultSchema),
     results: toInputJsonSchema(resultsSchema),
+    execution: toInputJsonSchema(executionSpecSchema),
+    environment_fingerprint: toInputJsonSchema(environmentFingerprintV1Schema),
+    telemetry_projection: toInputJsonSchema(telemetryProjectionV1Schema),
   };
 
   const schemas: Record<string, Record<string, unknown>> =
@@ -311,6 +317,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
                 batch: allSchemas.batch,
                 plan: allSchemas.plan,
                 chunked_plan: allSchemas.chunked_plan,
+                execution: allSchemas.execution,
               }
             : target === 'automation'
               ? {
@@ -319,7 +326,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
                   chunked_plan: allSchemas.chunked_plan,
                   coverage_rerun: allSchemas.coverage_rerun,
                 }
-              : { results: allSchemas.results, result: allSchemas.result };
+              : { results: allSchemas.results, result: allSchemas.result, environment_fingerprint: allSchemas.environment_fingerprint, telemetry_projection: allSchemas.telemetry_projection };
 
   const capabilities = {
     harnesses: harnessCapabilities(),
@@ -351,6 +358,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
     service_tiers: [...serviceTiers],
     reasoning_efforts: [...efforts],
     connection_protocols: [...connectionProtocols],
+    execution: { backends: ['docker', 'vexelos-vm'], topologies: ['container_1to1', 'vm_1to1', 'shared_vm_multi_domain'], results_schema_version: 4 },
   };
 
   return {
