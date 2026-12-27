@@ -186,6 +186,8 @@ export function checkModelRequest(body: Record<string, unknown>, model: string) 
   }
   validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
+  inspectNestedFilesAndImages(body.system);
+  inspectNestedFilesAndImages(body.tools);
   return { ...body, store: false };
 }
 export function checkResponsesCompactRequest(body: Record<string, unknown>, model: string) {
@@ -198,6 +200,8 @@ export function checkResponsesCompactRequest(body: Record<string, unknown>, mode
   }
   if (body.tools !== undefined) validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
+  inspectNestedFilesAndImages(body.system);
+  inspectNestedFilesAndImages(body.tools);
   const sanitized = { ...body };
   delete sanitized.store;
   delete sanitized.service_tier;
@@ -439,6 +443,8 @@ function createSessionReceiver(opts: {
   };
 }
 
+const MAX_OBSERVATION_BYTES = 32 * 1024 * 1024;
+
 export type ContestChannelsHandle = (() => Promise<void>) & { stopInference: () => void };
 
 export async function serveContestChannels(opts: { dir: string; profile: Antigravity; key: string; signal: AbortSignal;
@@ -558,6 +564,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
       const requestSignal = AbortSignal.any([inferenceSignal, disconnected.signal, AbortSignal.timeout(requestTimeoutMs)]);
       const startedAt = performance.now();
       let completed = false;
+      let observationOverflow = false;
       let ttftMs: number | undefined;
       let upstreamStatus: number | undefined;
       try {
@@ -617,34 +624,43 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
             if (['response.failed', 'error'].includes(String(record.type))) opts.fault('model_request_failed');
           } catch { /* non-data SSE line */ }
         };
-        if (streaming) {
-          reader.on('data', (chunk: Buffer) => {
-            if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
-            line += decoder.decode(chunk, { stream: true });
-            const lines = line.split('\n'); line = lines.pop() ?? '';
-            for (const rawL of lines) {
-              const l = rawL.replace(/\r$/, '');
-              if (l.startsWith('data:')) observe(l.slice(5));
+        let bufferedBytes = 0;
+        const observeLine = () => {
+          if (!streaming) observe(line);
+          else if (line.startsWith('data:')) observe(line.slice(5));
+          line = '';
+          bufferedBytes = 0;
+        };
+        reader.on('data', (chunk: Buffer) => {
+          if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+          let start = 0;
+          while (start < chunk.length) {
+            const newline = streaming ? chunk.indexOf(10, start) : -1;
+            const end = newline < 0 ? chunk.length : newline;
+            bufferedBytes += end - start;
+            if (bufferedBytes > MAX_OBSERVATION_BYTES) {
+              observationOverflow = true;
+              reader.destroy(new Error('Model response observation limit exceeded'));
+              return;
             }
-          });
-          reader.once('end', () => {
-            const tail = (line + decoder.decode()).replace(/\r$/, '');
-            if (tail.startsWith('data:')) observe(tail.slice(5));
-          });
-        } else {
-          reader.on('data', (chunk: Buffer) => {
-            if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
-            line += decoder.decode(chunk, { stream: true });
-          });
-          reader.once('end', () => observe(line + decoder.decode()));
-        }
+            line += decoder.decode(chunk.subarray(start, end), { stream: newline < 0 });
+            if (newline >= 0) observeLine();
+            start = end + 1;
+          }
+        });
+        reader.once('end', () => {
+          line += decoder.decode();
+          observeLine();
+        });
         await pipeline(reader, res, { signal: requestSignal });
         if (opts.fetchImpl && !completed && !inferenceSignal.aborted) opts.fault('model_request_failed');
         event({ type: 'model_timing', turn, method, path: resolved.subpath, status: upstream.status, ttft_ms: ttftMs ?? headersMs, duration_ms: Math.max(0, Math.round(performance.now() - startedAt)) });
       } catch {
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
         event({ type: 'model_timing', turn, method, path: resolved.subpath, status: upstreamStatus ?? null, ttft_ms: ttftMs ?? durationMs, duration_ms: durationMs });
-        if (!inferenceSignal.aborted && !finished && !(completed && disconnected.signal.aborted)) opts.fault('model_request_failed');
+        if (observationOverflow || (!inferenceSignal.aborted && !finished && !(completed && disconnected.signal.aborted))) {
+          opts.fault('model_request_failed');
+        }
         reject(502, 'Upstream transport failed');
       }
     })().finally(() => { inFlight = undefined; }).catch(() => { res.destroy(); });

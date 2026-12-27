@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { serveContestChannels } from '../dist/codex.js';
+import { checkModelRequest, checkResponsesCompactRequest, serveContestChannels } from '../dist/codex.js';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { loadInputs } from '../dist/config.js';
@@ -267,7 +267,7 @@ test('socket completion follows route, status and finish reason across large chu
   }
 });
 
-async function socketTurn(api, fetchImpl, params = {}) {
+async function socketTurn(api, fetchImpl, params = {}, expectAbort = false) {
   const root = await mkdtemp(join(tmpdir(), 'cr-gate-'));
   const dir = join(root, 'channels');
   const faults = [];
@@ -282,7 +282,8 @@ async function socketTurn(api, fetchImpl, params = {}) {
     const [res] = await received;
     assert.equal(res.statusCode, 200);
     res.resume();
-    await once(res, 'end');
+    if (expectAbort) await once(res, 'aborted');
+    else await once(res, 'end');
   } finally { await close(); await rm(root, { recursive: true }); }
   return faults;
 }
@@ -368,4 +369,95 @@ test('recording completeness checks cannot poison an in-flight recording', async
   recorder.assertComplete();
   assert.equal(recorder.snapshot().turns.length, 1);
   assert.throws(() => createReplayModel({ tape: recorder.snapshot() }).assertComplete());
+});
+
+test('Responses and compact inspect guest system blocks and nested tools before forwarding', async () => {
+  let forwarded = false;
+  const infer = relay({ fetchImpl: async () => { forwarded = true; return chat('unexpected'); } }, 'responses');
+  for (const block of [{ image_url: 'https://example.invalid/image' }, { source: { type: 'file', file_id: 'remote' } }]) {
+    for (const extra of [{ system: [{ content: [block] }] }, { tools: [{ type: 'function', parameters: block }] }]) {
+      for (const check of [checkModelRequest, checkResponsesCompactRequest]) {
+        assert.throws(() => check({ model, input: messages, ...extra }, model), /Remote files/);
+      }
+      await assert.rejects(infer({ ...request, ...extra }, signal), /Remote files/);
+    }
+  }
+  assert.equal(forwarded, false);
+});
+
+test('broker cancels non-success HTTP bodies before reporting failure', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 503 });
+  await assert.rejects(relay({ fetchImpl: async () => response })(request, signal), /HTTP 503/);
+  assert.equal(cancelled, true);
+});
+
+test('VM guest exit aborts and drains a delayed replay before mismatch inspection', { timeout: 3000 }, async () => {
+  const recorder = createReplayModel({ record: async () => chat('answer') });
+  await relay(recorder)(request, signal);
+  const tape = recorder.snapshot();
+  tape.turns[0].delay_ms = 5000;
+  const player = createReplayModel({ tape });
+  const started = Promise.withResolvers();
+  let settled = false;
+  const infer = async (req, reqSignal) => {
+    const pending = relay(player)(req, reqSignal);
+    started.resolve(reqSignal);
+    try { return await pending; }
+    finally {
+      await new Promise(resolve => setImmediate(resolve));
+      settled = true;
+    }
+  };
+  await withBroker(infer, async (send, broker) => {
+    const reply = send('model.infer', { messages });
+    const reqSignal = await started.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    broker.stopInference();
+    broker.match.close();
+    assert.ok(reqSignal.aborted);
+    await broker.drainRequests();
+    assert.ok(settled);
+    assert.deepEqual(player.firstMismatch, { turn: 1, expected: tape.turns[0].digest, actual: tape.turns[0].digest });
+    assert.throws(() => player.assertComplete(), /Incomplete model replay/);
+    assert.equal((await reply).error.code, 'model_request_failed');
+    await broker.match.settle(signal);
+  });
+});
+
+test('socket faults on oversized JSON bodies and unterminated SSE lines', { timeout: 10000 }, async () => {
+  const chunk = Buffer.alloc(1024 * 1024, 97);
+  for (const type of ['application/json', 'text/event-stream']) {
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (sent++ < 33) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    const faults = await socketTurn('responses', async () => new Response(body, {
+      headers: { 'content-type': type },
+    }), {}, true);
+    assert.deepEqual(faults, ['model_request_failed']);
+  }
+});
+
+test('VM guest exit cancels stalled recording before the broker drain returns', { timeout: 3000 }, async () => {
+  const started = Promise.withResolvers();
+  let cancelled = false;
+  const recorder = createReplayModel({ record: async () => new Response(new ReadableStream({
+    pull() { started.resolve(); },
+    cancel() { cancelled = true; },
+  }), { headers: { 'content-type': 'text/event-stream' } }) });
+  await withBroker(relay(recorder), async (send, broker) => {
+    const reply = send('model.infer', { messages, stream: true });
+    await started.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    broker.stopInference();
+    await broker.drainRequests();
+    assert.ok(cancelled);
+    assert.equal(recorder.firstMismatch.turn, 1);
+    assert.throws(() => recorder.snapshot(), /Invalid model recording/);
+    assert.equal((await reply).error.code, 'model_request_failed');
+  });
 });

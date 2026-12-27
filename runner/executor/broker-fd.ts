@@ -295,8 +295,8 @@ export function createBrokerRelayInfer(opts: {
       model: opts.model,
       ...(route === '/responses' ? { input: req.messages, max_output_tokens: req.locked_max_output_tokens }
         : { messages: req.messages, max_tokens: req.locked_max_output_tokens }),
-      system: req.system,
-      instructions: req.instructions,
+      ...(req.system !== undefined && { system: req.system }),
+      ...(req.instructions !== undefined && { instructions: req.instructions }),
       ...(req.tools && { tools: req.tools }),
       ...(req.stream && { stream: true }),
       ...(req.stream && route === '/chat/completions' && { stream_options: { include_usage: true } }),
@@ -313,6 +313,7 @@ export function createBrokerRelayInfer(opts: {
       signal: reqSignal,
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw new Error(`Upstream model relay returned HTTP ${response.status}`);
     }
     const result = await decodeModelResponse(response, route, opts.model, reqSignal);
@@ -357,6 +358,8 @@ export interface HostBrokerHandle {
   readonly match: ReturnType<typeof match>;
   readonly terminal: Promise<{ status: 'completed' | 'void'; reason: string }>;
   hasProtocolError(): boolean;
+  stopInference(): void;
+  drainRequests(): Promise<void>;
   drainReadable(timeoutMs?: number): Promise<void>;
   stats(): HostBrokerStats;
   close(): Promise<void>;
@@ -640,7 +643,7 @@ export function attachHostBroker(
           });
           return;
         }
-        if (closedForWork || opts.signal.aborted) {
+        if (closedForWork || sessionAbort.signal.aborted || opts.signal.aborted) {
           await sendResponse(reqId, op, {
             ok: false,
             error: { code: 'contest_closed', message: 'Contest session is closed', retryable: false },
@@ -1090,11 +1093,22 @@ export function attachHostBroker(
     else opts.deadlineSignal.addEventListener('abort', onDeadline, { once: true });
   }
 
+  // Stop inference immediately, but keep decoding trailing frames until EOF.
+  const stopInference = () => sessionAbort.abort();
+  const drainRequests = async () => {
+    closedForWork = true;
+    stopInference();
+    rejectAllPendingDeliveries(new Error('Broker closed before remote submission was delivered'));
+    await Promise.allSettled([...activeTasks, writeChain]);
+  };
+
   return {
     sessionId,
     match: contestMatch,
     terminal,
     hasProtocolError: () => protocolFailed,
+    stopInference,
+    drainRequests,
     async drainReadable(timeoutMs = 250) {
       if (readableFinished || protocolFailed || readable.readableEnded || readable.destroyed) return;
       await Promise.race([
@@ -1118,10 +1132,7 @@ export function attachHostBroker(
     async close() {
       opts.signal.removeEventListener('abort', onAbort);
       opts.deadlineSignal?.removeEventListener('abort', onDeadline);
-      closedForWork = true;
-      sessionAbort.abort();
-      rejectAllPendingDeliveries(new Error('Broker closed before remote submission was delivered'));
-      await Promise.allSettled([...activeTasks, writeChain]);
+      await drainRequests();
       diagRedactor.end();
       if (diagLineBuffer.trim().length > 0) {
         opts.onDiagLine?.(diagLineBuffer.trim());
@@ -1303,6 +1314,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
     status = outcome.status;
     reason = outcome.reason;
 
+    broker.stopInference();
     // Drain any already-queued bytes / EOF on readable before finalizing agent_ended,
     // so corrupt or truncated trailing frames from a guest exiting 0 always fail closed.
     if (reason === 'agent_ended' && !broker.hasProtocolError()) {
@@ -1332,6 +1344,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
       ]);
     }
 
+    await broker.drainRequests();
     if (status === 'completed' && !broker.hasProtocolError()) {
       const settleStart = performance.now();
       if (!broker.match.failed() && broker.match.hasPending()) event({ type: 'settling' });

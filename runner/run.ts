@@ -450,6 +450,7 @@ export async function runBench(inputs: Inputs, opts: {
           : { status: 'void' as const, reason: 'sandbox_exited' }),
       ]);
       executionEndPerf = supervisor.now();
+      bound.stopInference();
       bound.match.close();
       transitionLifecycle('settling', handle);
       reason = outcome.reason;
@@ -698,6 +699,8 @@ export async function runBench(inputs: Inputs, opts: {
     }
     else reason = error instanceof RunFailure ? error.message : !started ? 'sandbox_start_failed' : 'runner_error';
   } finally {
+    const hostBroker = broker as HostBrokerHandle | undefined;
+    hostBroker?.stopInference();
     contestMatch?.close();
     closeChannels?.stopInference();
     cleanup.abort();
@@ -748,6 +751,7 @@ export async function runBench(inputs: Inputs, opts: {
     }
     try { await closeChannels?.(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
+    await hostBroker?.drainRequests();
     if (status === 'completed' && opts.replayModel?.offline) {
       try { opts.replayModel.assertComplete(); }
       catch { status = 'void'; reason = 'model_request_failed'; }
@@ -780,7 +784,6 @@ export async function runBench(inputs: Inputs, opts: {
       }
       if (!broker) await contestMatch.dispose();
     }
-    const hostBroker = broker as HostBrokerHandle | undefined;
     await hostBroker?.close();
     try { await ownedJudge?.dispose?.(); } catch { /* ignore dispose errors */ }
     ojLease?.release();
