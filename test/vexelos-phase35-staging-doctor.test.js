@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -83,6 +84,19 @@ test('UDS default root uses byte length and remains shared by doctor', async () 
   }
 });
 
+test('UDS defaults reject relative and NUL temporary roots before joining paths', t => {
+  const mock = t.mock.method(os, 'tmpdir', () => 'relative');
+  try {
+    syncBuiltinESMExports();
+    assert.equal(resolveUdsTempRoot(), '/tmp');
+    mock.mock.mockImplementation(() => '/tmp/a\0b');
+    assert.equal(resolveUdsTempRoot(), '/tmp');
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('share treats HOME literally and preserves quoted path separators', () => {
   const previous = process.env.HOME;
   try {
@@ -122,7 +136,7 @@ function sharedDoctor(username, ...args) {
 }
 
 test('shared doctor preserves keys and check names while masking version data', () => {
-  for (const username of ['ok', 'docker', 'a+b[']) {
+  for (const username of ['ok', 'false', 'docker', 'a+b[']) {
     const { body } = sharedDoctor(username, '--socket-path', '/home/amy');
     assert.equal(body.ok, false);
     const docker = body.checks.find((check) => check.name === 'docker');
@@ -130,6 +144,15 @@ test('shared doctor preserves keys and check names while masking version data', 
     assert.equal(docker.detail, docker.value);
     assert.equal(body.checks.find((check) => check.name === 'uds_path').value.path, '<private>');
   }
+});
+
+test('shared doctor masks remedy strings without changing nested keys or numeric values', () => {
+  const { body } = sharedDoctor('shorter', '--socket-path', '/home/amy/' + 'x'.repeat(120));
+  const uds = body.checks.find(check => check.name === 'uds_path');
+  assert.equal(uds.ok, false);
+  assert.equal(uds.remedy, 'Use a <private> absolute socket path.');
+  assert.equal(uds.value.bytes, 130);
+  assert.equal(uds.value.path, '<private>/' + 'x'.repeat(120));
 });
 
 test('shared JSON errors redact messages and classify relative paths', () => {

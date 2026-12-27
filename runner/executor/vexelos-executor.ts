@@ -292,10 +292,8 @@ export class VexelOsExecutor implements ExecutorV1 {
       }
       const rawEnv = spec.env ?? {};
       if ('CR_BROKER_FD' in rawEnv) throw new Error('CR_BROKER_FD is host-managed and cannot be passed to VexelOS');
-      const envMap = new Map<string, string>();
-      for (const [key, value] of Object.entries(vexelGuestEnvSchema.parse(rawEnv))) {
-        if (value !== undefined) envMap.set(key, value);
-      }
+      const envMap = new Map(Object.entries(vexelGuestEnvSchema.parse(rawEnv))
+        .filter((entry): entry is [string, string] => entry[1] !== undefined));
       if (!envMap.get('HOME')) envMap.set('HOME', '/workspace');
       if (!envMap.get('TMPDIR')) envMap.set('TMPDIR', '/workspace/.tmp');
       for (const [key, value] of envMap) {

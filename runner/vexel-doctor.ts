@@ -41,8 +41,10 @@ export function resolveStagingRoot(configured?: string): string {
 }
 
 export function resolveUdsTempRoot(): string {
-  const candidate = join(tmpdir(), 'cr-vs-XXXXXX', 'com2.sock');
-  return Buffer.byteLength(candidate) <= UDS_MAX ? tmpdir() : '/tmp';
+  const root = tmpdir();
+  if (!isAbsolute(root) || root.includes('\0')) return '/tmp';
+  const candidate = join(root, 'cr-vs-XXXXXX', 'com2.sock');
+  return Buffer.byteLength(candidate) <= UDS_MAX ? root : '/tmp';
 }
 
 function validPath(path: string, label: string) {
@@ -80,6 +82,15 @@ export function redact(value: string, share: boolean) {
 }
 
 
+function redactValue(value: unknown): unknown {
+  if (typeof value === 'string') return redact(value, true);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactValue(item)]));
+  }
+  return value;
+}
+
 function result(name: string, ok: boolean, detail: string, remedy?: string, value?: unknown): VexelDoctorCheck {
   const check: VexelDoctorCheck = { name, ok, detail };
   if (!ok && remedy) check.remedy = remedy;
@@ -99,7 +110,6 @@ async function command(name: string) {
 async function fileCheck(
   name: string,
   path: string | undefined,
-  share: boolean,
 ): Promise<VexelDoctorCheck | undefined> {
   if (path === undefined) return undefined;
   try {
@@ -111,7 +121,7 @@ async function fileCheck(
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(path, { fd: handle.fd, autoClose: false })) hash.update(chunk);
       return result(name, true, 'input exists and was hashed', undefined, {
-        path: redact(path, share),
+        path,
         sha256: hash.digest('hex'),
         bytes: info.size,
       });
@@ -122,7 +132,7 @@ async function fileCheck(
     return result(
       name,
       false,
-      redact(error instanceof Error ? error.message : String(error), share),
+      error instanceof Error ? error.message : String(error),
       'Provide a readable regular ISO/rootfs file.',
     );
   }
@@ -132,13 +142,12 @@ async function writableSpace(
   name: string,
   path: string,
   required: number,
-  share: boolean,
 ): Promise<VexelDoctorCheck> {
   let probe: string | undefined;
   try {
     const info = await stat(path);
     if (!info.isDirectory())
-      return result(name, false, redact(path, share) + ' is not a directory', 'Use a writable directory.');
+      return result(name, false, path + ' is not a directory', 'Use a writable directory.');
     await access(path, constants.W_OK | constants.X_OK);
     probe = await mkdtemp(join(path, '.cr-doctor-'));
     const fs = await statfs(path);
@@ -146,7 +155,7 @@ async function writableSpace(
     return result(
       name,
       available > 0 && available >= required,
-      redact(path, share) + ' is writable',
+      path + ' is writable',
       'Free disk space or choose another directory.',
       { available_bytes: available, required_bytes: required },
     );
@@ -154,9 +163,7 @@ async function writableSpace(
     return result(
       name,
       false,
-      redact(path, share) +
-        ' is unavailable: ' +
-        redact(error instanceof Error ? error.message : String(error), share),
+      path + ' is unavailable: ' + (error instanceof Error ? error.message : String(error)),
       'Create it and grant write/execute access.',
       { required_bytes: required },
     );
@@ -197,8 +204,7 @@ export async function vexelDoctor(options: VexelDoctorOptions = {}): Promise<Vex
     ),
   );
   for (const tool of ['qemu-system-x86_64', 'setpriv', 'docker']) {
-    const output = await command(tool);
-    const version = output && redact(output, share);
+    const version = await command(tool);
     checks.push(
       result(
         tool,
@@ -210,8 +216,8 @@ export async function vexelDoctor(options: VexelDoctorOptions = {}): Promise<Vex
     );
   }
   const files = await Promise.all([
-    fileCheck('iso', options.isoPath, share),
-    fileCheck('rootfs', options.rootfsPath, share),
+    fileCheck('iso', options.isoPath),
+    fileCheck('rootfs', options.rootfsPath),
   ]);
   const required = files.reduce(
     (sum, item) =>
@@ -221,19 +227,25 @@ export async function vexelDoctor(options: VexelDoctorOptions = {}): Promise<Vex
         : 0),
     0,
   );
-  checks.push(await writableSpace('tmp_space', socketRoot, 0, share));
-  checks.push(await writableSpace('staging_space', stagingDir, required, share));
+  checks.push(await writableSpace('tmp_space', socketRoot, 0));
+  checks.push(await writableSpace('staging_space', stagingDir, required));
   const bytes = Buffer.byteLength(socketPath);
-  const displayPath = redact(socketPath, share);
   checks.push(
     result(
       'uds_path',
       bytes <= UDS_MAX,
-      displayPath + ' is ' + bytes + ' bytes',
+      socketPath + ' is ' + bytes + ' bytes',
       'Use a shorter absolute socket path.',
-      { bytes, path: displayPath },
+      { bytes, path: socketPath },
     ),
   );
   checks.push(...files.filter((item): item is VexelDoctorCheck => !!item));
+  if (share) {
+    for (const check of checks) {
+      check.detail = redact(check.detail, true);
+      if (check.remedy) check.remedy = redact(check.remedy, true);
+      if (check.value !== undefined) check.value = redactValue(check.value);
+    }
+  }
   return { ok: checks.every((item) => item.ok || item.name === 'docker'), checks };
 }

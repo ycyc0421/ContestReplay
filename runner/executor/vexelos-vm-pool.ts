@@ -48,7 +48,7 @@ export async function waitForBroker(child: ChildProcess, config: ManagedVexelCon
   const output = child.stdout;
   if (!output) throw new Error('QEMU driver did not provide stdout for broker readiness');
   let prompt = 'iso_path' in config.managed && config.managed.com1_start_broker;
-  const input = child.stdin;
+  const input = child.stdin ?? undefined;
   if (prompt && !input) throw new Error('QEMU driver did not provide stdin for legacy broker prompt');
   input?.on('error', () => input.destroy());
   let tail = '';

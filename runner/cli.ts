@@ -141,7 +141,7 @@ function classifyCliError(error: unknown, started: boolean, structured: boolean)
       message: error.issues.map(iss => `${iss.path.join('.') || '(root)'}: ${iss.message}`).join('; '),
     };
   }
-  if (error instanceof FieldError || error instanceof DoctorPathError) {
+  if (error instanceof FieldError) {
     return { exitCode: 3, code: 'validation_error', message };
   }
   if (error instanceof ConnectionError || error instanceof OjAccountError || error instanceof PushTargetError) {
@@ -865,6 +865,9 @@ async function main(args: string[]) {
         isoPath: v.iso,
         rootfsPath: v.rootfs,
         share: v.share,
+      }).catch(error => {
+        if (error instanceof DoctorPathError) throw new CliError(error.message, 3, 'validation_error');
+        throw error;
       });
       if (v.json) {
         print(report);
