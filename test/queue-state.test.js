@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -87,6 +88,46 @@ test('dispatch migrates legacy batch and lease once, without replaying guest wor
   context.after(() => index.close());
   assert.equal((await index.sync({ base: root })).batches_indexed, 1);
   assert.equal((await index.sync({ base: root })).batches_reused, 1);
+});
+
+test('read-only queue and index see committed WAL frames during a write and after SIGKILL', async context => {
+  const root = await workspace(context);
+  const batch = await enqueue(root, plan);
+  const path = join(root, '.batches', 'state.sqlite');
+  const index = new WorkspaceIndex(root);
+  context.after(() => index.close());
+  assert.equal((await index.sync({ base: root })).batches_indexed, 1);
+
+  const checkpoint = await readFile(path);
+  const writer = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; UPDATE batches SET revision=2; " +
+      "UPDATE jobs SET payload=json_set(payload,'$.status','cancelled'); COMMIT; " +
+      "BEGIN IMMEDIATE; UPDATE batches SET revision=3");
+    process.send('ready');
+    process.on('message', () => {});
+  `, path], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const exited = once(writer, 'exit');
+  try {
+    const [message] = await Promise.race([once(writer, 'message'), exited]);
+    assert.equal(message, 'ready');
+    assert.ok((await stat(path + '-wal')).size > 32);
+    assert.equal(storedBatch(root, batch.id).revision, 2);
+    assert.equal((await getBatch(root, batch.id)).jobs[0].status, 'cancelled');
+    assert.equal((await index.sync({ base: root })).batches_indexed, 1);
+  } finally {
+    writer.kill('SIGKILL');
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+  }
+  assert.equal(storedBatch(root, batch.id).revision, 2);
+  // Force the next reader to rebuild the WAL index from committed frames.
+  await rm(path + '-shm');
+  assert.ok((await stat(path + '-wal')).size > 32);
+  assert.equal(storedBatch(root, batch.id).revision, 2);
+  assert.equal((await getBatch(root, batch.id)).jobs[0].status, 'cancelled');
+  assert.equal((await index.sync({ base: root })).batches_reused, 1);
+  assert.deepEqual(await readFile(path), checkpoint);
 });
 
 test('SIGKILL before commit leaves neither a run nor a revision change', async context => {
