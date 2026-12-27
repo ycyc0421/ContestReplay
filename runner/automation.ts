@@ -38,7 +38,7 @@ import { protocolPresetNames, protocolPresets, resolveProtocolPreset, scoringMod
 import { resultSchema, resultsSchema } from './results.js';
 import { environmentFingerprintV1Schema } from './executor/types.js';
 import { telemetryProjectionV1Schema } from './executor/telemetry.js';
-import { executionConfigSchema } from './studio-contract.js';
+import { executionSpecSchema } from './executor/supervisor.js';
 import {
   canonical,
   documentFormat,
@@ -292,7 +292,7 @@ export function exportSchemas(rawTarget: SchemaTarget = 'all') {
     coverage_rerun: toInputJsonSchema(coverageRerunRequestSchema),
     result: toInputJsonSchema(resultSchema),
     results: toInputJsonSchema(resultsSchema),
-    execution: toInputJsonSchema(executionConfigSchema),
+    execution: toInputJsonSchema(executionSpecSchema),
     environment_fingerprint: toInputJsonSchema(environmentFingerprintV1Schema),
     telemetry_projection: toInputJsonSchema(telemetryProjectionV1Schema),
   };

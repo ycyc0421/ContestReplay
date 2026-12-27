@@ -7,17 +7,14 @@ import { agentRevision, sha256 } from '../config.js';
 import { canonical } from '../serialization.js';
 import { DockerExecutor } from './docker-executor.js';
 import { VexelVmPool } from './vexelos-vm-pool.js';
-import { VexelOsExecutor, vexelConfigSchema } from './vexelos-executor.js';
+import { VexelOsExecutor } from './vexelos-executor.js';
 import {
   executionHandleSchema, lifecycleStates, SandboxCleanupError,
   type ExecutionHandle, type ExecutorV1, type LifecycleState,
 } from './types.js';
 
-export const executionSpecSchema = z.union([
-  z.strictObject({ backend: z.literal('docker') }).readonly(),
-  vexelConfigSchema,
-]);
-export type ExecutionSpec = z.infer<typeof executionSpecSchema>;
+import { executionSpecSchema, type ExecutionSpec } from './execution-spec.js';
+export { executionSpecSchema, type ExecutionSpec };
 
 export function executionRevision(input: Parameters<typeof agentRevision>[0], image: string, execution?: ExecutionSpec) {
   const revision = agentRevision(input, image);

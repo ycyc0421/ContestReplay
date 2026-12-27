@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { ArrowUpRight, BarChart3, Check, Flag, Grid3X3, Plus, Trophy, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { RankedResultsResponse } from '@studio-api';
+import { environmentAntiMixingKey, type RankedResultsResponse } from '@studio-api';
 import { studioApi } from '@/lib/api';
 import { cn, formatDuration, formatNumber, shortId } from '@/lib/utils';
 import { queryKeys } from '@/state/query-keys';
@@ -24,11 +24,7 @@ type RaceEntry = { result: Result };
 
 const compatibilityKey = (result: Result) =>
   JSON.stringify([result.contest_id, result.data_version, result.contest_revision, result.protocol_id, result.protocol_version, result.protocol_sha256,
-    result.environment_fingerprint?.backend ?? 'docker',
-    result.environment_fingerprint?.abi_profile ?? 'linux-x86_64-oci-legacy',
-    result.environment_fingerprint?.topology ?? 'container_1to1',
-    result.environment_fingerprint?.kernel_sha ?? null,
-    result.environment_fingerprint?.workspace_exec === true]);
+    environmentAntiMixingKey(result.environment_fingerprint)]);
 
 function environmentLabel(result: Result): string {
   const env = result.environment_fingerprint;

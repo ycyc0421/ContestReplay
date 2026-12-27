@@ -1,3 +1,6 @@
+import { computeEnvironmentFingerprint } from '../dist/executor/types.js';
+import { buildCrashTelemetryProjection } from '../dist/executor/telemetry.js';
+import { runReplaySchema as studioReplay, runProgressSchema as studioProgress } from '../dist/studio-contract.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -28,6 +31,8 @@ async function createRunFixture(root, opts) {
   const runJson = {
     schema_version: 1,
     run_id: runId,
+    environment_fingerprint: opts.fingerprint,
+    execution_telemetry: opts.executionTelemetry,
     created_at: opts.createdAt ?? '2026-04-01T00:00:00.000Z',
     contest_id: opts.contestId ?? 'contest-demo',
     contest_title: opts.contestTitle ?? 'Contest Demo',
@@ -662,4 +667,36 @@ test('last_ac aligns with runner/results.ts (score then last_ac_ms without solve
   assert.equal(ioiProg.problems[0].status, 'partial');
   assert.equal(ioiProg.problems[1].status, 'partial');
   assert.equal(ioiProg.problems[2].status, 'accepted');
+});
+
+test('run.json carries v4 telemetry into Studio and fingerprints through replay into ghost race', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cr-ghost-v4-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runId = randomUUID();
+  const environment = {
+    backend: 'vexelos-vm', backend_version: '1', topology: 'vm_1to1', abi_profile: 'vx',
+    kernel_sha: 'sha256:' + 'a'.repeat(64), image_or_rootfs_sha: 'sha256:' + 'b'.repeat(64),
+    harness_version: '1', toolchain_version: null, protocol_fingerprint: 'b'.repeat(64),
+    resource_limits: { memory: '128m', cpus: '1', pids: 10, workspace: '64m' },
+  };
+  const fingerprint = computeEnvironmentFingerprint(environment);
+  const executionTelemetry = buildCrashTelemetryProjection({
+    run_id: runId, backend: environment.backend, sandbox_instance_id: 'vm', session_id: 's', domain_id: 'd',
+  });
+  const base = { problems: [{ id: 'A', max_points: 1 }], events: [{ type: 'run_started', elapsed_ms: 0 }] };
+  await createRunFixture(root, { ...base, runId, fingerprint, executionTelemetry });
+  const progress = studioProgress.parse(await readRunProgress(root, runId));
+  assert.deepEqual(progress.environment_fingerprint, fingerprint);
+  assert.equal(progress.execution_telemetry.receipt.present, false);
+  assert.equal(progress.execution_telemetry.cpu.domain_run_ns.status, 'unavailable_crash');
+  assert.deepEqual(studioReplay.parse(await buildRunReplay(root, runId)).environment_fingerprint, fingerprint);
+  const same = await createRunFixture(root, { ...base, fingerprint });
+  await buildGhostRace(root, [runId, same.runId]);
+  for (const change of [null, { backend: 'docker' }, { abi_profile: 'other' }, { workspace_exec: true },
+    { topology: 'shared_vm_multi_domain' }, { kernel_sha: 'sha256:' + 'c'.repeat(64) }]) {
+    const other = await createRunFixture(root, {
+      ...base, fingerprint: change ? computeEnvironmentFingerprint({ ...environment, ...change }) : undefined,
+    });
+    await assert.rejects(buildGhostRace(root, [runId, other.runId]), /Execution environment mismatch/);
+  }
 });

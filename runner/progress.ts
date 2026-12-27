@@ -1812,7 +1812,6 @@ export async function readRunProgress(
     recent_activity: state.recentActivities,
     telemetry: state.telemetry,
     ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
-    ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
     ...(state.meta.execution_telemetry ? { execution_telemetry: state.meta.execution_telemetry } : {}),
   });
 }
@@ -2022,6 +2021,7 @@ export async function buildRunReplay(
     submissions: state.submissions,
     frames: state.frames,
     telemetry: state.telemetry,
+    ...(state.meta.environment_fingerprint ? { environment_fingerprint: state.meta.environment_fingerprint } : {}),
     ...(state.sessionSummaries !== undefined ? { session_summaries: state.sessionSummaries } : {}),
   });
 }

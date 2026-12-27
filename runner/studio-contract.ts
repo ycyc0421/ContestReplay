@@ -1,23 +1,13 @@
 import { z } from 'zod';
-const environmentFingerprintV1Schema = z.record(z.string(), z.unknown());
-const telemetryProjectionV1Schema = z.record(z.string(), z.unknown());
-const executionConfigSchema = z.union([
-  z.strictObject({ backend: z.literal('docker') }),
-  z.strictObject({
-    backend: z.literal('vexelos-vm'), workspace_exec: z.boolean().optional(), socket_path: z.string().optional(),
-    kernel_sha: z.string().optional(), rootfs_sha: z.string().optional(), backend_version: z.string().optional(),
-    harness_version: z.string().optional(), toolchain_version: z.string().optional(),
-    topology: z.enum(['vm_1to1', 'shared_vm_multi_domain']).default('vm_1to1'), bin_path: z.string().optional(),
-    session_memory: z.string().optional(), managed: z.record(z.string(), z.unknown()).optional(),
-  }),
-]);
+import { executionSpecSchema as executionConfigSchema } from './executor/execution-spec.js';
+import { environmentFingerprintV1Schema } from './executor/environment.js';
+import { telemetryProjectionV1Schema } from './executor/telemetry.js';
+
 export { executionConfigSchema };
-export type TelemetryMetric = { status: 'ok' | 'absent' | 'unknown' | 'unavailable_crash'; value: number | string | boolean | null; unit: string; trust_level: string };
-export type TelemetryProjectionV1 = {
-  schema_version: 1; identity: { backend: string };
-  wall_clock: Record<string, TelemetryMetric>; model: Record<string, TelemetryMetric>; cpu: Record<string, TelemetryMetric>;
-  resources: Record<string, TelemetryMetric>; security: Record<string, TelemetryMetric>; receipt: Record<string, TelemetryMetric>; tools?: Record<string, TelemetryMetric>; guest_diag?: Record<string, TelemetryMetric>;
-};
+export { environmentAntiMixingKey } from './executor/environment.js';
+export type ExecutionConfig = z.infer<typeof executionConfigSchema>;
+export type TelemetryMetric = import('./executor/telemetry.js').MetricSample<number | string | boolean>;
+export type { TelemetryProjectionV1 } from './executor/telemetry.js';
 
 const nonNegInt = z.number().int().nonnegative();
 const nonNegNum = z.number().nonnegative();
@@ -232,6 +222,7 @@ export const batchesResponseSchema = z.strictObject({
   busy: z.boolean(),
 });
 export const planJobSummarySchema = z.strictObject({
+  image: z.string().optional(),
   agent_id: z.string(),
   agent_name: z.string().optional(),
   agent_revision: z.string(),
@@ -680,6 +671,7 @@ export const runReplaySchema = z.strictObject({
   submissions: z.array(replaySubmissionSchema),
   frames: z.array(replayFrameSchema),
   telemetry: runProgressTelemetrySchema,
+  environment_fingerprint: environmentFingerprintV1Schema.optional(),
   session_summaries: z.array(sessionSummarySchema).optional(),
 });
 export const projectedProblemSchema = z.strictObject({

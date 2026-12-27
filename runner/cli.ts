@@ -5,7 +5,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ConnectionError, Connections, createConnectionSchema, rotateConnectionSchema } from './connections.js';
 import { loadAgent, loadContest, modelKey } from './config.js';
-import { makePlan, planFromFile, planSchema, readJson } from './plan.js';
+import { makePlan, planSchema, readJson } from './plan.js';
 import { saveAgent, saveAgentManifest, saveContest, codeforcesContest } from './author.js';
 import { agentKind, FieldError } from './agent-manifest.js';
 import { harness, harnessKind } from './harnesses.js';
@@ -30,7 +30,8 @@ import { PushDispatcher, PushTargetError, PushTargets, pushAuthModeSchema } from
 import { toBatchSpec, toChunkedBatchSpecs, WorkspaceIndex } from './sqlite-index.js';
 import { serveWorkbenchMcp } from './mcp-server.js';
 import { DoctorPathError, redact, vexelDoctor } from './vexel-doctor.js';
-import { executionSpecSchema } from './executor/supervisor.js';
+import { executionSpecSchema } from './executor/execution-spec.js';
+import { canonical } from './serialization.js';
 
 const usage = `Usage:
   cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--out <dir>] [--json]
@@ -189,7 +190,7 @@ async function readAutomationJson(filePath: string): Promise<unknown> {
     throw error;
   }
 }
-async function parseExecutionOption(raw: string | undefined, executor: string | undefined): Promise<unknown> {
+async function parseExecutionOption(raw: string | undefined, executor: string | undefined) {
   if (raw === undefined && executor === undefined) return undefined;
   if (raw !== undefined && !raw.trim()) throw new CliError('--execution requires a JSON object or file', 3, 'validation_error');
   if (executor !== undefined && !executor.trim()) throw new CliError('--executor requires docker or vexelos', 3, 'validation_error');
@@ -246,8 +247,8 @@ async function main(args: string[]) {
       const file = position(positionals)!;
       if (!values.agent || values.out === '') throw new CliError(usage, 3, 'validation_error');
       const root = workdir(values.out);
-      await modelKey(await loadAgent(values.agent));
       const execution = await parseExecutionOption(values.execution, values.executor);
+      await modelKey(await loadAgent(values.agent));
       const plan = await makePlan({ schema_version: 1, agents: [values.agent], contests: [file], ...(execution ? { execution } : {}) }, process.cwd());
       const { id: batchId } = await enqueue(root, plan);
       const pushDispatcher = new PushDispatcher(new PushTargets());
@@ -391,11 +392,12 @@ async function main(args: string[]) {
       const execution = await parseExecutionOption(values.execution, values.executor);
       const rawSpec = await readJson(ref);
       if (!rawSpec || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) throw new CliError('Batch spec must be a non-empty JSON object', 3, 'validation_error');
-      if (execution && (rawSpec as Record<string, unknown>).execution !== undefined &&
-          JSON.stringify((rawSpec as Record<string, unknown>).execution) !== JSON.stringify(execution)) {
+      const locked = 'execution' in rawSpec ? executionSpecSchema.safeParse(rawSpec.execution) : undefined;
+      if (locked && !locked.success) throw new CliError('Invalid locked batch execution configuration', 3, 'validation_error');
+      if (execution && locked && canonical(locked.data) !== canonical(execution)) {
         throw new CliError('CLI execution conflicts with the locked batch spec', 3, 'validation_error');
       }
-      const plan = await makePlan(execution ? { ...(rawSpec as Record<string, unknown>), execution } : rawSpec, dirname(resolve(ref)));
+      const plan = await makePlan(execution ? { ...rawSpec, execution } : rawSpec, dirname(resolve(ref)));
       if (values.out) await writeFile(values.out, JSON.stringify(plan, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       if (!values.out || values.json) print(plan);
       else console.log(`${plan.jobs.length} job(s) → ${values.out}`);
@@ -411,8 +413,8 @@ async function main(args: string[]) {
         const rawPlan = planSchema.parse(await readJson(ref));
         const execution = await parseExecutionOption(values.execution, values.executor);
         if (execution) {
-          const wanted = JSON.stringify(execution);
-          if (rawPlan.jobs.some(job => JSON.stringify(job.execution ?? { backend: 'docker' }) !== wanted)) {
+          const wanted = canonical(execution);
+          if (rawPlan.jobs.some(job => canonical(job.execution ?? { backend: 'docker' }) !== wanted)) {
             throw new CliError('Execution differs from the locked plan; run cr batch plan --execution again', 3, 'validation_error');
           }
         }
