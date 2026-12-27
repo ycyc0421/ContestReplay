@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
+import { compare, driver, markdown } from './compare.js';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -34,6 +35,7 @@ import { executionSpecSchema } from './executor/execution-spec.js';
 import { canonical } from './serialization.js';
 
 const usage = `Usage:
+  cr bench compare <controls.json> --driver <executable> [--out <dir>] [--json]
   cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--execution <json-file-or-inline>] [--executor docker|vexelos] [--out <dir>] [--json]
   cr contest init <contest.json> --pdf <relative-path> --answers <relative-path> [--id <id>] [--title <title>]
   cr contest import-codeforces <contest.json> --contest <number> --pdf <path> --handle <handle> --languages <json>
@@ -240,6 +242,21 @@ async function main(args: string[]) {
     if (!group || args.includes('--help') || args.includes('-h') ||
         (args.length === 1 && ['bench', 'batch', 'run', 'contest', 'agent', 'connection', 'provider', 'schema', 'oj-account', 'push-target', 'vexel'].includes(group))) {
       console.log(usage); return 0;
+    }
+    if (group === 'bench' && command === 'compare') {
+      const { positionals, values } = parseArgs({ args: rest, allowPositionals: true, options: { driver: str, out: str, json: bool } });
+      if (!values.driver || values.out === '') throw new CliError(usage, 3, 'validation_error');
+      const controls = await readJson(position(positionals)!);
+      const out = values.out ?? 'runs/cross-backend';
+      await mkdir(dirname(out), { recursive: true });
+      await mkdir(out, { mode: 0o700 });
+      const executable = resolve(values.driver);
+      const report = await compare(controls, driver(executable));
+      await writeFile(join(out, 'comparison.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      await writeFile(join(out, 'comparison.md'), markdown(report), { flag: 'wx', mode: 0o600 });
+      if (values.json) print(report);
+      else console.log(`${report.cells.length} cells → ${out}`);
+      return 0;
     }
     if (group === 'bench' && command === 'run') {
       if (!rest.length) throw new CliError(usage, 3, 'validation_error');
