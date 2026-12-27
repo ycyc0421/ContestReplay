@@ -174,6 +174,7 @@ export async function runBench(inputs: Inputs, opts: {
   executor?: ExecutorV1;
   execution?: ExecutionSpec;
   brokerInfer?: BrokerModelInfer;
+  replayModel?: ReturnType<typeof import('./replay-model.js').createReplayModel>;
   ojAccounts?: OjAccounts;
   ojPool?: OjAccountPool;
   onStart?: (id: string, directory: string) => void;
@@ -184,6 +185,10 @@ export async function runBench(inputs: Inputs, opts: {
   const supervisor = new Supervisor(directory, runId, opts.execution, opts.executor, opts.onLifecycleState);
   const { executor, transition: transitionLifecycle, execution } = supervisor;
   const vm = execution.backend === 'vexelos-vm' ? execution : undefined;
+  if (opts.replayModel && (opts.brokerInfer || opts.infer || (!vm && inputs.profile.harness !== 'codex'))) {
+    throw new Error('Model replay requires an exclusive Codex or broker relay');
+  }
+  const protocolId = vm ? 'broker-fd-v1' : inputs.profile.harness === 'codex' ? 'codex-pdf-pages-mcp' : protocol.id;
   if (vm && vm.rootfs_sha !== opts.image) throw new Error('VexelOS image mismatch');
   const presetName = resolveProtocolPreset(inputs.contest.rules);
   const preset = protocolForPreset(presetName);
@@ -211,7 +216,7 @@ export async function runBench(inputs: Inputs, opts: {
     contest_title: inputs.contest.title, contest_revision: inputs.contestRevision,
     problems: inputs.contest.problems.map(({ id, max_points }) => ({ id, max_points })),
     ...(effectivePointsKnown !== undefined ? { points_known: effectivePointsKnown } : {}),
-    protocol_id: vm ? 'broker-fd-v1' : inputs.profile.harness === 'codex' ? 'codex-pdf-pages-mcp' : protocol.id, protocol_version: 2,
+    protocol_id: opts.replayModel?.offline ? `${protocolId}-replay-v1` : protocolId, protocol_version: 2,
     protocol_preset: presetName, scoring_mode: scoringMode,
     protocol_sha256: effectiveProtocolDigest, rules: inputs.contest.rules,
     agent_id: inputs.agent.agent_id,
@@ -233,7 +238,8 @@ export async function runBench(inputs: Inputs, opts: {
       : {}),
     sandbox: { runtime: execution.backend, image: opts.image, resources: sandboxResources },
     model: {
-      model: inputs.profile.model, api: vm ? 'chat/completions' : inputs.profile.api, base_url: inputs.profile.base_url,
+      model: inputs.profile.model, api: inputs.profile.api, base_url: inputs.profile.base_url,
+      ...(opts.replayModel?.offline && { replay: true }),
       vendor: inputs.vendor, model_family_id: inputs.profile.model_family_id,
       speed_tier: inputs.speedTier,
       ...(inputs.profile.harness === 'codex'
@@ -358,7 +364,7 @@ export async function runBench(inputs: Inputs, opts: {
     opts.signal.throwIfAborted();
     const limits = inputs.contest.rules;
     if (vm || inputs.profile.harness === 'codex') {
-      if (!opts.key && !(vm && opts.brokerInfer)) throw new RunFailure('missing_model_key');
+      if (!opts.key && !opts.replayModel?.offline && !(vm && opts.brokerInfer)) throw new RunFailure('missing_model_key');
       let judge: AnyProgramJudge | undefined = opts.programJudge;
       if (!judge && inputs.contest.judge.kind !== 'local') {
         const backend = inputs.contest.judge;
@@ -398,7 +404,8 @@ export async function runBench(inputs: Inputs, opts: {
     }
     if (vm) {
       const infer = opts.brokerInfer ?? createBrokerRelayInfer({
-        baseUrl: inputs.profile.base_url, apiKey: opts.key!, model: inputs.profile.model, timeoutMs: preset.requestTimeoutMs,
+        baseUrl: inputs.profile.base_url, apiKey: opts.key ?? '', model: inputs.profile.model, timeoutMs: preset.requestTimeoutMs,
+        api: inputs.profile.api, fetchImpl: opts.replayModel?.fetchImpl,
       });
       transitionLifecycle('preparing');
       const prepared = await executor.prepare({
@@ -443,6 +450,7 @@ export async function runBench(inputs: Inputs, opts: {
           : { status: 'void' as const, reason: 'sandbox_exited' }),
       ]);
       executionEndPerf = supervisor.now();
+      bound.stopInference();
       bound.match.close();
       transitionLifecycle('settling', handle);
       reason = outcome.reason;
@@ -462,7 +470,7 @@ export async function runBench(inputs: Inputs, opts: {
       }
       status = outcome.status;
     } else if (inputs.profile.harness === 'codex') {
-      if (!opts.key) throw new RunFailure('missing_model_key');
+      if (!opts.key && !opts.replayModel?.offline) throw new RunFailure('missing_model_key');
       const judge = activeJudge;
       const input = join(stage, 'input');
       await mkdir(input, { mode: 0o755 });
@@ -484,7 +492,8 @@ export async function runBench(inputs: Inputs, opts: {
         onFault: () => endRun('judge_error'),
       }));
       closeChannels = await serveContestChannels({
-        dir: channels, profile: inputs.profile, native: inputs.native, key: opts.key, signal: stopped,
+        dir: channels, profile: inputs.profile, native: inputs.native, key: opts.key ?? '', signal: stopped,
+        fetchImpl: opts.replayModel?.fetchImpl,
         maxTurns: preset.maxTurns, requestTimeoutMs: preset.requestTimeoutMs, maxRequestBytes: preset.maxRequestBytes,
         sessionArchive: {
           dir: join(directory, 'session'),
@@ -690,6 +699,8 @@ export async function runBench(inputs: Inputs, opts: {
     }
     else reason = error instanceof RunFailure ? error.message : !started ? 'sandbox_start_failed' : 'runner_error';
   } finally {
+    const hostBroker = broker as HostBrokerHandle | undefined;
+    hostBroker?.stopInference();
     contestMatch?.close();
     closeChannels?.stopInference();
     cleanup.abort();
@@ -740,6 +751,14 @@ export async function runBench(inputs: Inputs, opts: {
     }
     try { await closeChannels?.(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'relay_cleanup_failed'; }
+    await hostBroker?.drainRequests();
+    if (status === 'completed' && opts.replayModel?.offline) {
+      try { opts.replayModel.assertComplete(); }
+      catch { status = 'void'; reason = 'model_request_failed'; }
+    }
+    if (opts.replayModel?.firstMismatch) {
+      event({ type: 'model_replay_mismatch', ...opts.replayModel.firstMismatch });
+    }
     try { await client?.close(); await mcp?.close(); }
     catch { status = 'void'; if (!sandboxCleanupFailed) reason = 'mcp_cleanup_failed'; }
     if (isCodex && sandboxCleanupFailed) {
@@ -765,7 +784,6 @@ export async function runBench(inputs: Inputs, opts: {
       }
       if (!broker) await contestMatch.dispose();
     }
-    const hostBroker = broker as HostBrokerHandle | undefined;
     await hostBroker?.close();
     try { await ownedJudge?.dispose?.(); } catch { /* ignore dispose errors */ }
     ojLease?.release();

@@ -80,6 +80,8 @@ flowchart TD
 
 ### Phase 3-C：原版 Harness 接入与确定性回放模型中继（对齐 VexelOS M4-B）
 
+**宿主接入进度**：已提供 [录制/回放与 broker-fd-v1 接入契约](replay-model.md)。原版 CLI 与域内代理、跨后端判题和回执对账仍待联合验收。
+
 - **范围**：
   1. **统一宿主模型中继**：将当前 Docker Codex 路径的 `responses` / `chat-completions` / `anthropic-messages` 协议中继能力复用到 `broker-fd` / VexelOS 路径，完整支持流式事件、函数工具调用、取消与精确 Token 用量核算；API Key 严禁进入 Guest；
   2. **确定性离线模型回放服务器（`runner/replay-model.ts`）**：按请求规范摘要（`sha256(model, messages, tools)`）命中预录制响应并复现可控到达延迟（`delay_ms`），分歧时立即 fail-closed 记录首个不匹配请求——支撑零成本、高可复现的 1/2/4/8 并发跨后端对照实验；

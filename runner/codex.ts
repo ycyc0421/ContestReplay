@@ -120,7 +120,7 @@ export function resolveRelayTarget(baseUrl: string, reqUrl: string, api?: string
   }
   return { target, subpath: normalizedSubpath };
 }
-function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: string, subpath: InferenceRoute): Record<string, string> {
+export function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: string, subpath: InferenceRoute): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [rawName, rawValue] of Object.entries(incoming)) {
     if (rawValue === undefined) continue;
@@ -134,15 +134,20 @@ function forwardHeaders(incoming: IncomingHttpHeaders, key: string, api: string,
   if (api === 'anthropic-messages' || subpath === '/messages') headers['x-api-key'] = key;
   return headers;
 }
-function inspectNestedFilesAndImages(obj: unknown, depth = 0) {
+const stringArgument = z.strictObject({ type: z.literal('string'), description: z.string().optional() });
+type InspectionContext = 'data' | 'tools' | 'schema' | 'properties';
+function inspectNestedFilesAndImages(obj: unknown, depth = 0, context: InspectionContext = 'data') {
   if (depth > 30) throw new Error('Request nesting exceeds limit');
   if (!obj || typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
-    for (const item of obj) inspectNestedFilesAndImages(item, depth + 1);
+    for (const item of obj) inspectNestedFilesAndImages(item, depth + 1, context);
     return;
   }
   const rec = obj as Record<string, unknown>;
   for (const [key, value] of Object.entries(rec)) {
+    // Codex declares these string arguments in nested tool schemas.
+    if (context === 'properties' && (key === 'audio_url' || key === 'image_url') &&
+        stringArgument.safeParse(value).success) continue;
     if (['file_url', 'file_id', 'document_url', 'audio_url', 'video_url'].includes(key)) {
       throw new Error('Remote files are not allowed');
     }
@@ -162,7 +167,11 @@ function inspectNestedFilesAndImages(obj: unknown, depth = 0) {
         throw new Error('Remote files are not allowed');
       }
     }
-    inspectNestedFilesAndImages(value, depth + 1);
+    let child: InspectionContext = context;
+    if (context === 'tools' && key === 'parameters') child = 'schema';
+    if (context === 'schema' && key === 'properties') child = 'properties';
+    if (context === 'properties') child = 'schema';
+    inspectNestedFilesAndImages(value, depth + 1, child);
   }
 }
 function validateResponsesTools(toolsRaw: unknown) {
@@ -186,6 +195,8 @@ export function checkModelRequest(body: Record<string, unknown>, model: string) 
   }
   validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
+  inspectNestedFilesAndImages(body.system);
+  inspectNestedFilesAndImages(body.tools, 0, 'tools');
   return { ...body, store: false };
 }
 export function checkResponsesCompactRequest(body: Record<string, unknown>, model: string) {
@@ -198,6 +209,8 @@ export function checkResponsesCompactRequest(body: Record<string, unknown>, mode
   }
   if (body.tools !== undefined) validateResponsesTools(body.tools);
   inspectNestedFilesAndImages(body.input);
+  inspectNestedFilesAndImages(body.system);
+  inspectNestedFilesAndImages(body.tools, 0, 'tools');
   const sanitized = { ...body };
   delete sanitized.store;
   delete sanitized.service_tier;
@@ -439,9 +452,12 @@ function createSessionReceiver(opts: {
   };
 }
 
+const MAX_OBSERVATION_BYTES = 32 * 1024 * 1024;
+
 export type ContestChannelsHandle = (() => Promise<void>) & { stopInference: () => void };
 
 export async function serveContestChannels(opts: { dir: string; profile: Antigravity; key: string; signal: AbortSignal;
+  fetchImpl?: typeof fetch;
   native?: NativeOverride; maxTurns?: number; requestTimeoutMs?: number; maxRequestBytes?: number;
   sessionArchive?: { dir: string; maxBytes?: number; onResult?: (result: SessionArchiveResult) => void };
   contest: Pick<ReturnType<typeof match>, 'submit' | 'status' | 'close'>; event: EventSink; finish: () => void; fault: (reason: string) => void }): Promise<ContestChannelsHandle> {
@@ -456,7 +472,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
   const inferenceSignal = AbortSignal.any([stop.signal, signal, inferenceStop.signal]);
   let calls = 0;
   let finished = false;
-  let inFlight = false;
+  let inFlight: Promise<void> | undefined;
   let peers = 0;
   const connections = new Set<Socket>();
   const track = (socket: Socket) => { connections.add(socket); socket.once('close', () => connections.delete(socket)); };
@@ -485,8 +501,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
       reject(429, 'Run model request limit reached');
       return;
     }
-    inFlight = true;
-    void (async () => {
+    inFlight = (async () => {
       const headers = forwardHeaders(req.headers, key, profile.api, resolved.subpath);
       let rawBody: Buffer;
       try { rawBody = await rawRequestBody(req, maxRequestBytes); }
@@ -558,10 +573,11 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
       const requestSignal = AbortSignal.any([inferenceSignal, disconnected.signal, AbortSignal.timeout(requestTimeoutMs)]);
       const startedAt = performance.now();
       let completed = false;
+      let observationOverflow = false;
       let ttftMs: number | undefined;
       let upstreamStatus: number | undefined;
       try {
-        const upstream = await fetch(resolved.target, {
+        const upstream = await (opts.fetchImpl ?? fetch)(resolved.target, {
           method, headers, body: new Uint8Array(outgoingBody),
           redirect: 'error', signal: requestSignal,
         });
@@ -578,6 +594,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
         // Preserve the streaming wire protocol; retain only identity, usage, and timing metadata.
         const reader = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
         const decoder = new TextDecoder(); let line = ''; let observed = false;
+        const streaming = type.split(';')[0]?.trim().toLowerCase() === 'text/event-stream';
         const observe = (text: string) => {
           const trimmed = text.trim();
           if (!trimmed || trimmed === '[DONE]') return;
@@ -591,15 +608,20 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
             if (isResponsesRoute && typeof value.model === 'string' && value.model !== profile.model && /^gpt-.*-\d{4}-\d{2}-\d{2}$/.test(profile.model)) {
               opts.fault('unexpected_model');
             }
-            if (record.type === 'response.completed' || record.object === 'response' || record.object === 'response.compaction') {
-              completed = true;
-              if (value.usage) event({ type: 'model_usage', turn, usage: value.usage });
-            } else if (record.object === 'chat.completion') {
-              completed = true;
-              if (record.usage) event({ type: 'model_usage', turn, usage: record.usage });
-            } else if (record.object === 'chat.completion.chunk') {
+            if (isResponsesRoute) {
+              const done = resolved.subpath === '/responses/compact'
+                ? record.object === 'response.compaction'
+                : streaming ? record.type === 'response.completed' : record.status === 'completed';
+              if (done) {
+                completed = true;
+                if (value.usage) event({ type: 'model_usage', turn, usage: value.usage });
+              }
+            } else if (resolved.subpath === '/chat/completions') {
               const choices = Array.isArray(record.choices) ? record.choices as Record<string, unknown>[] : [];
               if (choices.some(c => c && typeof c.finish_reason === 'string' && c.finish_reason)) completed = true;
+              if (record.usage) event({ type: 'model_usage', turn, usage: record.usage });
+            } else if (record.type === 'message' && record.stop_reason) {
+              completed = true;
               if (record.usage) event({ type: 'model_usage', turn, usage: record.usage });
             } else if (record.type === 'message_start') {
               if (value.usage) event({ type: 'model_usage', turn, usage: value.usage });
@@ -611,37 +633,46 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
             if (['response.failed', 'error'].includes(String(record.type))) opts.fault('model_request_failed');
           } catch { /* non-data SSE line */ }
         };
-        if (type.includes('text/event-stream')) {
-          reader.on('data', (chunk: Buffer) => {
-            if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
-            line += decoder.decode(chunk, { stream: true });
-            const lines = line.split('\n'); line = lines.pop() ?? '';
-            if (line.length > 1_000_000) line = '';
-            for (const rawL of lines) {
-              const l = rawL.replace(/\r$/, '');
-              if (l.startsWith('data:')) observe(l.slice(5));
+        let bufferedBytes = 0;
+        const observeLine = () => {
+          if (!streaming) observe(line);
+          else if (line.startsWith('data:')) observe(line.slice(5));
+          line = '';
+          bufferedBytes = 0;
+        };
+        reader.on('data', (chunk: Buffer) => {
+          if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+          let start = 0;
+          while (start < chunk.length) {
+            const newline = streaming ? chunk.indexOf(10, start) : -1;
+            const end = newline < 0 ? chunk.length : newline;
+            bufferedBytes += end - start;
+            if (bufferedBytes > MAX_OBSERVATION_BYTES) {
+              observationOverflow = true;
+              reader.destroy(new Error('Model response observation limit exceeded'));
+              return;
             }
-          });
-          reader.once('end', () => {
-            const tail = (line + decoder.decode()).replace(/\r$/, '');
-            if (tail.startsWith('data:')) observe(tail.slice(5));
-          });
-        } else {
-          reader.on('data', (chunk: Buffer) => {
-            if (ttftMs === undefined) ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
-            if (line.length <= 1_000_000) line += decoder.decode(chunk, { stream: true });
-          });
-          reader.once('end', () => observe(line + decoder.decode()));
-        }
+            line += decoder.decode(chunk.subarray(start, end), { stream: newline < 0 });
+            if (newline >= 0) observeLine();
+            start = end + 1;
+          }
+        });
+        reader.once('end', () => {
+          line += decoder.decode();
+          observeLine();
+        });
         await pipeline(reader, res, { signal: requestSignal });
+        if (opts.fetchImpl && !completed && !inferenceSignal.aborted) opts.fault('model_request_failed');
         event({ type: 'model_timing', turn, method, path: resolved.subpath, status: upstream.status, ttft_ms: ttftMs ?? headersMs, duration_ms: Math.max(0, Math.round(performance.now() - startedAt)) });
       } catch {
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
         event({ type: 'model_timing', turn, method, path: resolved.subpath, status: upstreamStatus ?? null, ttft_ms: ttftMs ?? durationMs, duration_ms: durationMs });
-        if (!inferenceSignal.aborted && !finished && !(completed && disconnected.signal.aborted)) opts.fault('model_request_failed');
+        if (observationOverflow || (!inferenceSignal.aborted && !finished && !(completed && disconnected.signal.aborted))) {
+          opts.fault('model_request_failed');
+        }
         reject(502, 'Upstream transport failed');
       }
-    })().finally(() => { inFlight = false; }).catch(() => res.destroy());
+    })().finally(() => { inFlight = undefined; }).catch(() => { res.destroy(); });
   });
   relay.on('connection', track);
   const mcp = socketServer(socket => {
@@ -680,6 +711,7 @@ export async function serveContestChannels(opts: { dir: string; profile: Antigra
     stop.abort();
     await sessionReceiver?.finalize();
     for (const connection of connections) connection.destroy();
+    await inFlight;
     await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
   }) as ContestChannelsHandle;
   close.stopInference = () => { finished = true; inferenceStop.abort(); };

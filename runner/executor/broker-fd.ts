@@ -7,6 +7,9 @@ import { performance } from 'node:perf_hooks';
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { z } from 'zod';
+import { checkChatOrMessagesRequest, checkModelRequest, forwardHeaders, resolveRelayTarget } from '../codex.js';
+import { responsesServiceTier } from '../harnesses.js';
+import { decodeModelResponse, UnexpectedModelError } from '../model-response.js';
 import { agentRevision, type Inputs } from '../config.js';
 import type { EventSink } from '../contest.js';
 import { credentialJson, redactCredentialStream } from '../credential-redaction.js';
@@ -190,6 +193,10 @@ const sessionInitParamsSchema = z.object({
 }).strip();
 
 const modelInferParamsSchema = z.strictObject({
+  system: z.union([z.string(), z.array(z.record(z.string(), z.unknown()))]).optional(),
+  instructions: z.string().optional(),
+  tools: z.array(z.unknown()).max(256).optional(),
+  stream: z.boolean().optional(),
   messages: z.array(z.unknown()).min(1).max(1024),
   max_output_tokens: z.number().int().positive().max(1_000_000).optional(),
   temperature: z.number().finite().min(0).max(2).optional(),
@@ -227,9 +234,13 @@ const diagEventParamsSchema = z.strictObject({
 // --- Model Inference Callback & Host-Credentialed Relay ---
 
 export interface BrokerModelInferRequest {
+  tools?: unknown[];
+  stream?: boolean;
   turn: number;
   model: string;
   messages: unknown[];
+  system?: string | Record<string, unknown>[];
+  instructions?: string;
   locked_max_output_tokens: number;
   locked_temperature?: number;
   locked_reasoning_effort?: string;
@@ -237,6 +248,7 @@ export interface BrokerModelInferRequest {
 }
 
 export interface BrokerModelInferResult {
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[];
   model: string;
   text: string;
   finish_reason: string;
@@ -261,53 +273,52 @@ export type BrokerModelInfer = (
  * Credentials stay strictly on the host and are never serialized to guest frames or logs.
  */
 export function createBrokerRelayInfer(opts: {
+  api?: string;
   baseUrl: string;
   apiKey: string;
   model: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): BrokerModelInfer {
-  const base = opts.baseUrl.replace(/\/+$/, '');
+  const api = opts.api ?? 'chat-completions';
+  const route = api === 'responses' ? '/responses' : api === 'anthropic-messages' ? '/messages' : '/chat/completions';
+  const { target } = resolveRelayTarget(opts.baseUrl, route, api);
   const fetchFn = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? protocol.requestTimeoutMs;
   return async (req, signal) => {
     const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    reqSignal.throwIfAborted();
+    if (req.model !== opts.model) throw new UnexpectedModelError();
+    const tier = responsesServiceTier(req.locked_service_tier);
+    if (route === '/messages' && (tier || req.locked_reasoning_effort)) throw new Error('Unsupported model settings');
     const body: Record<string, unknown> = {
       model: opts.model,
-      messages: req.messages,
-      max_tokens: req.locked_max_output_tokens,
+      ...(route === '/responses' ? { input: req.messages, max_output_tokens: req.locked_max_output_tokens }
+        : { messages: req.messages, max_tokens: req.locked_max_output_tokens }),
+      ...(req.system !== undefined && { system: req.system }),
+      ...(req.instructions !== undefined && { instructions: req.instructions }),
+      ...(req.tools && { tools: req.tools }),
+      ...(req.stream && { stream: true }),
+      ...(req.stream && route === '/chat/completions' && { stream_options: { include_usage: true } }),
       ...(req.locked_temperature !== undefined ? { temperature: req.locked_temperature } : {}),
-      ...(req.locked_reasoning_effort !== undefined ? { reasoning_effort: req.locked_reasoning_effort } : {}),
-      ...(req.locked_service_tier !== undefined ? { service_tier: req.locked_service_tier } : {}),
+      ...(req.locked_reasoning_effort && (route === '/responses' ? { reasoning: { effort: req.locked_reasoning_effort } } : { reasoning_effort: req.locked_reasoning_effort })),
     };
-    const response = await fetchFn(`${base}/chat/completions`, {
+    const checked = route === '/responses' ? checkModelRequest(body, opts.model) : checkChatOrMessagesRequest(body, opts.model, route);
+    if (tier) Object.assign(checked, { service_tier: tier });
+    const response = await fetchFn(target, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${opts.apiKey}`,
-      },
-      body: JSON.stringify(body),
+      headers: forwardHeaders(route === '/messages' ? { 'anthropic-version': '2023-06-01' } : {}, opts.apiKey, api, route),
+      body: JSON.stringify(checked),
       redirect: 'error',
       signal: reqSignal,
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       throw new Error(`Upstream model relay returned HTTP ${response.status}`);
     }
-    const payload = (await response.json()) as {
-      id?: string;
-      model?: string;
-      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
-      usage?: BrokerModelInferResult['usage'];
-    };
-    const choice = payload.choices?.[0];
-    return {
-      model: payload.model ?? opts.model,
-      text: typeof choice?.message?.content === 'string' ? choice.message.content : '',
-      finish_reason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : 'stop',
-      usage: payload.usage,
-      request_id: response.headers.get('x-request-id'),
-      response_id: payload.id ?? null,
-    };
+    const result = await decodeModelResponse(response, route, opts.model, reqSignal);
+    if (credentialJson(result, opts.apiKey) !== JSON.stringify(result)) throw new Error('Unsafe model response');
+    return result;
   };
 }
 
@@ -347,6 +358,8 @@ export interface HostBrokerHandle {
   readonly match: ReturnType<typeof match>;
   readonly terminal: Promise<{ status: 'completed' | 'void'; reason: string }>;
   hasProtocolError(): boolean;
+  stopInference(): void;
+  drainRequests(): Promise<void>;
   drainReadable(timeoutMs?: number): Promise<void>;
   stats(): HostBrokerStats;
   close(): Promise<void>;
@@ -630,7 +643,7 @@ export function attachHostBroker(
           });
           return;
         }
-        if (closedForWork || opts.signal.aborted) {
+        if (closedForWork || sessionAbort.signal.aborted || opts.signal.aborted) {
           await sendResponse(reqId, op, {
             ok: false,
             error: { code: 'contest_closed', message: 'Contest session is closed', retryable: false },
@@ -671,6 +684,10 @@ export function attachHostBroker(
               turn,
               model: profile.model,
               messages: parsed.data.messages,
+              system: parsed.data.system,
+              instructions: parsed.data.instructions,
+              ...(parsed.data.tools && { tools: parsed.data.tools }),
+              ...(parsed.data.stream && { stream: true }),
               // Host enforces locked parameters regardless of guest-requested overrides.
               locked_max_output_tokens: maxOutputTokens,
               ...(profile.harness === 'builtin-responses' ? { locked_temperature: profile.temperature } : {}),
@@ -686,14 +703,15 @@ export function attachHostBroker(
         } catch (err) {
           const durationMs = Math.max(0, Math.round(now() - turnStart));
           modelWaitMs += durationMs;
+          const code = err instanceof UnexpectedModelError ? err.code : 'model_request_failed';
           if (!opts.signal.aborted && !sessionAbort.signal.aborted && !closedForWork) {
-            endSession('void', 'model_request_failed');
+            endSession('void', code);
           }
           await sendResponse(reqId, op, {
             ok: false,
             error: {
-              code: 'model_request_failed',
-              message: 'Model inference failed',
+              code,
+              message: code === 'unexpected_model' ? 'Upstream returned unexpected model' : 'Model inference failed',
               retryable: false,
             },
           });
@@ -739,6 +757,7 @@ export function attachHostBroker(
             model: inferResult.model || profile.model,
             text: inferResult.text,
             finish_reason: inferResult.finish_reason,
+            ...(inferResult.tool_calls && { tool_calls: inferResult.tool_calls }),
             ...(inferResult.usage ? { usage: inferResult.usage } : {}),
             duration_ms: durationMs,
           },
@@ -1074,11 +1093,22 @@ export function attachHostBroker(
     else opts.deadlineSignal.addEventListener('abort', onDeadline, { once: true });
   }
 
+  // Stop inference immediately, but keep decoding trailing frames until EOF.
+  const stopInference = () => sessionAbort.abort();
+  const drainRequests = async () => {
+    closedForWork = true;
+    stopInference();
+    rejectAllPendingDeliveries(new Error('Broker closed before remote submission was delivered'));
+    await Promise.allSettled([...activeTasks, writeChain]);
+  };
+
   return {
     sessionId,
     match: contestMatch,
     terminal,
     hasProtocolError: () => protocolFailed,
+    stopInference,
+    drainRequests,
     async drainReadable(timeoutMs = 250) {
       if (readableFinished || protocolFailed || readable.readableEnded || readable.destroyed) return;
       await Promise.race([
@@ -1102,10 +1132,7 @@ export function attachHostBroker(
     async close() {
       opts.signal.removeEventListener('abort', onAbort);
       opts.deadlineSignal?.removeEventListener('abort', onDeadline);
-      closedForWork = true;
-      sessionAbort.abort();
-      rejectAllPendingDeliveries(new Error('Broker closed before remote submission was delivered'));
-      await Promise.allSettled([...activeTasks, writeChain]);
+      await drainRequests();
       diagRedactor.end();
       if (diagLineBuffer.trim().length > 0) {
         opts.onDiagLine?.(diagLineBuffer.trim());
@@ -1287,6 +1314,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
     status = outcome.status;
     reason = outcome.reason;
 
+    broker.stopInference();
     // Drain any already-queued bytes / EOF on readable before finalizing agent_ended,
     // so corrupt or truncated trailing frames from a guest exiting 0 always fail closed.
     if (reason === 'agent_ended' && !broker.hasProtocolError()) {
@@ -1316,6 +1344,7 @@ export async function runBrokerFdSession(opts: RunBrokerSessionOptions): Promise
       ]);
     }
 
+    await broker.drainRequests();
     if (status === 'completed' && !broker.hasProtocolError()) {
       const settleStart = performance.now();
       if (!broker.match.failed() && broker.match.hasPending()) event({ type: 'settling' });
