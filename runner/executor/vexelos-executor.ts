@@ -292,14 +292,16 @@ export class VexelOsExecutor implements ExecutorV1 {
       }
       const rawEnv = spec.env ?? {};
       if ('CR_BROKER_FD' in rawEnv) throw new Error('CR_BROKER_FD is host-managed and cannot be passed to VexelOS');
-      const envMap = new Map<string, string>(Object.entries(vexelGuestEnvSchema.parse(rawEnv)));
+      const envMap = new Map<string, string>();
+      for (const [key, value] of Object.entries(vexelGuestEnvSchema.parse(rawEnv))) {
+        if (value !== undefined) envMap.set(key, value);
+      }
       if (!envMap.get('HOME')) envMap.set('HOME', '/workspace');
       if (!envMap.get('TMPDIR')) envMap.set('TMPDIR', '/workspace/.tmp');
       for (const [key, value] of envMap) {
         if (value.includes('\0') || Buffer.byteLength(key + '=' + value) > 95) throw new Error('Invalid VexelOS environment value');
       }
-      const env = [...envMap.entries()]
-        .flatMap(([key, value]) => value ? [key + '=' + value] : []);
+      const env = [...envMap].map(([key, value]) => key + '=' + value);
       const attachments = spec.attachments ?? [];
       const files = [
         { name: 'problems.pdf', bytes: await readFile(spec.pdf_path, { signal }) },

@@ -6,7 +6,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import type { z } from 'zod';
 import { canonical } from '../serialization.js';
@@ -49,7 +48,7 @@ export async function waitForBroker(child: ChildProcess, config: ManagedVexelCon
   const output = child.stdout;
   if (!output) throw new Error('QEMU driver did not provide stdout for broker readiness');
   let prompt = 'iso_path' in config.managed && config.managed.com1_start_broker;
-  const input = prompt ? child.stdin : undefined;
+  const input = child.stdin;
   if (prompt && !input) throw new Error('QEMU driver did not provide stdin for legacy broker prompt');
   input?.on('error', () => input.destroy());
   let tail = '';
@@ -112,7 +111,17 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
     }
     await stage(managed.rootfs_path, join(directory, 'root.img'), config.rootfs_sha, signal);
     signal.throwIfAborted();
-    const child = await driver({ args, directory, socketPath, signal });
+    const boot = driver({ args, directory, socketPath, signal });
+    const child = 'then' in boot ? await boot : boot;
+    if (child.pid === undefined) {
+      // A synchronous spawn failure can still emit its error on the next tick.
+      child.once('error', () => {});
+      throw new Error('VM driver failed to spawn');
+    }
+    // An asynchronous driver may hand back a child after its close event.
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error('VM exited before driver returned');
+    }
     const emergency = () => {
       try { child.kill('SIGKILL'); } catch {}
       try { rmSync(directory, { recursive: true, force: true }); } catch {}
@@ -129,12 +138,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         resolve();
         onFailure();
       });
-      child.on('error', () => {
-        // A failed spawn has no process to reap. Kill errors on a live
-        // child, however, are never proof that the VM exited.
-        if (child.pid === undefined) resolve();
-        onFailure();
-      });
+      // Kill errors do not confirm exit. Only close releases the staging files.
+      child.on('error', onFailure);
     });
     return {
       socketPath, child,

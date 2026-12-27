@@ -789,3 +789,14 @@ test('failed cleanup lease rename still flushes run_ended and removes temporary 
   assert.equal(log.at(-1).reason, result.reason);
   assert.deepEqual((await readdir(result.directory)).filter(name => name.endsWith('.tmp')), []);
 });
+
+test('prepare skips undefined guest variables and preserves explicit HOME', async t => {
+  const { executor, connect } = await setup(t);
+  const peer = connect();
+  const env = { LANG: undefined, LC_ALL: undefined, HOME: '/workspace/custom', TMPDIR: undefined };
+  const pending = executor.prepare({ ...spec, env }, t.signal);
+  const guest = await peer;
+  await prepare(guest, 1n, { env: ['HOME=/workspace/custom'] });
+  const { handle } = await pending;
+  await Promise.all([executor.destroy(handle), destroy(guest)]);
+});

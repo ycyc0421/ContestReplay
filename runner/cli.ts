@@ -29,7 +29,7 @@ import { checkPdfLimits, inspectPdf, synthesizeTextContestPdf } from './pdf-synt
 import { PushDispatcher, PushTargetError, PushTargets, pushAuthModeSchema } from './push.js';
 import { toBatchSpec, toChunkedBatchSpecs, WorkspaceIndex } from './sqlite-index.js';
 import { serveWorkbenchMcp } from './mcp-server.js';
-import { redact, vexelDoctor } from './vexel-doctor.js';
+import { DoctorPathError, redact, vexelDoctor } from './vexel-doctor.js';
 
 const usage = `Usage:
   cr bench run <contest.json> --agent <agent.toml|agent.yaml|agent.json> [--out <dir>] [--json]
@@ -71,13 +71,17 @@ const usage = `Usage:
   cr push-target test <id> [--json]
   cr mcp [--workspace <dir>] [--base <dir>]
   cr studio [--workspace <dir>] [--port <number>]
-  cr vexel doctor [--json] [--share] [--staging-dir <absolute-path>] [--socket-path <absolute-path>] [--iso <path>] [--rootfs <path>]`;
+  cr vexel doctor [--json] [--share] [--staging-dir <absolute-path>] [--socket-path <absolute-path>]
+                  [--iso <absolute-path>] [--rootfs <absolute-path>]
+    Staging uses --staging-dir (managed.staging_dir for VM runs), then CR_VEXELOS_STAGING_DIR,
+    then the host temp directory. The default socket falls back to /tmp above 107 path bytes.
+    Guest defaults are HOME=/workspace and TMPDIR=/workspace/.tmp.
+    --share masks home paths and the local username in diagnostic data and errors.`;
 const str = { type: 'string' } as const;
 const multiStr = { type: 'string', multiple: true } as const;
 const bool = { type: 'boolean' } as const;
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const print = (data: unknown) => console.log(JSON.stringify(data, null, 2));
-const shareError = (message: string) => message.replace(/\/home\/[^/]+(?=\/|$)/g, '<private>').replace(/\/Users\/[^/]+(?=\/|$)/g, '<private>').replace(/\/var\/home\/[^/]+(?=\/|$)/g, '<private>').replace(/\/run\/user\/\d+(?=\/|$)/g, '<private>').replace(/\/root(?=\/|$)/g, '<private>');
 
 class CliError extends Error {
   constructor(message: string, readonly exitCode: 1 | 2 | 3 | 4 = 1, readonly code = 'error') {
@@ -137,7 +141,7 @@ function classifyCliError(error: unknown, started: boolean, structured: boolean)
       message: error.issues.map(iss => `${iss.path.join('.') || '(root)'}: ${iss.message}`).join('; '),
     };
   }
-  if (error instanceof FieldError) {
+  if (error instanceof FieldError || error instanceof DoctorPathError) {
     return { exitCode: 3, code: 'validation_error', message };
   }
   if (error instanceof ConnectionError || error instanceof OjAccountError || error instanceof PushTargetError) {
@@ -844,11 +848,32 @@ async function main(args: string[]) {
       return 0;
     }
     if (group === 'vexel' && command === 'doctor') {
-      const { positionals, values: v } = parseArgs({ args: rest, allowPositionals: true, options: { json: bool, share: bool, 'staging-dir': str, 'socket-path': str, iso: str, rootfs: str } });
+      const { positionals, values: v } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { json: bool, share: bool, 'staging-dir': str, 'socket-path': str, iso: str, rootfs: str },
+      });
       if (positionals.length) throw new CliError(usage, 3, 'validation_error');
-      for (const value of [v['staging-dir'], v['socket-path'], v.iso, v.rootfs]) if (value !== undefined && !value.trim()) throw new CliError('Option values must not be blank', 3, 'validation_error');
-      const report = await vexelDoctor({ stagingDir: v['staging-dir'], socketPath: v['socket-path'], isoPath: v.iso, rootfsPath: v.rootfs, share: v.share });
-      if (v.json) print(v.share ? JSON.parse(redact(JSON.stringify(report), true)) : report); else console.log(report.checks.map(c => (c.ok ? 'OK ' : 'FAIL ') + c.name + ': ' + c.detail + (!c.ok && c.remedy ? ' — ' + c.remedy : '')).join('\n'));
+      for (const value of [v['staging-dir'], v['socket-path'], v.iso, v.rootfs]) {
+        if (value !== undefined && !value.trim()) {
+          throw new CliError('Option values must not be blank', 3, 'validation_error');
+        }
+      }
+      const report = await vexelDoctor({
+        stagingDir: v['staging-dir'],
+        socketPath: v['socket-path'],
+        isoPath: v.iso,
+        rootfsPath: v.rootfs,
+        share: v.share,
+      });
+      if (v.json) {
+        print(report);
+      } else {
+        for (const check of report.checks) {
+          const remedy = !check.ok && check.remedy ? ' — ' + check.remedy : '';
+          console.log((check.ok ? 'OK ' : 'FAIL ') + check.name + ': ' + check.detail + remedy);
+        }
+      }
       return report.ok ? 0 : 1;
     }
     if (group === 'studio') {
@@ -862,10 +887,11 @@ async function main(args: string[]) {
     throw new CliError(usage, 3, 'validation_error');
   } catch (error) {
     const classified = classifyCliError(error, started, wantsJson || isAutomationCommand);
+    const message = redact(classified.message, group === 'vexel' && command === 'doctor' && args.includes('--share'));
     if (wantsJson && !isMcp) {
-      print({ ok: false, error: classified.message, code: classified.code });
+      print({ ok: false, error: message, code: classified.code });
     } else {
-      console.error(args.includes('--share') ? redact(classified.message, true) : classified.message);
+      console.error(message);
     }
     return classified.exitCode;
   }
