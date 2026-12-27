@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { commitLease, storedLease } from '../queue-state.js';
 import { z } from 'zod';
 import { agentRevision, sha256 } from '../config.js';
 import { canonical } from '../serialization.js';
@@ -43,7 +44,7 @@ const leaseSchema = z.strictObject({
   execution: executionSpecSchema, handle: executionHandleSchema.optional(),
   updated_at: z.iso.datetime(),
 });
-type Lease = z.infer<typeof leaseSchema>;
+export type Lease = z.infer<typeof leaseSchema>;
 
 function persist(directory: string, lease: Lease) {
   const tmp = join(directory, randomUUID() + '.tmp');
@@ -73,6 +74,7 @@ export class Supervisor {
   readonly executor: ExecutorV1;
   readonly execution: ExecutionSpec;
   private state: LifecycleState = 'queued';
+  private lease?: Lease;
   private handle?: ExecutionHandle;
   private cancellation?: Promise<void>;
 
@@ -95,6 +97,8 @@ export class Supervisor {
       handle: handle ?? this.handle, updated_at: new Date().toISOString(),
     });
     try {
+      commitLease(dirname(this.directory), this.lease, lease);
+      this.lease = lease;
       persist(this.directory, lease);
     } catch (error) {
       if (state === 'cleanup_pending') throw new SandboxCleanupError(error);
@@ -129,8 +133,9 @@ export async function recoverExecution(root: string, runId: string, execution: E
                                        signal: AbortSignal, injected?: ExecutorV1) {
   const directory = join(root, runId);
   let lease: Lease | undefined;
+  const stored = storedLease(root, runId);
   try {
-    lease = leaseSchema.parse(JSON.parse(await readFile(join(directory, 'execution-lease.json'), 'utf8')));
+    lease = leaseSchema.parse(stored ?? JSON.parse(await readFile(join(directory, 'execution-lease.json'), 'utf8')));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SandboxCleanupError(error);
   }
@@ -139,6 +144,7 @@ export async function recoverExecution(root: string, runId: string, execution: E
       (lease.handle && lease.handle.run_id !== runId))) {
     throw new SandboxCleanupError(new Error('Lease identity mismatch'));
   }
+  if (!stored && lease) commitLease(root, undefined, lease);
   if (lease?.state === 'terminal') return;
   if (expected.backend === 'vexelos-vm') {
     // No lease means the previous owner never entered Prepare.
@@ -155,5 +161,9 @@ export async function recoverExecution(root: string, runId: string, execution: E
       (record.status === 'alive' && !record.cleaned)) {
     throw new SandboxCleanupError(new Error('Unconfirmed cleanup for ' + runId));
   }
-  if (lease) persist(directory, { ...lease, state: 'terminal', updated_at: new Date().toISOString() });
+  if (lease) {
+    const terminal: Lease = { ...lease, state: 'terminal', updated_at: new Date().toISOString() };
+    commitLease(root, lease, terminal);
+    persist(directory, terminal);
+  }
 }

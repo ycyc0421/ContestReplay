@@ -922,7 +922,7 @@ test('parallel dispatch regressions: sibling drain before flock release, default
   assert.equal(hugeHook.body.jobs, undefined, 'Oversized >1000-job batch.completed must omit jobs array');
 });
 
-test('final polish regressions: 5000-job batch persistence & oversized rejection, aborted sibling interrupted status, CF language canonicalization & pre-network check, account_id+handle & drift check, legacy Accepted normalization', async t => {
+test('final polish regressions: 5000-job batch persistence beyond legacy size limit, aborted sibling interrupted status, CF language canonicalization & pre-network check, account_id+handle & drift check, legacy Accepted normalization', async t => {
   const dir = await makeTempDir('cr-final-polish-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const runsRoot = join(dir, 'runs');
@@ -961,13 +961,12 @@ test('final polish regressions: 5000-job batch persistence & oversized rejection
     jobs: jobs5000,
   });
   const batch5000 = await enqueue(runsRoot, plan5000, { concurrency: 4 });
-  const batchFileBytes = (await readFile(join(runsRoot, '.batches', `${batch5000.id}.json`))).length;
+  const batchFileBytes = Buffer.byteLength(JSON.stringify(batch5000));
   assert.ok(batchFileBytes < MAX_BATCH_BYTES, '5000-job batch must stay under MAX_BATCH_BYTES');
   const listed = await listBatches(runsRoot);
   assert.equal(listed.length, 1);
   assert.equal(listed[0].jobs.length, 5000);
 
-  // Oversized batch rejected BEFORE writing to .batches/
   const hugeId = 'x'.repeat(14_000);
   const oversizedPlan = planSchema.parse({
     schema_version: 2,
@@ -979,8 +978,8 @@ test('final polish regressions: 5000-job batch persistence & oversized rejection
       contest_id: `huge-${i}`,
     })),
   });
-  await assert.rejects(enqueue(runsRoot, oversizedPlan), /maximum persisted size/i);
-  assert.equal((await listBatches(runsRoot)).length, 1, 'Rejected oversized batch must not leave a file in .batches/');
+  const large = await enqueue(runsRoot, oversizedPlan);
+  assert.equal((await getBatch(runsRoot, large.id)).plan.jobs[4999].agent_id, hugeId);
 
   // 2. Fatal sibling worker abort persists 'interrupted' (NOT 'void')
   const plan2 = await makePlan(
