@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { batchVersions, insertBatches, storedBatch, updateBatch } from './queue-state.js';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Connections } from './connections.js';
@@ -20,7 +21,7 @@ function vmKey(spec: Extract<PlanJob['execution'], { backend: 'vexelos-vm' }>) {
 
 const idSchema = z.uuid();
 export const MAX_BATCH_BYTES = 64 * 1024 * 1024;
-const PER_QUEUED_JOB_TERMINAL_HEADROOM = 256;
+const revisions = new WeakMap<Batch, number>();
 export const concurrencySchema = z.number().int().min(1).max(8);
 const jobSchema = z.strictObject({
   status: z.enum(['queued', 'running', 'completed', 'void', 'cancelled', 'interrupted']),
@@ -74,15 +75,6 @@ async function exists(path: string) {
   try { await access(path); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
-function serializeBatchChecked(batch: Batch): string {
-  const payload = JSON.stringify(batch, null, 2) + '\n';
-  const queuedJobs = batch.jobs.filter(j => j.status === 'queued').length;
-  const worstCaseBytes = Buffer.byteLength(payload, 'utf8') + queuedJobs * PER_QUEUED_JOB_TERMINAL_HEADROOM;
-  if (worstCaseBytes > MAX_BATCH_BYTES) {
-    throw new Error(`Batch exceeds maximum persisted size (${MAX_BATCH_BYTES} bytes)`);
-  }
-  return payload;
-}
 const MAX_BATCH_CACHE_ENTRIES = 4_096;
 const MAX_RUN_INDEX_ROOTS = 32;
 const MAX_RUN_INDEX_ENTRIES_PER_ROOT = 50_000;
@@ -132,18 +124,15 @@ function indexBatchRuns(root: string, batch: Batch) {
   }
 }
 
-async function persist(root: string, batch: Batch) {
-  const payload = serializeBatchChecked(batch);
-  const target = batchFile(root, batch.id);
-  const tmp = `${target}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tmp, payload, { flag: 'wx', mode: 0o600 });
-    await rename(tmp, target);
-    batchFileCache.delete(resolve(target));
-    indexBatchRuns(root, batch);
-  } finally { await rm(tmp, { force: true }); }
+function persist(root: string, batch: Batch, jobs = batch.jobs) {
+  const revision = revisions.get(batch);
+  if (!revision) throw new Error('Missing batch revision');
+  updateBatch(root, { ...batch, jobs }, revision);
+  batch.jobs = jobs;
+  revisions.set(batch, revision + 1);
+  indexBatchRuns(root, batch);
 }
-export async function getBatch(root: string, batchId: string) {
+async function legacyBatch(root: string, batchId: string) {
   const target = batchFile(root, batchId);
   const cacheKey = resolve(target);
   let info;
@@ -179,24 +168,34 @@ export async function getBatch(root: string, batchId: string) {
     indexBatchRuns(root, parsed);
     batch = structuredClone(parsed);
   }
-  if (await exists(batchStop(root, batchId))) {
+  return batch;
+}
+export async function getBatch(root: string, batchId: string, overlayStop = true) {
+  const stored = storedBatch(root, id(batchId));
+  const batch = stored ? batchSchema.parse(stored.batch) : await legacyBatch(root, batchId);
+  if (batch.id !== batchId) throw new Error('Batch ID mismatch');
+  if (stored) {
+    revisions.set(batch, stored.revision);
+    indexBatchRuns(root, batch);
+  }
+  if (overlayStop && await exists(batchStop(root, batchId))) {
     for (const job of batch.jobs) if (job.status === 'queued') {
       job.status = 'cancelled'; job.reason = 'batch_stopped';
     }
   }
   return batch;
 }
-export async function listBatches(root: string) {
+export async function listBatches(root: string, overlayStop = true) {
   let entries: string[];
   try { entries = await readdir(batchesDir(root)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-  const batchIds = entries
+  const batchIds = [...new Set([...batchVersions(root).keys(), ...entries
     .filter(entry => entry.endsWith('.json') && idSchema.safeParse(entry.slice(0, -5)).success)
-    .map(entry => entry.slice(0, -5));
+    .map(entry => entry.slice(0, -5))])];
   const batches: Batch[] = [];
   for (let i = 0; i < batchIds.length; i += 16) {
     const chunk = batchIds.slice(i, i + 16);
-    const loaded = await Promise.all(chunk.map(batchId => getBatch(root, batchId)));
+    const loaded = await Promise.all(chunk.map(batchId => getBatch(root, batchId, overlayStop)));
     batches.push(...loaded);
   }
   return batches.sort((a, b) => {
@@ -295,10 +294,7 @@ export async function enqueue(root: string, plan: Plan, opts: EnqueueOptions = {
     plan: parsedPlan,
     jobs: parsedPlan.jobs.map(() => ({ status: 'queued' })),
   });
-  // Validate worst-case serialized size BEFORE touching .batches/ so unreadable batches can never be published.
-  serializeBatchChecked(batch);
-  await mkdir(batchesDir(root), { recursive: true, mode: 0o700 });
-  await persist(root, batch);
+  insertBatches(root, [batch]);
   return batch;
 }
 
@@ -332,25 +328,11 @@ export async function enqueueChunked(
       plan: parsedPlan,
       jobs: parsedPlan.jobs.map(() => ({ status: 'queued' })),
     });
-    // Pre-validate serialized size of every chunk BEFORE writing any file.
-    serializeBatchChecked(batch);
     return batch;
   });
 
-  await mkdir(batchesDir(root), { recursive: true, mode: 0o700 });
-  const written: Batch[] = [];
-  try {
-    for (const batch of prepared) {
-      await persist(root, batch);
-      written.push(batch);
-    }
-  } catch (error) {
-    for (const batch of written) {
-      await rm(batchFile(root, batch.id), { force: true }).catch(() => {});
-    }
-    throw error;
-  }
-  return { chunk_group_id: chunkGroupId, batches: written };
+  insertBatches(root, prepared);
+  return { chunk_group_id: chunkGroupId, batches: prepared };
 }
 
 // Lock the actual open file description in the child, then keep the parent's
@@ -374,7 +356,12 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
   try {
     // A running job left by a previous lock owner was interrupted, not queued.
     // Reconcile and confirm sandbox cleanup before allowing any new job to launch in this workspace.
-    const staleBatches = await listBatches(root);
+    const staleBatches = await listBatches(root, false);
+    const legacy = staleBatches.filter(batch => !revisions.has(batch));
+    if (legacy.length) {
+      insertBatches(root, legacy, true);
+      for (const batch of legacy) revisions.set(batch, 1);
+    }
     const staleJobs: Array<{ batch: Batch; index: number; job: Batch['jobs'][number] }> = [];
     for (const stale of staleBatches) {
       for (const [index, job] of stale.jobs.entries()) {
@@ -384,16 +371,10 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       }
     }
     if (staleJobs.length > 0) {
-      if (options.recover) {
-        for (const { job } of staleJobs) {
-          await options.recover(job.run_id!);
-        }
-      } else {
-        for (const { batch, job, index } of staleJobs) {
-          const spec = batch.plan.jobs[index]!.execution;
-          const injected = options.executor && matchesExecution(spec, options.executor) ? options.executor : undefined;
-          await recoverExecution(root, job.run_id!, spec, signal, injected);
-        }
+      for (const { batch, job, index } of staleJobs) {
+        const spec = batch.plan.jobs[index]!.execution;
+        const injected = options.executor && matchesExecution(spec, options.executor) ? options.executor : undefined;
+        await recoverExecution(root, job.run_id!, spec, signal, injected, options.recover);
       }
       const changedBatches = new Set<Batch>();
       for (const { batch: stale, job } of staleJobs) {
@@ -404,10 +385,10 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
         changedBatches.add(stale);
       }
       for (const stale of changedBatches) {
-        await persist(root, stale);
+        persist(root, stale);
       }
     }
-    const batch = await getBatch(root, batchId);
+    const batch = await getBatch(root, batchId, false);
     const concurrency = concurrencySchema.parse(options.concurrency ?? batch.concurrency ?? 1);
     const executors = new Map<string, ExecutorV1>();
     for (const job of batch.plan.jobs) {
@@ -421,13 +402,12 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       batch.concurrency = concurrency;
     }
 
-    // Serialize all in-memory batch mutations and batch.json writes so concurrent
+    // Serialize all in-memory batch mutations and transactions so concurrent
     // workers never observe transient mutations or overwrite each other on disk.
-    const persistLocked = (mutate?: () => boolean | void) => {
+    const persistLocked = (mutate: (jobs: Batch['jobs']) => boolean | void) => {
       const next = persistQueue.then(() => {
-        const shouldWrite = mutate ? mutate() !== false : true;
-        if (!shouldWrite) return;
-        return persist(root, batch);
+        const jobs = batch.jobs.map(job => ({ ...job }));
+        if (mutate(jobs) !== false) persist(root, batch, jobs);
       });
       persistQueue = next.then(() => {}, () => {});
       return next;
@@ -442,10 +422,10 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
     });
     const cancelPending = async () => {
       if (!await exists(batchStop(root, batchId))) return false;
-      await persistLocked(() => {
+      await persistLocked(jobs => {
         let changed = false;
         const nowIso = new Date().toISOString();
-        for (const job of batch.jobs) {
+        for (const job of jobs) {
           if (job.status === 'queued') {
             job.status = 'cancelled';
             job.reason = 'batch_stopped';
@@ -457,7 +437,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       });
       return true;
     };
-    if (await cancelPending() || signal.aborted || !batch.jobs.some(j => j.status === 'queued')) return batch;
+    if (await cancelPending()) return batch;
+    if (signal.aborted || !batch.jobs.some(j => j.status === 'queued')) return batch;
     await preflight({ ...batch.plan, jobs: batch.plan.jobs.filter((_job, i) => batch.jobs[i]?.status === 'queued') });
 
     const pushDrain = new AbortController();
@@ -581,12 +562,12 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
           if (stopDispatching || fatalCleanupError || fatalMonitorError || fatalWorkerError || signal.aborted) break;
           const i = queuedIndices[cursor++];
           if (i === undefined) break;
-          const job = batch.jobs[i]!;
-          if (job.status !== 'queued') continue;
+          if (batch.jobs[i]!.status !== 'queued') continue;
           const planJob = batch.plan.jobs[i]!;
 
           const runId = randomUUID();
-          await persistLocked(() => {
+          await persistLocked(jobs => {
+            const job = jobs[i]!;
             job.run_id = runId;
             job.status = 'running';
           });
@@ -681,7 +662,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
 
           if (cleanupFailed) {
             // Keep the job marked running in memory and on disk at all times so recovery cleans up the sandbox.
-            await persistLocked(() => {
+            await persistLocked(jobs => {
+              const job = jobs[i]!;
               job.status = 'running';
               job.reason = nextReason;
             });
@@ -706,7 +688,8 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
           const finishedAt = nextStatus !== 'running'
             ? new Date().toISOString()
             : undefined;
-          await persistLocked(() => {
+          await persistLocked(jobs => {
+            const job = jobs[i]!;
             job.status = nextStatus;
             job.reason = nextReason;
             if (finishedAt) job.finished_at = finishedAt;
@@ -730,11 +713,9 @@ export async function dispatch(root: string, batchId: string, signal: AbortSigna
       }
     }
 
-    if (!fatalWorkerError) {
-      await cancelPending().catch(error => {
-        fatalWorkerError ??= error instanceof Error ? error : new Error(String(error));
-      });
-    }
+    await cancelPending().catch(error => {
+      fatalWorkerError ??= error instanceof Error ? error : new Error(String(error));
+    });
 
     await persistQueue;
 

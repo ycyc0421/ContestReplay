@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dispatch, enqueue, getBatch } from '../dist/queue.js';
+import { commitLease, storedLease } from '../dist/queue-state.js';
 import { runBench } from '../dist/run.js';
 import { makePlan, verifyJob } from '../dist/plan.js';
 import { exportRun, rankResults, resultBundle } from '../dist/results.js';
@@ -769,15 +770,20 @@ test('interrupted run with a stalled cancel cannot block on the default 60s RPC 
   assert.equal(terminal.backend_fault_reason, 'sandbox_timeout');
 });
 
-test('failed cleanup lease rename still flushes run_ended and removes temporary leases', async t => {
+async function pendingDestroy(t) {
   const { guest, running, out, runId, request } = await supervised(t);
   await request('contest.finish', {});
   guest.send(M.STDERR_CHUNK, 1n, Buffer.from('last diagnostic'));
   guest.receipt(1n);
   await guest.read(M.SESSION_DESTROY, 1n);
-  const path = join(out, runId, 'execution-lease.json');
-  await rm(path);
-  await mkdir(path);
+  return { guest, running, out, runId };
+}
+
+test('a fenced SQLite cleanup lease still flushes diagnostics and run_ended', async t => {
+  const { guest, running, out, runId } = await pendingDestroy(t);
+  const current = storedLease(out, runId);
+  const recovered = { ...current, state: 'terminal', updated_at: new Date().toISOString() };
+  commitLease(out, current, recovered);
   guest.send(M.DESTROY_CONFIRMED, 1n, json({ ...destroyed, used_pages_after: 1 }));
   const result = await running;
   assert.equal(result.status, 'void');
@@ -787,6 +793,21 @@ test('failed cleanup lease rename still flushes run_ended and removes temporary 
   assert.equal(log.at(-2).type, 'cleanup_lease_write_failed');
   assert.equal(log.at(-1).type, 'run_ended');
   assert.equal(log.at(-1).reason, result.reason);
+  assert.deepEqual(storedLease(out, runId), recovered);
+});
+
+test('failed cleanup mirror rename removes temporary files and preserves the SQLite lease', async t => {
+  const { guest, running, out, runId } = await pendingDestroy(t);
+  const path = join(out, runId, 'execution-lease.json');
+  await rm(path);
+  await mkdir(path);
+  guest.send(M.DESTROY_CONFIRMED, 1n, json({ ...destroyed, used_pages_after: 1 }));
+  const result = await running;
+  assert.equal(result.reason, 'sandbox_cleanup_failed');
+  assert.equal(storedLease(out, runId).state, 'cleanup_pending');
+  const log = (await readFile(join(result.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(log.some(event => event.type === 'cleanup_lease_write_failed'), false);
+  assert.equal(log.at(-1).type, 'run_ended');
   assert.deepEqual((await readdir(result.directory)).filter(name => name.endsWith('.tmp')), []);
 });
 

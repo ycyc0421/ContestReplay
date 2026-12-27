@@ -2,6 +2,7 @@ import { constants, chmodSync, closeSync, fchmodSync, fstatSync, lstatSync, mkdi
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { batchVersions, storedBatch } from './queue-state.js';
 import { z } from 'zod';
 import { agentKind } from './agent-manifest.js';
 import {
@@ -24,7 +25,7 @@ const PLANNER_PLACEHOLDER_IMAGE = `sha256:${'0'.repeat(64)}`;
 
 const SKIPPED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', 'runs']);
 const MAX_CONFIG_BYTES = 1_048_576; // 1 MiB
-const MAX_BATCH_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MAX_BATCH_BYTES = 64 * 1024 * 1024;
 const EVENTS_STREAM_CHUNK_BYTES = 64 * 1024; // 64 KiB streaming read chunks
 const MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap per JSONL line
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1553,10 +1554,13 @@ export class WorkspaceIndex {
 
     const batchesPath = join(root, '.batches');
     let batchEntries: string[] = [];
+    let versions = new Map<string, number>();
     try {
       const info = await lstat(batchesPath);
       if (info.isDirectory() && !info.isSymbolicLink()) {
         batchEntries = await readdir(batchesPath);
+        versions = batchVersions(root);
+        batchEntries = [...new Set([...batchEntries, ...Array.from(versions.keys(), id => `${id}.json`)])];
       }
     } catch (error) {
       if (!isEnoent(error)) throw error;
@@ -1567,13 +1571,15 @@ export class WorkspaceIndex {
       const batchId = name.slice(0, -5);
       if (!UUID_RE.test(batchId)) continue;
       const filePath = join(batchesPath, name);
+      const revision = versions.get(batchId);
       let info;
-      try {
+      if (revision) info = { mtimeMs: -revision, size: 0 };
+      else try {
         info = await lstat(filePath);
+        if (!info.isFile() || info.isSymbolicLink()) continue;
       } catch {
         continue;
       }
-      if (!info.isFile() || info.isSymbolicLink()) continue;
 
       const prevBatch = cachedBatches.get(batchId);
       if (prevBatch !== undefined && prevBatch.mtime_ms === info.mtimeMs && prevBatch.size === info.size) {
@@ -1583,8 +1589,10 @@ export class WorkspaceIndex {
       }
 
       try {
-        const bytes = await readBoundedNoFollow(filePath, MAX_BATCH_BYTES);
-        const parsed = batchFileSchema.safeParse(JSON.parse(bytes.toString('utf8')));
+        const stored = revision ? storedBatch(root, batchId) : undefined;
+        const source = revision ? stored?.batch
+          : JSON.parse((await readBoundedNoFollow(filePath, MAX_BATCH_BYTES)).toString('utf8'));
+        const parsed = batchFileSchema.safeParse(source);
         if (!parsed.success || parsed.data.id !== batchId) continue;
         const batch = parsed.data;
         let completed = 0;
@@ -1638,13 +1646,14 @@ export class WorkspaceIndex {
           void_count: voidCount,
           queued_count: queued,
           running_count: running,
-          mtime_ms: info.mtimeMs,
+          mtime_ms: stored ? -stored.revision : info.mtimeMs,
           size: info.size,
           indexed_at: nowIso,
           runs: batchRuns,
         });
         stats.batches_indexed++;
-      } catch {
+      } catch (error) {
+        if (revision) throw error;
         // Corrupt or invalidated batch file: intentionally NOT added to seenBatchIds so stale rows are pruned.
       }
     }

@@ -89,7 +89,7 @@ flowchart TD
 
 ### Phase 3-D：事务性 SQLite 单一事实库与独立 Supervisor ADR（RFC #13 §4.2）
 
-- **现状痛点**：当前批次作业状态（`.batches/<id>.json`）、运行租约（`<run_id>/execution-lease.json`）与 `WorkspaceIndex`（SQLite）三处并存，且队列调度器随 CLI/Studio 进程同生共死。
+- **进展**：批次、作业与运行租约已接入工作区 SQLite，`WorkspaceIndex` 仍为派生索引；独立进程和八路实测待推进。见 [ADR 3-D](adr-phase3d-supervisor.md)。
 - **演进路径（先实证、不盲目重写）**：
   1. **事务性 SQLite 单一事实库（Phase 3-D1）**：将批次、作业状态机（`queued -> preparing -> running -> settling -> terminal / cleanup_pending`）与执行租约迁入 WAL 模式事务性 SQLite，消除 `.batches/*.json` 64 MB 体积上限与多文件竞态；**透明文件契约不变**（每个 run 仍独立产出 `run.json`、`events.jsonl` 与可独立校验的 `results.json`），保留旧工作区平滑自动迁移；
   2. **独立本地 Supervisor 守护进程与 TS vs Go ADR（Phase 3-D2）**：

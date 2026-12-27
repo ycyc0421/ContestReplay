@@ -15,7 +15,7 @@ import { makePlan, verifyPlan } from '../dist/plan.js';
 import { loadStudioContest, readWorkspaceFileNoFollow } from '../dist/contest-author.js';
 import { loadStudioAgent } from '../dist/studio-config-api.js';
 import { PushDispatcher, PushTargets } from '../dist/push.js';
-import { listBatches, lookupRun } from '../dist/queue.js';
+import { getBatch, listBatches, lookupRun } from '../dist/queue.js';
 import { createSseWriter, startStudio } from '../dist/studio.js';
 import {
   agentItemResponseSchema,
@@ -2911,14 +2911,15 @@ test('Studio Wave 5 API: real StudioJob.finished_at, GET /api/contests/materials
   assert.ok(typeof finishedJob.finished_at === 'string' && Number.isFinite(Date.parse(finishedJob.finished_at)));
 
   // Simulate a historical persisted batch JSON omitting finished_at -> GET /api/batches populates from run.json
-  const batchJsonPath = join(root, '.batches', `${settledBatches.batches[0].id}.json`);
-  const persistedBatch = JSON.parse(await readFile(batchJsonPath, 'utf8'));
+  const persistedBatch = await getBatch(root, settledBatches.batches[0].id);
+  persistedBatch.id = randomUUID();
+  const batchJsonPath = join(root, '.batches', `${persistedBatch.id}.json`);
   delete persistedBatch.jobs[0].finished_at;
   await writeFile(batchJsonPath, JSON.stringify(persistedBatch, null, 2));
 
   const fallbackBatches = await req('/api/batches');
   assert.equal(fallbackBatches.status, 200, fallbackBatches.text);
-  assert.equal(fallbackBatches.value.batches[0].jobs[0].finished_at, '2026-06-01T10:15:00.000Z');
+  assert.equal(fallbackBatches.value.batches.find(batch => batch.id === persistedBatch.id).jobs[0].finished_at, '2026-06-01T10:15:00.000Z');
 });
 
 test('Wave 2B F-10: material upload lock concurrency, orphan grace window, and entrypoint PDF replacement', async t => {
@@ -3512,19 +3513,20 @@ test('Wave 2B F-12 backend: stat-keyed caches for listBatches, lookupRun, /api/b
     ].join('\n') + '\n',
   );
   const batchPath = join(root, '.batches', `${batchId}.json`);
-  const batchDoc = JSON.parse(await readFile(batchPath, 'utf8'));
+  const batchDoc = await getBatch(root, batchId);
+  const committedReason = batchDoc.jobs[0].reason;
   batchDoc.jobs[0].reason = 'updated-reason';
   await writeFile(batchPath, JSON.stringify(batchDoc, null, 2));
 
   const hitAfter = await lookupRun(root, runId);
-  assert.equal(hitAfter?.job.reason, 'updated-reason');
+  assert.equal(hitAfter?.job.reason, committedReason);
 
   const [b3, c3, r3] = await Promise.all([
     req('/api/batches'),
     req('/api/coverage'),
     req('/api/results/ranked'),
   ]);
-  assert.equal(b3.value.batches[0].jobs[0].reason, 'updated-reason');
+  assert.equal(b3.value.batches[0].jobs[0].reason, committedReason);
   assert.equal(b3.value.batches[0].jobs[0].final_summary.solved_count, 0);
   assert.equal(c3.value.cells[0].solved_count, 0);
   assert.equal(r3.value.groups[0][0].result.score, 0);
