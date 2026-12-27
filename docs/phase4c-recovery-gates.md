@@ -1,27 +1,41 @@
-# Phase 4-C 合成恢复回归报告
+# Phase 4-C 离线恢复回归报告
 
-基线 `6fb435d7500ff805dfa44f276185c9e91369d3ae`，范围见 [路线图](roadmap-phase3.md#phase-4-c安全与混沌故障注入门禁对齐-vexelos-m5-b)。审阅时以包含此报告的提交为准。本报告只记录本机单测证据，生产准入尚待专职测试。
+基线 `6fb435d7500ff805dfa44f276185c9e91369d3ae`。本系列在 `47b3324` 上整合 `b63a3b4f0cc81912cec5e94d855c53d65b372907` 的 JSON 门禁，保留其十个检查 ID 和 v1 输出契约。范围来自 [Phase 4-C](roadmap-phase3.md#phase-4-c安全与混沌故障注入门禁对齐-vexelos-m5-b) 的离线子集。生产准入仍待专职测试。
 
-## 复核
+## 复核入口
 
-在已按锁文件安装依赖的工作树根目录执行 `pnpm test:recovery --reporter=verbose`。入口 [test/recovery.spec.js](../test/recovery.spec.js) 直接导入 runner 源码，任一断言失败返回非零。该入口也在 `pnpm test` 首步执行。实际环境 Node 26.12.1、pnpm 12.17.0、Vitest 5.1.1，11/11 通过。静态检查 `node --check test/recovery.spec.js` 和 `pnpm exec tsc --noEmit` 通过，后者覆盖 runner。
+Linux、Node.js 24、可用的 flock 和 /proc/self/fd。在仓库根目录使用与待验版本一致的 dist 模块。定向入口直接加载已有 JS，CI 的 test/*.test.js 通配符也覆盖此文件。
 
-每例使用工作树内临时目录。队列使用 demo 计划、模拟日期与模拟 executor 接口，读写真实批次及租约。中断由上一任持有者的落盘状态表示。测试名可直接对应 verbose 输出。
-
-| 用例 | 可复核的处理结果 |
+| 命令 | 本机 Node 24.22.1 结果 |
 | --- | --- |
-| interruption before Prepare | 进入 Prepare 之前无租约，dispatch 将旧任务标为 interrupted / executor_lost，零对账。 |
-| restart before allocation | preparing 缺句柄，无法证明分配结果，抛 SandboxCleanupError，保留 running 及原租约，下一批保持 queued，禁止导出。此分支需外部确认清理，尚无自动终态。 |
-| restart during upload | preparing 已有域句柄，按下述两轮对账检查。 |
-| restart after submission | running 已有交卷及远端 ID，未获判定，按两轮对账检查。 |
-| restart before destroy | settling 尚无终局事件，按两轮对账检查。 |
-| completed control | exportRun 汇总两轮各自重复出现的 response / usage，输入 22、输出 14、轮数 2。 |
-| disconnect | SharedVmBlastRadiusCoordinator 将同实例两域通知为 void / sandbox_exited，保留崩溃标记。销毁未确认时保留登记，确认后移除，另一实例同号域仍登记且未收到通知。 |
-| receipt tool_subdomain / session / permission denied | 三份合成二进制快照经实际解码与投影，核对 run、实例、域、OOM 标记及范围、拒绝计数。拒绝计数 3 时 OOM 为 false / none。 |
-| judge failure after delivery | 模拟时钟推进 match 轮询，交付一次后收到 CRASHED，settle 拒绝，状态 judge_error，事件止于 judge_error，无 WA。 |
+| `node --test test/chaos-gate.test.js` 或 `pnpm test:recovery` | 实测前者，3/3 通过，涵盖完整清单、失败分类与清理、模拟文件打开拒绝 |
+| `node benchmarks/chaos/gate.js` | 退出码 0，20/20 pass，failed 为 0 |
+| `node --check benchmarks/chaos/gate.js` 和 `node --check test/chaos-gate.test.js` | 均通过 |
+| `node node_modules/typescript/bin/tsc --noEmit --strict --skipLibCheck --target ES2023 --module NodeNext --noUncheckedIndexedAccess runner/executor/types.ts` | 通过 |
 
-两轮对账均核对 run ID 和完整句柄。首次 uncertain 时原租约保持，跨批次派发受阻。确认 cleaned 后租约 terminal，旧任务 interrupted / executor_lost，仅新 run 执行一次。恢复前后 exportRun 均拒绝未完成日志，重复恢复没有第三次对账。
+本次仅用 TypeScript transpileModule 从测试入口沿相对导入转译所需 runner 模块到 dist。未做全量编译。用 [门禁](../benchmarks/chaos/gate.js) 输出的单行 JSON 对照 [测试清单](../test/chaos-gate.test.js)。放行要求退出码 0、schema_version 1、kind 为 chaos-regression、mode 为 simulated、passed 为 true、failed 为 0，并且检查 ID 完整且全部通过。失败项仅含 ID、状态和 invariant 或 infrastructure 分类。负向测试检查原始异常内容未进入报告，并核验成功和失败后临时工作区均已删除。
 
-## 证据边界
+## 三项 P1 对应证据
 
-计费证据限于本机不重派与按轮去重。隔离证据限于协调器通知和回执归属。回执单测只验证遥测，权限拒绝和工具域 OOM 本身没有判题结论。断链通知、队列恢复、判题失败分别在各自接口验证。专职测试方仍需核验真实进程中断及持久化时序、真实链路与 VM 回收、内核资源和权限隔离、跨会话数据保密、端到端终态、外部账单及远端判题对账。未执行生产验收。
+1. **恢复接口**。实际 dispatch 接收模拟执行结果 sandbox_cleanup_failed 并持久化 running。Supervisor 写租约，恢复调用核对 mode、workspace_root、run_ids 和完整 handles。VM 桩返回带 handle 的 uncertain，确认后返回 stopped 和 cleaned=true。分配前的容器后端走 DockerExecutor.reconcile，移除操作全部由 mock 接收。cleanup_pending 单独检查取消回调合并、租约保留和重复恢复。
+2. **CI 入口**。定向测试统一使用 node:test 和 dist/*.js。已移除独立 Vitest 恢复套件，标准 CI 测试通配符只收集一份。
+3. **判题时序**。judge_failure 使用固定赛时，等待模拟提交微任务完成并检查 submission_delivered，随后由 settle 主动首次轮询。周期设为 60 秒，断言恰好一次投递、一次轮询、一次故障通知。CRASHED 导致 judge_error、结算拒绝，后续提交返回 judge_unavailable，事件中没有 WA。
+
+## 检查矩阵
+
+| JSON 检查 | 实际断言 |
+| --- | --- |
+| restart_before_allocation、restart_upload、restart_after_submission、restart_before_destroy | 分配前无句柄、上传中已绑定、交卷已投递待判、销毁前已结算。清理未确认时阻止下一批，原租约保持。确认后仅新 run 执行，旧任务 interrupted / executor_lost，旧日志保持原样，未完成结果禁止导出。 |
+| restart_before_prepare、restart_unknown_allocation | 尚无租约时直接中断。VM preparing 无句柄时保留 running，抛 SandboxCleanupError 并阻止派发，缺少自动终态。 |
+| restart_cleanup_pending、legacy_lease | 取消绑定正确域，重复取消共用一次回调，终态后恢复不再对账。历史工作区从独立 v1 批次 JSON 和租约恢复，原 run 仅清理一次。 |
+| shared_vm_crash、shared_vm_disconnect | 同实例两域各收到一次 void / sandbox_exited 及 unavailable_crash。并发通知共用销毁结果，首次失败保留登记，重试成功移除。核对 onTeardown 的共享 Promise、回调次数和目标，另一实例同号域保持登记。 |
+| tool_oom、session_oom、permission_denied、receipt_domain_mismatch | 内存 duplexPair 与现有 Guest 送入合成快照。VxCrTransport 按域接收，核验 OOM 范围、拒绝计数及投影身份。域不匹配时拒绝，两个域均未绑定该快照。 |
+| usage_dedup、judge_failure | 两轮重复 response / usage 汇总为输入 22、输出 14。判题故障禁止再次交付，见上文。 |
+| malformed_frames、session_paths | 合成帧解码与拒绝后关闭，路径、文件大小和父目录类型校验。另由 node:test 模拟父目录和末级打开拒绝，核验 O_NOFOLLOW 和描述符关闭。 |
+| pid_policy_and_oom_scope、submission_quota_and_deadline | PID 配置与未知 OOM 码处理，模拟赛时下的提交上限、截止时刻及得分。 |
+
+## 3-D 兼容性与限制
+
+临时目录中从 `0e1268cd632ec3348de02f42886495ab2c40f868` 读取 runner 依赖，叠加本系列的协调器、门禁和测试，定向执行同一 node:test 文件，3/3 通过。常规中断通过 enqueue / dispatch 建立真实队列状态，历史用例直接从旧文件起步，覆盖 SQLite 版本首次恢复与再次读取。3-D 数据库代码未并入本分支。未验证数据库损坏、并发迁移和真实断电持久性。
+
+计费证据限于本地派发、交卷次数及用量汇总。通知去重限于同一协调器内的注册对象。合成回执验证传输归属和遥测，权限计数及 OOM 标记没有独立的判题结论。专职测试方仍需验证真实进程中断、实际资源及权限隔离、跨会话保密、文件系统行为、VM 与链路回收、端到端终态、远端判题和外部账单。未执行生产验收。

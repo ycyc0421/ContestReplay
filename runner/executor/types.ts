@@ -313,6 +313,9 @@ export interface SharedVmBlastRadiusOutcome {
 export class SharedVmBlastRadiusCoordinator {
   private readonly sessionsByInstance = new Map<string, Map<string, SharedVmSessionRegistration>>();
 
+  private readonly notified = new WeakSet<SharedVmSessionRegistration>();
+  private readonly pending = new Map<string, Promise<SharedVmBlastRadiusOutcome>>();
+
   register(registration: SharedVmSessionRegistration): void {
     const { sandbox_instance_id, session_domain_id } = registration.handle;
     let bucket = this.sessionsByInstance.get(sandbox_instance_id);
@@ -342,19 +345,16 @@ export class SharedVmBlastRadiusCoordinator {
     backendFaultReason: string,
     teardownVm: (sandboxInstanceId: string) => Promise<boolean | void>,
   ): Promise<SharedVmBlastRadiusOutcome> {
+    const pending = this.pending.get(sandboxInstanceId);
+    if (pending) return pending;
     const bucket = this.sessionsByInstance.get(sandboxInstanceId);
     const registrations = bucket ? [...bucket.values()] : [];
     const affectedRunIds = registrations.map(r => r.handle.run_id);
     const affectedDomainIds = registrations.map(r => r.handle.session_domain_id);
 
-    const notifications = registrations.map(async reg => reg.onFault({
-      handle: reg.handle,
-      status: 'void',
-      reason: 'sandbox_exited',
-      backend_fault_reason: backendFaultReason,
-      telemetry_status: 'unavailable_crash',
-    }));
-    const confirmation = Promise.allSettled(notifications).then(async () => {
+    // Publish the shared result before callbacks can re-enter fault handling.
+    const confirmation = Promise.resolve().then(async () => {
+      await Promise.allSettled(notifications);
       try {
         if (await teardownVm(sandboxInstanceId) === false) {
           throw new Error(`Full VM teardown for ${sandboxInstanceId} was not confirmed after backend_fault (${backendFaultReason})`);
@@ -363,15 +363,31 @@ export class SharedVmBlastRadiusCoordinator {
         throw new SandboxCleanupError(cause);
       }
     });
+    const outcome = confirmation.then(() => {
+      for (const reg of registrations) {
+        if (bucket?.get(reg.handle.session_domain_id) === reg) this.unregister(reg.handle);
+      }
+      return {
+        sandbox_instance_id: sandboxInstanceId,
+        affected_run_ids: affectedRunIds,
+        affected_session_domain_ids: affectedDomainIds,
+        vm_destroyed: true,
+      };
+    }).finally(() => this.pending.delete(sandboxInstanceId));
+    this.pending.set(sandboxInstanceId, outcome);
+    // Retry teardown without delivering another terminal event to the same session.
+    const notifications = registrations.filter(reg => !this.notified.has(reg)).map(async reg => {
+      this.notified.add(reg);
+      await reg.onFault({
+        handle: reg.handle,
+        status: 'void',
+        reason: 'sandbox_exited',
+        backend_fault_reason: backendFaultReason,
+        telemetry_status: 'unavailable_crash',
+      });
+    });
     // All co-resident destroy calls must observe the same VM teardown result.
     for (const reg of registrations) reg.onTeardown?.(confirmation);
-    await confirmation;
-    this.sessionsByInstance.delete(sandboxInstanceId);
-    return {
-      sandbox_instance_id: sandboxInstanceId,
-      affected_run_ids: affectedRunIds,
-      affected_session_domain_ids: affectedDomainIds,
-      vm_destroyed: true,
-    };
+    return outcome;
   }
 }
