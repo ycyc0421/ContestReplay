@@ -14,10 +14,12 @@ import {
   type ExecutorPrepareSpec, type ExecutorStartSpec, type ExecutorV1, type ReconcileSpec,
 } from './types.js';
 import { VexelOsExecutor, vexelConfigSchema, type ManagedVexelConfig } from './vexelos-executor.js';
+import { resolveStagingRoot, resolveUdsTempRoot } from '../vexel-doctor.js';
 
 export interface VexelBootDriver {
-  (boot: { args: string[]; directory: string; socketPath: string; signal: AbortSignal }): ChildProcess;
+  (boot: { args: string[]; directory: string; socketPath: string; signal: AbortSignal }): ChildProcess | Promise<ChildProcess>;
 }
+export interface VexelVmPoolOptions { waitForBroker?: boolean; }
 
 const activeVms = new Set<{ emergency: () => void; onFailure: () => void }>();
 
@@ -41,12 +43,14 @@ const bootQemu: VexelBootDriver = ({ args, directory }) => spawn('setpriv', [
 
 // OVMF also writes terminal sequences to COM2. Do not open the VXCR stream
 // until the broker owns the UART. Only legacy ISO boots need shell input.
-async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
+export async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, shutdown: AbortSignal) {
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(config.connect_timeout_ms ?? 15000)]);
-  const output = child.stdout!;
-  const input = child.stdin!;
-  input.on('error', () => input.destroy());
+  const output = child.stdout;
+  if (!output) throw new Error('QEMU driver did not provide stdout for broker readiness');
   let prompt = 'iso_path' in config.managed && config.managed.com1_start_broker;
+  const input = child.stdin ?? undefined;
+  if (prompt && !input) throw new Error('QEMU driver did not provide stdin for legacy broker prompt');
+  input?.on('error', () => input.destroy());
   let tail = '';
   for await (const [bytes] of on(output, 'data', { signal, close: ['end', 'close'] })) {
     tail += bytes.toString('latin1');
@@ -60,7 +64,8 @@ async function waitForBroker(child: ChildProcess, config: ManagedVexelConfig, sh
       prompt = false;
       // Stay below the legacy COM1 UART FIFO size even under TCG.
       for (const chunk of 'exec /bin/vexel_brokerd.elf\n'.match(/.{1,8}/gs)!) {
-        input.write(chunk);
+        if (input?.destroyed) break;
+        input!.write(chunk);
         await delay(15, undefined, { signal });
       }
     }
@@ -79,14 +84,17 @@ async function stage(source: string, destination: string, expected: string, sign
 }
 
 async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signal: AbortSignal,
-                      onFailure: () => void) {
+                      onFailure: () => void, stagingRoot: string) {
   const { managed } = config;
-  const directory = await mkdtemp('/tmp/cr-vm-');
-  const socketPath = join(directory, 'com2.sock');
+  const directory = await mkdtemp(join(stagingRoot, 'cr-vm-'));
+  let socketDirectory: string | undefined;
   try {
+    socketDirectory = await mkdtemp(join(resolveUdsTempRoot(), 'cr-vs-'));
+    const socketPath = join(socketDirectory, 'com2.sock');
+    if (Buffer.byteLength(socketPath) > 107) throw new Error('VexelOS UDS path exceeds Linux sun_path limit');
     const args = ['-machine', 'q35,accel=' + managed.accel, '-m', '512M', '-smp', '4',
       '-display', 'none', '-monitor', 'none', '-no-reboot', '-nic', 'none',
-      '-serial', 'stdio', '-chardev', 'socket,id=mux,path=' + socketPath + ',server=on,wait=off',
+      '-serial', 'stdio', '-chardev', 'socket,id=mux,path=' + socketPath.replaceAll(',', ',,') + ',server=on,wait=off',
       '-device', 'isa-serial,chardev=mux,iobase=0x2f8,irq=3',
       '-drive', 'id=root,file=root.img,format=raw,if=none', '-device', 'ide-hd,drive=root,bus=ide.0'];
     if ('iso_path' in managed) {
@@ -103,10 +111,21 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
     }
     await stage(managed.rootfs_path, join(directory, 'root.img'), config.rootfs_sha, signal);
     signal.throwIfAborted();
-    const child = driver({ args, directory, socketPath, signal });
+    const boot = driver({ args, directory, socketPath, signal });
+    const child = 'then' in boot ? await boot : boot;
+    if (child.pid === undefined) {
+      // A synchronous spawn failure can still emit its error on the next tick.
+      child.once('error', () => {});
+      throw new Error('VM driver failed to spawn');
+    }
+    // An asynchronous driver may hand back a child after its close event.
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error('VM exited before driver returned');
+    }
     const emergency = () => {
-      child.kill('SIGKILL');
-      rmSync(directory, { recursive: true, force: true });
+      try { child.kill('SIGKILL'); } catch {}
+      try { rmSync(directory, { recursive: true, force: true }); } catch {}
+      try { rmSync(socketDirectory!, { recursive: true, force: true }); } catch {}
     };
     const hooks = { emergency, onFailure };
     activeVms.add(hooks);
@@ -119,12 +138,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         resolve();
         onFailure();
       });
-      child.on('error', () => {
-        // A failed spawn has no process to reap. Kill errors on a live
-        // child, however, are never proof that the VM exited.
-        if (child.pid === undefined) resolve();
-        onFailure();
-      });
+      // Kill errors do not confirm exit. Only close releases the staging files.
+      child.on('error', onFailure);
     });
     return {
       socketPath, child,
@@ -134,7 +149,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
         const timer = setTimeout(() => child.kill('SIGKILL'), managed.shutdown_grace_ms ?? 2000);
         try {
           await exited;
-          await rm(directory, { recursive: true, force: true });
+          const cleaned = await Promise.allSettled([rm(directory, { recursive: true, force: true }), rm(socketDirectory!, { recursive: true, force: true })]);
+          const failure = cleaned.find(item => item.status === 'rejected'); if (failure?.status === 'rejected') throw failure.reason;
         } finally {
           clearTimeout(timer);
           activeVms.delete(hooks);
@@ -146,7 +162,8 @@ async function launch(config: ManagedVexelConfig, driver: VexelBootDriver, signa
       },
     };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    const cleaned = await Promise.allSettled([rm(directory, { recursive: true, force: true }), socketDirectory ? rm(socketDirectory, { recursive: true, force: true }) : Promise.resolve()]);
+    const failure = cleaned.find(item => item.status === 'rejected'); if (failure?.status === 'rejected') throw new AggregateError([error, failure.reason], 'VexelOS launch failed and cleanup failed');
     throw error;
   }
 }
@@ -162,18 +179,18 @@ class Vm {
   users = 0;
   capacity = 1;
 
-  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => Promise<void>) {
+  constructor(config: ManagedVexelConfig, driver: VexelBootDriver, retire: (vm: Vm) => Promise<void>, stagingRoot: string, private readonly options: VexelVmPoolOptions = {}) {
     const { managed, ...external } = config;
     const failed = () => {
       if (this.stopping) return;
       this.executor?.backendExited();
       retire(this);
     };
-    this.processReady = launch(config, driver, this.shutdown.signal, failed);
+    this.processReady = launch(config, driver, this.shutdown.signal, failed, stagingRoot);
     this.ready = this.processReady.then(async ({ socketPath, child }) => {
       this.child = child;
       this.shutdown.signal.throwIfAborted();
-      if (driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
+      if (this.options.waitForBroker ?? driver === bootQemu) await waitForBroker(child, config, this.shutdown.signal);
       this.executor = new VexelOsExecutor({ ...external, socket_path: socketPath }, {
         teardownVm: () => retire(this),
         onFatal: () => retire(this),
@@ -214,6 +231,7 @@ export class VexelVmPool implements ExecutorV1 {
   }
 
   readonly config: ManagedVexelConfig;
+  private readonly stagingRoot: string;
   private readonly machines = new Set<Vm>();
   private readonly runs = new Map<string, Vm>();
   private readonly pending = new Set<string>();
@@ -224,8 +242,9 @@ export class VexelVmPool implements ExecutorV1 {
   private closed = false;
   private cleanupFailure?: SandboxCleanupError;
 
-  constructor(input: PoolInput, private readonly driver: VexelBootDriver = bootQemu) {
+  constructor(input: PoolInput, private readonly driver: VexelBootDriver = bootQemu, private readonly options: VexelVmPoolOptions = {}) {
     this.config = parseManagedConfig(input);
+    this.stagingRoot = resolveStagingRoot(this.config.managed.staging_dir);
   }
 
   private retire = (vm: Vm) => {
@@ -251,7 +270,7 @@ export class VexelVmPool implements ExecutorV1 {
       if (this.cleanupFailure) throw this.cleanupFailure;
       let vm = this.shared;
       if (!vm) {
-        vm = new Vm(this.config, this.driver, this.retire);
+        vm = new Vm(this.config, this.driver, this.retire, this.stagingRoot, this.options);
         this.machines.add(vm);
         if (this.config.topology === 'shared_vm_multi_domain') this.shared = vm;
       }

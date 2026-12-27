@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises';
-import { harnessEnvSchema } from '../harnesses.js';
 import { canonical } from '../serialization.js';
 import { z } from 'zod';
 import { ExecutionEvents } from './execution-events.js';
@@ -27,6 +26,10 @@ const sessionMemory = z.string().refine(size => {
 }, 'VexelOS session_memory must be 1..4294967295 whole 4096-byte pages');
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const vexelGuestEnvSchema = z.strictObject({
+  LANG: z.enum(['C', 'C.UTF-8', 'POSIX']).optional(), LC_ALL: z.enum(['C', 'C.UTF-8', 'POSIX']).optional(),
+  HOME: z.string().min(1).optional(), TMPDIR: z.string().min(1).optional(),
+});
 const timeout = z.int().min(1).max(300_000).optional();
 const socketConfig = z.strictObject({
   workspace_exec: z.boolean().optional(),
@@ -48,6 +51,7 @@ const socketConfig = z.strictObject({
 const absolutePath = z.string().regex(/^\/[^\0]+$/);
 const bootOptions = z.strictObject({
   rootfs_path: absolutePath,
+  staging_dir: absolutePath.optional(),
   accel: z.enum(['kvm', 'tcg']).default('kvm'),
   idle_timeout_ms: timeout,
   shutdown_grace_ms: timeout,
@@ -286,8 +290,16 @@ export class VexelOsExecutor implements ExecutorV1 {
           (tool_quota_pages ?? 0) > session_quota_pages) {
         throw new Error('VexelOS quota exceeds parent');
       }
-      const env = Object.entries(harnessEnvSchema.parse(spec.env ?? {}))
-        .flatMap(([key, value]) => value ? [key + '=' + value] : []);
+      const rawEnv = spec.env ?? {};
+      if ('CR_BROKER_FD' in rawEnv) throw new Error('CR_BROKER_FD is host-managed and cannot be passed to VexelOS');
+      const envMap = new Map(Object.entries(vexelGuestEnvSchema.parse(rawEnv))
+        .filter((entry): entry is [string, string] => entry[1] !== undefined));
+      if (!envMap.get('HOME')) envMap.set('HOME', '/workspace');
+      if (!envMap.get('TMPDIR')) envMap.set('TMPDIR', '/workspace/.tmp');
+      for (const [key, value] of envMap) {
+        if (value.includes('\0') || Buffer.byteLength(key + '=' + value) > 95) throw new Error('Invalid VexelOS environment value');
+      }
+      const env = [...envMap].map(([key, value]) => key + '=' + value);
       const attachments = spec.attachments ?? [];
       const files = [
         { name: 'problems.pdf', bytes: await readFile(spec.pdf_path, { signal }) },

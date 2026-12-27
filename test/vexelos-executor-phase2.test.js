@@ -56,7 +56,10 @@ async function setup(t, overrides = {}, options = {}) {
 
 async function prepare(guest, id = 1n, { pages = 32768, env } = {}) {
   const req = JSON.parse(await guest.read(M.SESSION_PREPARE, 0n));
-  assert.deepEqual(req.env, env);
+  const expectedEnv = [...(env ?? [])];
+  if (!expectedEnv.some(value => value.startsWith('HOME='))) expectedEnv.push('HOME=/workspace');
+  if (!expectedEnv.some(value => value.startsWith('TMPDIR='))) expectedEnv.push('TMPDIR=/workspace/.tmp');
+  assert.deepEqual(req.env, expectedEnv);
   assert.equal(req.session_quota_pages, pages);
   guest.send(M.SESSION_PREPARE, id, json({ ok: true, session_domain_id: Number(id), wt_id: 1 }));
   const file = decodeInputFilePutPayload(await guest.read(M.INPUT_FILE_PUT, id));
@@ -785,4 +788,15 @@ test('failed cleanup lease rename still flushes run_ended and removes temporary 
   assert.equal(log.at(-1).type, 'run_ended');
   assert.equal(log.at(-1).reason, result.reason);
   assert.deepEqual((await readdir(result.directory)).filter(name => name.endsWith('.tmp')), []);
+});
+
+test('prepare skips undefined guest variables and preserves explicit HOME', async t => {
+  const { executor, connect } = await setup(t);
+  const peer = connect();
+  const env = { LANG: undefined, LC_ALL: undefined, HOME: '/workspace/custom', TMPDIR: undefined };
+  const pending = executor.prepare({ ...spec, env }, t.signal);
+  const guest = await peer;
+  await prepare(guest, 1n, { env: ['HOME=/workspace/custom'] });
+  const { handle } = await pending;
+  await Promise.all([executor.destroy(handle), destroy(guest)]);
 });

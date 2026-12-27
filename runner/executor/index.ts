@@ -7,3 +7,4 @@ export * from './vexelos-transport.js';
 export * from './vexelos-executor.js';
 export * from './supervisor.js';
 export * from './vexelos-vm-pool.js';
+export * from '../vexel-doctor.js';

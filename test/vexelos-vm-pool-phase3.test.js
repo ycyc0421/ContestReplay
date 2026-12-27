@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { waitForBroker } from '../dist/executor/vexelos-vm-pool.js';
+import { Socket, createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -463,4 +464,36 @@ test('eight dedicated VMs across pools share one pair of process listeners', { t
   assert.deepEqual(counts(), baseline.map(n => n + 1));
   await pools[1].pool.close();
   assert.deepEqual(counts(), baseline);
+});
+
+test('direct boot handles stdin errors and releases both streams', async t => {
+  const stdin = new Socket();
+  const stdout = new Socket();
+  t.after(() => {
+    stdin.destroy();
+    stdout.destroy();
+  });
+  const input = t.mock.method(stdin, 'unref');
+  const output = t.mock.method(stdout, 'unref');
+  const ready = waitForBroker({ stdin, stdout }, { managed: {} }, t.signal);
+  stdout.emit('data', Buffer.from('[vexel_brokerd] READY'));
+  await ready;
+  assert.equal(input.mock.callCount(), 1);
+  assert.equal(output.mock.callCount(), 1);
+  stdin.emit('error', new Error('closed pipe'));
+  assert.ok(stdin.destroyed);
+});
+
+test('async driver returning a closed child releases both directories', { timeout: 3000 }, async t => {
+  const { config } = await fixture(t);
+  let paths;
+  const pool = new VexelVmPool(config, async ({ directory, socketPath }) => {
+    paths = [directory, join(socketPath, '..')];
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
+    await once(child, 'close');
+    return child;
+  }, { waitForBroker: true });
+  await assert.rejects(pool.describe(t.signal), /VM exited/);
+  await pool.close();
+  for (const path of paths) assert.equal(existsSync(path), false);
 });
